@@ -1,4 +1,18 @@
 #!/usr/bin/env python3
+"""Run TLC checks for the MCP engine models in this folder.
+
+Modes:
+  list      show the models in spec/catalog.json
+  check     exhaustive TLC run of each model (smoke or stress preset); the smoke preset also runs
+            the configs a catalog entry lists under "also"
+  mutate    run every planted bug in <Module>.mutants.json (an entry may name its own "config")
+  simulate  seeded random simulation (SAMPLED, never counted as PASS)
+  gate      for a unit: smoke, its "also" configs, stress if present, and every planted bug
+
+Exit codes: 0 every selected run passed (PASS, SAMPLED, CAUGHT), 1 a run failed,
+2 usage or tooling error. Results go to <evidence-dir>/<unit>/tlc/<UTC>-<id>/, by
+default in a new private folder under the system temp folder.
+"""
 import argparse
 from datetime import datetime, timezone
 import hashlib
