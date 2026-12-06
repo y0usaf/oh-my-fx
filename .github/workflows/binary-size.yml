@@ -1,0 +1,219 @@
+name: Binary Size
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: binary-size-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: ReleaseSafe delta (${{ matrix.os }}-${{ matrix.arch }})
+    runs-on: ${{ matrix.os == 'linux' && (matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm') || (matrix.arch == 'x86_64' && 'macos-15-intel' || 'macos-15') }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'push' && '["linux", "macos"]' || '["linux"]') }}
+        arch: [x86_64, aarch64]
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      HEAD_SHA: ${{ github.sha }}
+      TARGET: ${{ matrix.arch }}-${{ matrix.os }}
+      SECTION_FORMAT: ${{ matrix.os == 'macos' && 'macho' || 'elf' }}
+      EXPECTED_FILE: ${{ matrix.os == 'macos' && format('Mach-O 64-bit executable {0}', matrix.arch == 'aarch64' && 'arm64' || 'x86_64') || format('ELF 64-bit LSB.*{0}', matrix.arch == 'aarch64' && 'ARM aarch64' || 'x86-64') }}
+      EVIDENCE_NAME: ${{ matrix.os }}-${{ matrix.arch }}-${{ github.event.pull_request.number || github.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read Zig versions
+        id: zig-versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          pinned() {
+            git show "$1:build.zig.zon" | sed -n 's/^ *\.minimum_zig_version = "\([^"]*\)",$/\1/p'
+          }
+          head_version="$(pinned "$HEAD_SHA")"
+          base_version="$(pinned "$BASE_SHA")"
+          test -n "$head_version"
+          test -n "$base_version"
+          echo "head=$head_version" >> "$GITHUB_OUTPUT"
+          echo "base=$base_version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig-versions.outputs.head }}
+          use-cache: false
+
+      - name: Test size reporter
+        if: github.event_name == 'pull_request'
+        run: python3 -m unittest scripts.tests.test_binary_size -v
+
+      - name: Build head binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          mkdir -p "$evidence_dir"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/fx-global-cache" zig build \
+            -Dtarget="$TARGET" \
+            -Doptimize=ReleaseSafe \
+            --cache-dir "$RUNNER_TEMP/fx-head-cache"
+          cp zig-out/bin/fx "$evidence_dir/head-fx"
+          file "$evidence_dir/head-fx" > "$evidence_dir/head-file.txt"
+          cat "$evidence_dir/head-file.txt"
+          grep -Eq "$EXPECTED_FILE" "$evidence_dir/head-file.txt"
+          if [ "$SECTION_FORMAT" = "macho" ]; then
+            size -m "$evidence_dir/head-fx" > "$evidence_dir/head-sections.txt"
+          else
+            size -A -d "$evidence_dir/head-fx" > "$evidence_dir/head-sections.txt"
+          fi
+          cat "$evidence_dir/head-sections.txt"
+
+      - name: Smoke test native binary
+        env:
+          AI_GATEWAY_API_KEY: ""
+          VERCEL_OIDC_TOKEN: ""
+        run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"
+
+      - name: Keep head binary for later pull requests
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
+          cp "$RUNNER_TEMP/fx-binary-size-evidence/head-fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
+
+      - name: Save head binary
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
+
+      - name: Restore base binary
+        id: base-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.base }}-${{ env.BASE_SHA }}
+
+      - name: Setup base Zig
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig-versions.outputs.base }}
+          use-cache: false
+
+      - name: Build base binary
+        id: base-build
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_worktree="$RUNNER_TEMP/fx-binary-size-base"
+          cleanup() {
+            git worktree remove --force "$base_worktree" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT INT TERM
+          git worktree add --detach "$base_worktree" "$BASE_SHA"
+          test "$(git -C "$base_worktree" rev-parse HEAD)" = "$BASE_SHA"
+          if ! (
+            cd "$base_worktree"
+            ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/fx-base-global-cache" zig build \
+              -Dtarget="$TARGET" \
+              -Doptimize=ReleaseSafe \
+              --cache-dir "$RUNNER_TEMP/fx-base-cache"
+          ); then
+            printf '%s\n' "::warning title=Base commit does not build::${TARGET} base ${BASE_SHA} does not build, so there is no size delta."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
+          cp "$base_worktree/zig-out/bin/fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Measure base binary
+        id: base
+        if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          cp "$RUNNER_TEMP/fx-binary-size-base-bin/fx" "$evidence_dir/base-fx"
+          file "$evidence_dir/base-fx" > "$evidence_dir/base-file.txt"
+          cat "$evidence_dir/base-file.txt"
+          grep -Eq "$EXPECTED_FILE" "$evidence_dir/base-file.txt"
+          if [ "$SECTION_FORMAT" = "macho" ]; then
+            size -m "$evidence_dir/base-fx" > "$evidence_dir/base-sections.txt"
+          else
+            size -A -d "$evidence_dir/base-fx" > "$evidence_dir/base-sections.txt"
+          fi
+          cat "$evidence_dir/base-sections.txt"
+
+      - name: Compare binary sizes
+        if: steps.base.outcome == 'success'
+        id: size
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          python3 -m scripts.binary_size \
+            --base-binary "$evidence_dir/base-fx" \
+            --head-binary "$evidence_dir/head-fx" \
+            --base-sections "$evidence_dir/base-sections.txt" \
+            --head-sections "$evidence_dir/head-sections.txt" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --target "$TARGET" \
+            --warning-bytes 52429 \
+            --output-json "$evidence_dir/report.json" \
+            --output-markdown "$evidence_dir/report.md" \
+            --github-output "$GITHUB_OUTPUT"
+          cat "$evidence_dir/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Annotate notable growth
+        if: steps.size.outputs.warning == 'true'
+        env:
+          DELTA_BYTES: ${{ steps.size.outputs.delta_bytes }}
+        run: |
+          printf '%s\n' \
+            "::warning title=Binary size increase::${TARGET} ReleaseSafe grew by ${DELTA_BYTES} bytes; inspect the retained section report."
+
+      - name: Upload size evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-size-evidence-${{ env.EVIDENCE_NAME }}
+          path: |
+            ${{ runner.temp }}/fx-binary-size-evidence/report.json
+            ${{ runner.temp }}/fx-binary-size-evidence/report.md
+            ${{ runner.temp }}/fx-binary-size-evidence/base-file.txt
+            ${{ runner.temp }}/fx-binary-size-evidence/head-file.txt
+            ${{ runner.temp }}/fx-binary-size-evidence/base-sections.txt
+            ${{ runner.temp }}/fx-binary-size-evidence/head-sections.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload binaries for investigation
+        if: steps.size.outputs.warning == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-size-binaries-${{ env.EVIDENCE_NAME }}
+          path: |
+            ${{ runner.temp }}/fx-binary-size-evidence/base-fx
+            ${{ runner.temp }}/fx-binary-size-evidence/head-fx
+          compression-level: 0
+          retention-days: 7

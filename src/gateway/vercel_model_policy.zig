@@ -1,0 +1,479 @@
+const std = @import("std");
+const model_capabilities = @import("../core/config/model_capabilities.zig");
+const ascii_case = @import("../core/shared/ascii_case.zig");
+
+pub fn capabilitiesForModel(model: []const u8) model_capabilities.Capabilities {
+    var capabilities = model_capabilities.capabilitiesForModel(model);
+    if (std.mem.startsWith(u8, model, "xai/")) {
+        capabilities.parallel_tool_calls = true;
+    }
+    capabilities.context_window = contextWindowSize(model);
+    return capabilities;
+}
+
+pub fn cacheMarkers(model: []const u8) model_capabilities.CacheMarkers {
+    if (std.mem.startsWith(u8, model, "anthropic/")) return .anthropic;
+    if (takesPromptCacheOptions(model)) return .openai;
+    if (takesBedrockCachePoints(model)) return .bedrock;
+    return .none;
+}
+
+fn takesBedrockCachePoints(model: []const u8) bool {
+    for ([_][]const u8{ "amazon/nova-micro", "amazon/nova-lite", "amazon/nova-pro", "amazon/nova-2-lite" }) |candidate| {
+        if (std.mem.eql(u8, model, candidate)) return true;
+    }
+    return false;
+}
+
+pub fn singleSystemMessage(model: []const u8) bool {
+    return std.mem.startsWith(u8, model, "alibaba/");
+}
+
+pub const ProviderCompaction = model_capabilities.ProviderCompaction;
+
+pub fn providerCompaction(model: []const u8) ?ProviderCompaction {
+    if (claudeVersion(model)) |version| {
+        if (version.atLeast(first_claude_compaction)) return .anthropic;
+    }
+    if (gptVersion(model)) |version| {
+        if (version.atLeast(first_gpt_compaction)) return .openai;
+    }
+    return null;
+}
+
+pub fn bindsReasoningAnyForm(model: []const u8) bool {
+    const bare = withoutVendor(model);
+    if (std.mem.startsWith(u8, bare, "claude-")) {
+        const version = claudeVersionAnyForm(bare["claude-".len..]) orelse return false;
+        return version.atLeast(first_claude_compaction);
+    }
+    if (std.mem.startsWith(u8, bare, "gpt-")) {
+        const version = leadingVersion(bare["gpt-".len..]) orelse return false;
+        return version.atLeast(first_gpt_compaction);
+    }
+    return false;
+}
+
+pub fn fromOpenAIOrAnthropic(model: []const u8) bool {
+    for (openai_anthropic_vendors) |vendor| {
+        if (std.ascii.startsWithIgnoreCase(model, vendor)) return true;
+    }
+    const last_slash = std.mem.findScalarLast(u8, model, '/');
+    const name = if (last_slash) |slash| model[slash + 1 ..] else model;
+    if (ascii_case.containsIgnoreCase(name, bedrock_anthropic_vendor)) return true;
+    for (openai_anthropic_families) |family| {
+        if (std.ascii.startsWithIgnoreCase(name, family)) return true;
+    }
+    return isOpenAIReasoningSeries(name);
+}
+
+const openai_anthropic_vendors = [_][]const u8{ "anthropic/", "openai/" };
+const bedrock_anthropic_vendor = "anthropic.";
+const openai_anthropic_families = [_][]const u8{ "claude", "gpt-", "chatgpt-", "codex-" };
+
+fn isOpenAIReasoningSeries(name: []const u8) bool {
+    return name.len >= 2 and std.ascii.toLower(name[0]) == 'o' and std.ascii.isDigit(name[1]);
+}
+
+fn withoutVendor(model: []const u8) []const u8 {
+    for ([_][2][]const u8{ .{ "anthropic/", "claude-" }, .{ "openai/", "gpt-" } }) |vendor| {
+        const prefix = vendor[0];
+        const family = vendor[1];
+        if (std.mem.startsWith(u8, model, prefix) and std.mem.startsWith(u8, model[prefix.len..], family)) return model[prefix.len..];
+    }
+    return model;
+}
+
+const max_minor_digits = 2;
+
+fn claudeVersionAnyForm(rest: []const u8) ?ModelVersion {
+    var parts = std.mem.splitScalar(u8, rest, '-');
+    while (parts.next()) |part| {
+        if (part.len == 0 or !std.ascii.isDigit(part[0])) continue;
+        if (leadingDigits(part) < part.len) return leadingVersion(part);
+        const major = std.fmt.parseUnsigned(u32, part, 10) catch return null;
+        const next = parts.peek() orelse return .{ .major = major, .minor = 0 };
+        const minor_end = leadingDigits(next);
+        if (minor_end == 0 or minor_end > max_minor_digits) return .{ .major = major, .minor = 0 };
+        const minor = std.fmt.parseUnsigned(u32, next[0..minor_end], 10) catch return null;
+        return .{ .major = major, .minor = minor };
+    }
+    return null;
+}
+
+fn leadingDigits(text: []const u8) usize {
+    var end: usize = 0;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    return end;
+}
+
+const first_claude_compaction: ModelVersion = .{ .major = 4, .minor = 6 };
+const first_gpt_compaction: ModelVersion = .{ .major = 6, .minor = 0 };
+
+pub fn effortUpdates(model: []const u8) bool {
+    const version = gptVersion(model) orelse return false;
+    return version.atLeast(first_gpt_effort_updates);
+}
+
+const first_gpt_effort_updates: ModelVersion = .{ .major = 6, .minor = 0 };
+
+const ModelVersion = struct {
+    major: u32,
+    minor: u32,
+
+    fn atLeast(self: ModelVersion, first: ModelVersion) bool {
+        return self.major > first.major or (self.major == first.major and self.minor >= first.minor);
+    }
+};
+
+fn claudeVersion(model: []const u8) ?ModelVersion {
+    const prefix = "anthropic/claude-";
+    if (!std.mem.startsWith(u8, model, prefix)) return null;
+    const rest = model[prefix.len..];
+    const dash = std.mem.findScalar(u8, rest, '-') orelse return null;
+    return leadingVersion(rest[dash + 1 ..]);
+}
+
+fn gptVersion(model: []const u8) ?ModelVersion {
+    const prefix = "openai/gpt-";
+    if (!std.mem.startsWith(u8, model, prefix)) return null;
+    return leadingVersion(model[prefix.len..]);
+}
+
+fn leadingVersion(rest: []const u8) ?ModelVersion {
+    var end: usize = 0;
+    while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
+    const major = std.fmt.parseUnsigned(u32, rest[0..end], 10) catch return null;
+    if (end >= rest.len or rest[end] != '.') return .{ .major = major, .minor = 0 };
+    var minor_end = end + 1;
+    while (minor_end < rest.len and std.ascii.isDigit(rest[minor_end])) minor_end += 1;
+    const minor = std.fmt.parseUnsigned(u32, rest[end + 1 .. minor_end], 10) catch return null;
+    return .{ .major = major, .minor = minor };
+}
+
+const test_later_gpt = "openai/gpt-4000000000";
+const test_long_minor_gpt = "openai/gpt-5.4000000000";
+
+test "Claude 4.6 and later and GPT-6 and later compact through their provider" {
+    for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-sonnet-4.6", "anthropic/claude-opus-4.8-fast", "anthropic/claude-haiku-5.5", "anthropic/claude-fable-5", "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5-batch" }) |model| {
+        try std.testing.expectEqual(@as(?ProviderCompaction, .anthropic), providerCompaction(model));
+    }
+    for ([_][]const u8{ "openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra-fast", test_later_gpt }) |model| {
+        try std.testing.expectEqual(@as(?ProviderCompaction, .openai), providerCompaction(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-haiku-4.5", "anthropic/claude-opus-4.5", "anthropic/claude-sonnet-4.5", "anthropic/claude-sonnet", "anthropic/claude-", "openai/gpt-5.6-sol", "openai/gpt-5", "openai/gpt-oss-120b", "openai/gpt-", "zai/glm-5.3", "google/gemini-4-argon", "fixture/compaction" }) |model| {
+        try std.testing.expectEqual(@as(?ProviderCompaction, null), providerCompaction(model));
+        try std.testing.expect(!bindsReasoningAnyForm(model));
+    }
+    try std.testing.expect(bindsReasoningAnyForm("anthropic/claude-opus-5.5"));
+    try std.testing.expect(bindsReasoningAnyForm("openai/gpt-6.1-sol"));
+}
+
+test "every OpenAI and Anthropic model is theirs, at any version and in any form a route names it" {
+    for ([_][]const u8{
+        "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5",  "anthropic/claude-sonnet-4.5", "anthropic/claude-3-haiku",
+        "openai/gpt-6.2-sol",         "openai/gpt-6.1-astra",       "openai/gpt-5.4-mini",         "openai/gpt-oss-120b",
+        "openai/o3",                  "openai/text-embedding-3",    "claude-opus-4-6",             "claude-3-7-sonnet-20250219",
+        "Claude-Opus-4-6",            "gpt-6.1-sol",                "gpt-5.3-codex",               "chatgpt-4o-latest",
+        "codex-mini-latest",          "o1",                         "o3-mini",                     "o4-mini",
+        "anthropic.claude-opus-4-6",  "us.anthropic.claude-sonnet", "bedrock/anthropic.claude-3",  "vertex/claude-opus-4@20260115",
+        "openrouter/openai/gpt-6",    "azure/gpt-6.1-sol",
+    }) |model| {
+        try std.testing.expect(fromOpenAIOrAnthropic(model));
+    }
+    for ([_][]const u8{
+        "google/gemini-3-pro", "gemini-4-hydrogen", "xai/grok-5",        "grok-4.20",    "deepseek/deepseek-r1", "moonshotai/kimi-k2",
+        "zai/glm-5.3",         "local-model",       "mistral/codestral", "oxygen-1",     "o",                    "",
+        "claud",               "gpt",               "fixture/model",     "meta/llama-5",
+    }) |model| {
+        try std.testing.expect(!fromOpenAIOrAnthropic(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-sonnet-4.5", "openai/gpt-5.6-sol", "claude-3-7-sonnet-20250219", "gpt-5.4-mini" }) |model| {
+        try std.testing.expect(!bindsReasoningAnyForm(model));
+        try std.testing.expect(fromOpenAIOrAnthropic(model));
+    }
+}
+
+test "only GPT-6 and later take effort changes as messages" {
+    for ([_][]const u8{ "openai/gpt-6-luna", "openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra-fast", test_later_gpt }) |model| {
+        try std.testing.expect(effortUpdates(model));
+    }
+    for ([_][]const u8{ "openai/gpt-5.5", "openai/gpt-5.6-sol", "openai/gpt-5", "openai/gpt-oss-120b", "openai/gpt-", "anthropic/claude-fable-5.2", "anthropic/claude-opus-4.8", "xai/gpt-6-luna" }) |model| {
+        try std.testing.expect(!effortUpdates(model));
+    }
+}
+
+test "a route's own model ids bind their reasoning from Claude 4.6 and GPT-6 on, in every form" {
+    for ([_][]const u8{ "claude-opus-4-6", "claude-opus-4-6-20260115", "claude-sonnet-4.6", "anthropic/claude-opus-4.6", "anthropic/claude-opus-4.8-fast", "claude-fable-5", "claude-haiku-5-5", "gpt-6-luna", "gpt-6.1-sol", test_later_gpt }) |model| {
+        try std.testing.expect(bindsReasoningAnyForm(model));
+    }
+    for ([_][]const u8{ "claude-sonnet-4-5-20250929", "claude-opus-4-20250514", "claude-3-7-sonnet-20250219", "claude-opus-4-1", "claude-sonnet", "claude-", "gpt-5.4-mini", "gpt-5.6-luna", "gpt-oss-120b", "gpt-", "o3", "grok-4.5", "google/gemini-3-flash", "local-model" }) |model| {
+        try std.testing.expect(!bindsReasoningAnyForm(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-haiku-5.5", "anthropic/claude-opus-5.5-batch", "anthropic/claude-sonnet-4.5", "openai/gpt-6.1-terra-fast", "openai/gpt-5.6-sol", "openai/gpt-oss-120b", "zai/glm-5.3" }) |model| {
+        try std.testing.expectEqual(providerCompaction(model) != null, bindsReasoningAnyForm(model));
+    }
+}
+
+test "a Claude id reads the version before its suffix, and a date after the major is no minor" {
+    for ([_][]const u8{
+        "claude-opus-4-6@20260115",
+        "claude-opus-4-6:thinking",
+        "claude-opus-4-6[1m]",
+        "anthropic/claude-sonnet-4-6:thinking",
+        "claude-opus-4-7-20260301:thinking",
+        "claude-opus-4.6@20260115",
+        "claude-opus-4.6:thinking",
+        "claude-opus-4.6[1m]",
+        "claude-fable-5@20261001",
+        "claude-fable-5:thinking",
+        "claude-fable-5[1m]",
+        "claude-haiku-5-5[1m]",
+        "claude-opus-4-6-20260115",
+    }) |model| {
+        try std.testing.expect(bindsReasoningAnyForm(model));
+    }
+    for ([_][]const u8{
+        "claude-opus-4-5@20251101",
+        "claude-sonnet-4-5:thinking",
+        "claude-opus-4-1[1m]",
+        "claude-opus-4.5:thinking",
+        "claude-sonnet-4@20250514",
+        "claude-opus-4-20250514",
+        "claude-opus-4-20250514:thinking",
+        "claude-opus-4-123",
+        "claude-opus-4-",
+        "claude-opus-4-:thinking",
+        "claude-opus-4-@6",
+        "",
+        "claude-opus-99999999999-6",
+        "claude-opus-4294967296.6",
+        "claude-opus-4.99999999999",
+    }) |model| {
+        try std.testing.expect(!bindsReasoningAnyForm(model));
+    }
+    try std.testing.expect(bindsReasoningAnyForm("claude-opus-4-99"));
+    try std.testing.expect(bindsReasoningAnyForm("claude-opus-5-99999999999"));
+}
+
+test "a vendor prefix counts only before its own family" {
+    for ([_][]const u8{ "openai/claude-opus-4.6", "openai/claude-opus-4-6", "anthropic/gpt-6-luna", "anthropic/gpt-6.1-sol", "google/claude-opus-4.6", "xai/gpt-6-luna" }) |model| {
+        try std.testing.expect(!bindsReasoningAnyForm(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-opus-4-6", "openai/gpt-6-luna", "openai/gpt-6.1-sol" }) |model| {
+        try std.testing.expect(bindsReasoningAnyForm(model));
+    }
+}
+
+test "every Gateway id binds its reasoning exactly when its provider compacts it" {
+    for ([_][]const u8{
+        "anthropic/claude-opus-4.6",     "anthropic/claude-sonnet-4.6", "anthropic/claude-opus-4.8-fast",  "anthropic/claude-haiku-5.5",
+        "anthropic/claude-fable-5",      "anthropic/claude-fable-5.2",  "anthropic/claude-opus-5.5-batch", "anthropic/claude-opus-5.5",
+        "anthropic/claude-opus-4.8",     "anthropic/claude-sonnet-5.5", "anthropic/claude-haiku-4.5",      "anthropic/claude-opus-4.5",
+        "anthropic/claude-sonnet-4.5",   "anthropic/claude-sonnet",     "anthropic/claude-",               "anthropic",
+        "openai/gpt-6-sol",              "openai/gpt-6.1-sol",          "openai/gpt-6.1-terra-fast",       test_later_gpt,
+        "openai/gpt-5.6-sol",            "openai/gpt-5.6-luna",         test_long_minor_gpt,               "openai/gpt-5.5-pro",
+        "openai/gpt-5.4",                "openai/gpt-5",                "openai/gpt-5.",                   "openai/gpt-4o",
+        "openai/gpt-oss-120b",           "openai/gpt-",                 "zai/glm-5.3",                     "google/gemini-4-argon",
+        "google/gemini-3.1-pro-preview", "google/gemini-3-flash",       "xai/grok-4",                      "spacexai/grok-4.7",
+        "alibaba/qwen3.8-max",           "alibaba/qwen3.7-plus",        "moonshotai/kimi-k3",              "moonshotai/kimi-k3-fast",
+        "deepseek/deepseek-v4.1-flash",  "minimax/minimax-m3",          "amazon/nova-micro",               "amazon/nova-lite",
+        "amazon/nova-pro",               "amazon/nova-2-lite",          "amazon/nova",                     "amazon/titan-embed-text-v2",
+        "bedrock/anthropic.claude",      "fixture/compaction",          "openai/gpt-6-luna",               "openai/gpt-5.5",
+        "xai/gpt-6-luna",
+    }) |model| {
+        try std.testing.expectEqual(providerCompaction(model) != null, bindsReasoningAnyForm(model));
+    }
+}
+
+fn fuzzBindsReasoning(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input: [96]u8 = undefined;
+    const bytes = input[0..@intCast(smith.slice(&input))];
+    const split = std.mem.findScalar(u8, bytes, 0) orelse bytes.len;
+    const model = bytes[0..split];
+    const rest = if (split < bytes.len) bytes[split + 1 ..] else "";
+
+    var buffer: [256]u8 = undefined;
+    try expectSameAnswerWithSuffix(model, rest);
+    for ([_][2][]const u8{ .{ "claude-", "anthropic/" }, .{ "gpt-", "openai/" } }, [_][]const u8{ "openai/", "anthropic/" }) |family, other_vendor| {
+        var id_buffer: [128]u8 = undefined;
+        const id = joined(&id_buffer, &.{ family[0], model });
+        const binds = bindsReasoningAnyForm(id);
+        try expectSameAnswerWithSuffix(id, rest);
+        try std.testing.expectEqual(binds, bindsReasoningAnyForm(joined(&buffer, &.{ family[1], id })));
+        try std.testing.expect(!bindsReasoningAnyForm(joined(&buffer, &.{ other_vendor, id })));
+    }
+
+    var name_buffer: [16]u8 = undefined;
+    var digit_buffer: [24]u8 = undefined;
+    var word_buffer: [16]u8 = undefined;
+    const name = kept(&name_buffer, model, std.ascii.isLower);
+    const digits = kept(&digit_buffer, model, std.ascii.isDigit);
+    const word = kept(&word_buffer, rest, std.ascii.isLower);
+    const cut = if (digits.len == 0) 0 else 1 + rest.len % digits.len;
+    const major = if (digits.len == 0) "4" else digits[0..cut];
+    const minor = digits[cut..];
+    const dot: []const u8 = if (minor.len == 0) "" else ".";
+    const dash: []const u8 = if (word.len == 0) "" else "-";
+    for ([_][]const []const u8{
+        &.{ "anthropic/claude-", if (name.len == 0) "opus" else name, "-", major, dot, minor, dash, word },
+        &.{ "openai/gpt-", major, dot, minor, dash, word },
+    }) |parts| {
+        const id = joined(&buffer, parts);
+        try std.testing.expectEqual(providerCompaction(id) != null, bindsReasoningAnyForm(id));
+    }
+}
+
+fn expectSameAnswerWithSuffix(model: []const u8, rest: []const u8) !void {
+    var suffix_buffer: [97]u8 = undefined;
+    var suffix_len: usize = 1;
+    for (rest) |byte| {
+        if (byte == '-') continue;
+        suffix_buffer[suffix_len] = byte;
+        suffix_len += 1;
+    }
+    var buffer: [256]u8 = undefined;
+    const binds = bindsReasoningAnyForm(model);
+    for (":[@") |start| {
+        suffix_buffer[0] = start;
+        try std.testing.expectEqual(binds, bindsReasoningAnyForm(joined(&buffer, &.{ model, suffix_buffer[0..suffix_len] })));
+    }
+}
+
+fn joined(buffer: []u8, parts: []const []const u8) []const u8 {
+    var len: usize = 0;
+    for (parts) |part| {
+        @memcpy(buffer[len..][0..part.len], part);
+        len += part.len;
+    }
+    return buffer[0..len];
+}
+
+fn kept(buffer: []u8, text: []const u8, keep: fn (u8) bool) []const u8 {
+    var len: usize = 0;
+    for (text) |byte| {
+        if (len == buffer.len) break;
+        if (!keep(byte)) continue;
+        buffer[len] = byte;
+        len += 1;
+    }
+    return buffer[0..len];
+}
+
+test "a model id binds its reasoning the same way in every form on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzBindsReasoning, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "opus-4-6\x00thinking",
+            "claude-opus-4-20250514\x00[1m]",
+            "sonnet-4.5\x00-batch",
+            "opus-4294967296-6\x00@20260115",
+        }) ++ @import("fuzz_corpus").model_reasoning_binding.*),
+    });
+}
+
+test "every saved input of the model_reasoning_binding fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").model_reasoning_binding);
+}
+
+pub fn takesPromptCacheOptions(model: []const u8) bool {
+    const prefix = "openai/gpt-";
+    if (!std.mem.startsWith(u8, model, prefix)) return false;
+    const version = model[prefix.len..];
+    var end: usize = 0;
+    while (end < version.len and std.ascii.isDigit(version[end])) end += 1;
+    const major = std.fmt.parseUnsigned(u32, version[0..end], 10) catch return false;
+    if (major != 5) return major > 5;
+    if (end >= version.len or version[end] != '.') return false;
+    var minor_end = end + 1;
+    while (minor_end < version.len and std.ascii.isDigit(version[minor_end])) minor_end += 1;
+    const minor = std.fmt.parseUnsigned(u32, version[end + 1 .. minor_end], 10) catch return false;
+    return minor >= 6;
+}
+
+test "only GPT-5.6 and later take OpenAI prompt cache options" {
+    for ([_][]const u8{ "openai/gpt-5.6-luna", "openai/gpt-5.6-sol", "openai/gpt-6-sol", "openai/gpt-6.1-sol", test_long_minor_gpt }) |model| {
+        try std.testing.expect(takesPromptCacheOptions(model));
+    }
+    for ([_][]const u8{ "openai/gpt-5", "openai/gpt-5.5-pro", "openai/gpt-4o", "openai/gpt-oss-120b", "anthropic/claude-sonnet-5.5", "openai/gpt-", "openai/gpt-5." }) |model| {
+        try std.testing.expect(!takesPromptCacheOptions(model));
+    }
+}
+
+test "only Qwen models take their instructions as one system message" {
+    try std.testing.expect(singleSystemMessage("alibaba/qwen3.8-max"));
+    try std.testing.expect(singleSystemMessage("alibaba/qwen3.7-plus"));
+    for ([_][]const u8{ "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "spacexai/grok-4.7", "zai/glm-5.3", "moonshotai/kimi-k3", "google/gemini-4-argon", "deepseek/deepseek-v4.1-flash", "minimax/minimax-m3" }) |model| {
+        try std.testing.expect(!singleSystemMessage(model));
+    }
+}
+
+test "cache markers follow the model family" {
+    try std.testing.expectEqual(.anthropic, cacheMarkers("anthropic/claude-sonnet-5.5"));
+    try std.testing.expectEqual(.openai, cacheMarkers("openai/gpt-6.1-sol"));
+    try std.testing.expectEqual(.openai, cacheMarkers("openai/gpt-5.6-luna"));
+    for ([_][]const u8{ "amazon/nova-micro", "amazon/nova-lite", "amazon/nova-pro", "amazon/nova-2-lite" }) |model| {
+        try std.testing.expectEqual(.bedrock, cacheMarkers(model));
+    }
+    for ([_][]const u8{ "openai/gpt-5", "openai/gpt-5.5-pro", "bedrock/anthropic.claude", "anthropic", "google/gemini-3-flash", "amazon/titan-embed-text-v2", "amazon/nova", "nova-pro" }) |model| {
+        try std.testing.expectEqual(.none, cacheMarkers(model));
+    }
+}
+
+pub fn contextWindowSize(model: []const u8) ?u32 {
+    if (std.mem.startsWith(u8, model, "anthropic/")) {
+        const million_context_models = [_][]const u8{
+            "anthropic/claude-fable-5",
+            "anthropic/claude-opus-4.6",
+            "anthropic/claude-opus-4-6",
+            "anthropic/claude-opus-4.7",
+            "anthropic/claude-opus-4-7",
+            "anthropic/claude-opus-4.8",
+            "anthropic/claude-opus-4-8",
+            "anthropic/claude-sonnet-5",
+            "anthropic/claude-sonnet-4.6",
+            "anthropic/claude-sonnet-4-6",
+        };
+        for (million_context_models) |candidate| {
+            if (std.mem.eql(u8, model, candidate)) return 1_000_000;
+        }
+        return 200_000;
+    }
+    if (std.mem.startsWith(u8, model, "openai/")) {
+        if (ascii_case.hasMajorVersionAtLeast(model, "gpt-", 5)) return 256_000;
+        if (containsIgnoreCase(model, "o3") or
+            containsIgnoreCase(model, "o4") or
+            containsIgnoreCase(model, "o1")) return 200_000;
+        return 128_000;
+    }
+    if (std.mem.startsWith(u8, model, "xai/")) return 131_072;
+    if (std.mem.startsWith(u8, model, "google/")) return 1_000_000;
+    return null;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    const last_start = haystack.len - needle.len;
+    var index: usize = 0;
+    while (index <= last_start) : (index += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[index .. index + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+test "Vercel fallback policy owns vendor model heuristics" {
+    try std.testing.expect(!capabilitiesForModel("moonshotai/kimi-k3").intrinsic_fast);
+    try std.testing.expect(capabilitiesForModel("moonshotai/kimi-k3-fast").intrinsic_fast);
+    try std.testing.expect(capabilitiesForModel("anthropic/claude-opus-4.8-fast").intrinsic_fast);
+    try std.testing.expect(!capabilitiesForModel("moonshotai/kimi-k3-fast").supports_fast_mode);
+    try std.testing.expectEqual(@as(?u32, 1_000_000), contextWindowSize("anthropic/claude-opus-4.8"));
+    try std.testing.expectEqual(@as(?bool, true), capabilitiesForModel("xai/grok-4").parallel_tool_calls);
+}
+
+test "fallback context window covers every GPT major from 5" {
+    for ([_][]const u8{ "openai/gpt-5.4", "openai/gpt-6-sol", "openai/gpt-6.1-sol" }) |model| {
+        try std.testing.expectEqual(@as(?u32, 256_000), contextWindowSize(model));
+    }
+    try std.testing.expectEqual(@as(?u32, 128_000), contextWindowSize("openai/gpt-4o"));
+}

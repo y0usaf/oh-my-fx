@@ -1,0 +1,4710 @@
+const std = @import("std");
+const testing_allocator = @import("testing_allocator.zig");
+const text_utils = @import("text_utils.zig");
+const durable_model = @import("durable_model.zig");
+const recovery = @import("../recovery/recovery.zig");
+const quiet_notice = @import("../execution/quiet_notice.zig");
+const json_decode = @import("json_decode.zig");
+const json_depth = @import("json_depth.zig");
+const tls_roots = @import("tls_roots.zig");
+
+pub const Layout = struct {
+    rows: u16,
+    cols: u16,
+    content_bottom: u16,
+    divider_top_row: u16,
+    input_row: u16,
+    divider_bottom_row: u16,
+    hint_row: u16,
+};
+
+pub const Metrics = struct {
+    ansi_bytes: usize = 0,
+    full_redraws: usize = 0,
+    debounced_resizes: usize = 0,
+    footer_line_updates: usize = 0,
+    stream_chunks: usize = 0,
+};
+
+pub const NoticeTone = enum {
+    information,
+    success,
+    warning,
+    @"error",
+    cancelled,
+    neutral,
+};
+
+pub const NoticeVisibility = enum {
+    compact_and_full,
+    full_only,
+};
+
+pub const SemanticNotice = struct {
+    topic: []const u8,
+    tone: NoticeTone,
+    body: []const u8,
+    visibility: NoticeVisibility = .compact_and_full,
+    detail: []const u8 = "",
+    detail_visibility: NoticeVisibility = .compact_and_full,
+    at_ms: ?i64 = null,
+    of_stopped_turn: bool = false,
+};
+
+pub fn noticeGlyph(tone: NoticeTone) []const u8 {
+    return switch (tone) {
+        .information => "i",
+        .success => "✓",
+        .warning => "⚠",
+        .@"error" => "✗",
+        .cancelled => "⊘",
+        .neutral => "*",
+    };
+}
+
+pub fn dupeSemanticNotice(alloc: std.mem.Allocator, notice: SemanticNotice) std.mem.Allocator.Error!SemanticNotice {
+    const topic = try alloc.dupe(u8, notice.topic);
+    errdefer alloc.free(topic);
+    const body = try alloc.dupe(u8, notice.body);
+    errdefer alloc.free(body);
+    return .{
+        .topic = topic,
+        .tone = notice.tone,
+        .body = body,
+        .visibility = notice.visibility,
+        .detail = try alloc.dupe(u8, notice.detail),
+        .detail_visibility = notice.detail_visibility,
+        .at_ms = notice.at_ms,
+        .of_stopped_turn = notice.of_stopped_turn,
+    };
+}
+
+pub fn freeSemanticNotice(alloc: std.mem.Allocator, notice: SemanticNotice) void {
+    alloc.free(notice.topic);
+    alloc.free(notice.body);
+    alloc.free(notice.detail);
+}
+
+pub fn renderContextNoticeBody(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    var body: std.Io.Writer.Allocating = .init(alloc);
+    defer body.deinit();
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var needs_separator = false;
+    while (lines.next()) |line| {
+        if (needs_separator) try body.writer.writeByte('\n');
+        needs_separator = true;
+        if (std.mem.eql(u8, line, "[context]")) continue;
+        const legacy_prefix = "[context] ";
+        try body.writer.writeAll(if (std.mem.startsWith(u8, line, legacy_prefix)) line[legacy_prefix.len..] else line);
+    }
+    return body.toOwnedSlice();
+}
+
+test "context notice body drops legacy markers from every line" {
+    const body = try renderContextNoticeBody(
+        std.testing.allocator,
+        "[context] first\n[context] second\nalready semantic\n[context]\n",
+    );
+    defer std.testing.allocator.free(body);
+
+    try std.testing.expectEqualStrings("first\nsecond\nalready semantic\n\n", body);
+}
+
+pub const CredentialSource = enum {
+    vercel_oidc_token,
+    ai_gateway_api_key,
+    fx_login,
+    stored_key,
+    chatgpt_subscription,
+    grok_subscription,
+    gemini_api_key,
+    google_subscription,
+    host_managed,
+    configured,
+};
+
+pub const DirectCredentialLease = struct {
+    secret_bytes: []const u8 = "",
+    source: ?CredentialSource = null,
+    account_id: ?[]const u8 = null,
+    tenant_context: ?[]const u8 = null,
+};
+
+pub const CredentialLease = union(enum) {
+    direct: DirectCredentialLease,
+    host_managed,
+
+    pub fn secret(self: CredentialLease) ?[]const u8 {
+        return switch (self) {
+            .direct => |direct| if (direct.secret_bytes.len > 0) direct.secret_bytes else null,
+            .host_managed => null,
+        };
+    }
+
+    pub fn credentialSource(self: CredentialLease) ?CredentialSource {
+        return switch (self) {
+            .direct => |direct| direct.source,
+            .host_managed => .host_managed,
+        };
+    }
+
+    pub fn accountId(self: CredentialLease) ?[]const u8 {
+        return switch (self) {
+            .direct => |direct| direct.account_id,
+            .host_managed => null,
+        };
+    }
+
+    pub fn tenant(self: CredentialLease) ?[]const u8 {
+        return switch (self) {
+            .direct => |direct| direct.tenant_context,
+            .host_managed => null,
+        };
+    }
+};
+
+test "host-managed credential lease carries no local authority bytes" {
+    const lease: CredentialLease = .host_managed;
+    try std.testing.expect(lease.secret() == null);
+    try std.testing.expect(lease.accountId() == null);
+    try std.testing.expect(lease.tenant() == null);
+    try std.testing.expectEqual(CredentialSource.host_managed, lease.credentialSource().?);
+}
+
+test "empty direct credential lease preserves absent authority" {
+    const lease = CredentialLease{ .direct = .{} };
+    try std.testing.expect(lease.secret() == null);
+    try std.testing.expect(lease.credentialSource() == null);
+}
+
+pub fn parseCredentialSource(text: []const u8) ?CredentialSource {
+    const source = parseRuntimeCredentialSource(text) orelse return null;
+    return if (source == .host_managed or source == .configured) null else source;
+}
+
+pub fn parseRuntimeCredentialSource(text: []const u8) ?CredentialSource {
+    return std.meta.stringToEnum(CredentialSource, text);
+}
+
+test "credential source round trips through its persisted name" {
+    for (std.meta.tags(CredentialSource)) |source| {
+        if (source == .host_managed or source == .configured) continue;
+        try std.testing.expectEqual(source, parseCredentialSource(@tagName(source)).?);
+    }
+    try std.testing.expect(parseCredentialSource("keychain") == null);
+}
+
+test "host-managed authority is runtime-only and cannot be persisted" {
+    try std.testing.expect(parseCredentialSource("host_managed") == null);
+    try std.testing.expectEqual(
+        CredentialSource.host_managed,
+        parseRuntimeCredentialSource("host_managed").?,
+    );
+}
+
+pub const TurnPresentationOutcome = enum {
+    completed,
+    interrupted,
+    failed,
+    paused,
+};
+
+pub const TurnFinished = struct {
+    turn_id: u64,
+    outcome: TurnPresentationOutcome,
+    disposition: ?ProviderCompletionDisposition = null,
+};
+
+const output_limit_failure = "output_limit: the reply was cut off at its output-token limit";
+
+pub fn turnFailureFor(finished: TurnFinished) ?ModelFailureDiagnostic {
+    if (finished.outcome != .failed) return null;
+    const disposition = finished.disposition orelse return null;
+    return switch (disposition) {
+        .length_limited => ModelFailureDiagnostic.init(output_limit_failure),
+        else => null,
+    };
+}
+
+test "a turn that a cut reply failed reports the output limit" {
+    try std.testing.expectEqualStrings(
+        "output_limit: the reply was cut off at its output-token limit",
+        turnFailureFor(.{ .turn_id = 1, .outcome = .failed, .disposition = .length_limited }).?.view(),
+    );
+    try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .completed, .disposition = .length_limited }) == null);
+    try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .failed }) == null);
+    try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .failed, .disposition = .completed }) == null);
+}
+
+pub const ToolLifecycleId = struct {
+    turn_id: u64,
+    call_id: []const u8,
+};
+
+pub const ToolPresentationGroupId = struct {
+    turn_id: u64,
+    anchor_step_id: u64,
+};
+
+pub const ToolOutcomeKind = enum {
+    completed,
+    denied,
+    cancelled,
+    failed,
+    deferred,
+};
+
+pub const ToolOutcome = struct {
+    kind: ToolOutcomeKind,
+    summary: []const u8,
+};
+
+pub const McpToolName = struct {
+    server: []const u8,
+    tool: []const u8,
+};
+
+pub const CommandPlacement = enum {
+    local,
+    remote,
+    isolated,
+
+    pub fn runnerPhrase(self: CommandPlacement) ?[]const u8 {
+        return switch (self) {
+            .local => null,
+            .remote => "on remote",
+            .isolated => "on isolated",
+        };
+    }
+};
+
+pub const ToolLifecycleEvent = union(enum) {
+    provisional: struct {
+        id: ToolLifecycleId,
+        presentation_group_id: ?ToolPresentationGroupId = null,
+        tool_name: ?[]const u8,
+        activity_kind: ToolActivityKind,
+        arguments_json: ?[]const u8 = null,
+        mcp_tool: ?McpToolName = null,
+    },
+    authoritative_started: struct {
+        id: ToolLifecycleId,
+        presentation_group_id: ?ToolPresentationGroupId = null,
+        reconciles_provisional_call_id: ?[]const u8,
+        tool_name: []const u8,
+        activity_kind: ToolActivityKind,
+        arguments_json: ?[]const u8 = null,
+        own_arguments_json: ?[]const u8 = null,
+        place_after_current_transcript: bool = false,
+        resolved_display_target: ?[]const u8 = null,
+        mcp_tool: ?McpToolName = null,
+        command_placement: ?CommandPlacement = null,
+    },
+    progress: struct {
+        id: ToolLifecycleId,
+        text: []const u8,
+    },
+    terminal: struct {
+        id: ToolLifecycleId,
+        outcome: ToolOutcome,
+        result: ?[]const u8 = null,
+        result_memory: ?ToolResultMemory = null,
+        command_artifact_handle: ?[]const u8 = null,
+        check_found_command_ended: bool = false,
+        resolved_path: ?[]const u8 = null,
+    },
+    turn_finished: TurnFinished,
+};
+
+pub const TurnPhase = enum {
+    thinking,
+    generating,
+    running,
+    waiting_for_subagent,
+};
+
+pub const TurnPhaseUpdate = struct {
+    turn_id: u64,
+    step_id: u64,
+    phase: TurnPhase,
+};
+
+pub const StreamState = struct {
+    active: bool = false,
+    phase: TurnPhase = .thinking,
+    phase_step_id: u64 = 0,
+    chunks: usize = 0,
+    read_count: usize = 0,
+    list_count: usize = 0,
+    write_count: usize = 0,
+    edit_count: usize = 0,
+    open_count: usize = 0,
+    command_count: usize = 0,
+    subagent_count: usize = 0,
+    mcp_count: usize = 0,
+    token_progress: TurnTokenProgress = .{},
+    last_activity_kind: ?ToolActivityKind = null,
+    turn_started_ms: i64 = 0,
+    waiting_since_ms: i64 = 0,
+};
+
+pub const RouteRecoveryUnsafeReason = enum {
+    assistant_output,
+    tool_start,
+};
+
+pub const RouteRecoveryStatusTone = enum {
+    live,
+    warning,
+    success,
+    danger,
+};
+
+pub fn isRetryableServerStatus(code: u16) bool {
+    return code >= 500 and code <= 599 and code != 501 and code != 505;
+}
+
+pub const ModelRecoveryCause = enum {
+    network_interrupted,
+    connectivity_lost,
+    response_interrupted,
+    provider_stream_timeout,
+    provider_unavailable,
+    rate_limited,
+    authentication,
+    request_limit_reached,
+    compaction_prepared,
+};
+
+pub const ModelRecoveryAction = enum {
+    retrying_request,
+    continuing_response,
+    regenerating_tool,
+    continuing_after_tool,
+    reconciling_tool,
+    waiting_for_connectivity,
+    checking_liveness,
+    paused,
+    delivering_response,
+};
+
+pub const ModelFailureDiagnostic = struct {
+    pub const max_bytes: usize = 256;
+
+    bytes: [max_bytes]u8 = @splat(0),
+    len: u16 = 0,
+
+    pub fn defaultTextForCause(cause: ModelRecoveryCause) []const u8 {
+        return switch (cause) {
+            .network_interrupted => "NetworkInterrupted",
+            .connectivity_lost => "ConnectionUnavailable",
+            .response_interrupted => "StreamInterrupted",
+            .provider_stream_timeout => "gateway_stream_timeout",
+            .provider_unavailable => "provider_error",
+            .rate_limited => "HTTP 429",
+            .authentication => "AuthenticationExpired",
+            .request_limit_reached => "ProviderRequestLimitReached",
+            .compaction_prepared => "CompactionPrepared",
+        };
+    }
+
+    pub fn init(text: []const u8) ModelFailureDiagnostic {
+        var diagnostic: ModelFailureDiagnostic = .{};
+        if (text.len <= max_bytes) {
+            @memcpy(diagnostic.bytes[0..text.len], text);
+            diagnostic.len = @intCast(text.len);
+            return diagnostic;
+        }
+
+        const marker = "...";
+        const prefix = text_utils.utf8PrefixByBytes(text, max_bytes - marker.len);
+        @memcpy(diagnostic.bytes[0..prefix.len], prefix);
+        @memcpy(diagnostic.bytes[prefix.len .. prefix.len + marker.len], marker);
+        diagnostic.len = @intCast(prefix.len + marker.len);
+        return diagnostic;
+    }
+
+    pub fn view(self: *const ModelFailureDiagnostic) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    pub fn humanText(self: *const ModelFailureDiagnostic, buf: []u8) []const u8 {
+        return plainErrorText(self.view(), buf);
+    }
+};
+
+pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
+    const pairs = .{
+        .{ "ReadFailed", "connection dropped" },
+        .{ "WriteFailed", "connection dropped" },
+        .{ "EndOfStream", "connection closed" },
+        .{ "HttpConnectionClosing", "connection closed" },
+        .{ "ConnectionResetByPeer", "connection reset" },
+        .{ "ConnectionRefused", "connection refused" },
+        .{ "ConnectionTimedOut", "connection timed out" },
+        .{ "ConnectionSetupTimedOut", "connection took too long to open" },
+        .{ "TlsInitializationFailed", "couldn't make a secure connection" },
+        .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
+        .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
+        .{ "ProxyAuthenticationRequired", "the proxy rejected its credentials (407); check the user and password in HTTPS_PROXY" },
+        .{ "ProxyConnectFailed", "the proxy refused the connection" },
+        .{ "Timeout", "timed out" },
+        .{ "StreamStalled", "stream stalled" },
+        .{ "UnknownHostName", "cannot resolve host" },
+        .{ "NameServerFailure", "DNS lookup failed" },
+        .{ "NetworkUnreachable", "network unreachable" },
+        .{ "NetworkDown", "network is down" },
+        .{ "HostUnreachable", "host unreachable" },
+        .{ "NetworkInterrupted", "network interrupted" },
+        .{ "StreamInterrupted", "stream interrupted" },
+        .{ "InvalidGatewaySseEvent", "unreadable reply" },
+        .{ "InvalidOpenAICodexSseEvent", "unreadable reply" },
+        .{ "InvalidXaiGrokSseEvent", "unreadable reply" },
+        .{ "MalformedGatewaySseEvent", "unreadable reply" },
+        .{ "MalformedOpenAICodexSseEvent", "unreadable reply" },
+        .{ "MalformedXaiGrokSseEvent", "unreadable reply" },
+        .{ "MalformedChatCompletionsChunk", "unreadable reply" },
+        .{ "InvalidResponsesEvent", "unreadable reply" },
+        .{ "MalformedResponsesEvent", "unreadable reply" },
+        .{ "MalformedMessagesEvent", "unreadable reply" },
+        .{ "ResponsesEventTooLarge", "reply too large to read" },
+        .{ "InvalidProviderFinishReason", "unreadable reply" },
+        .{ "GatewaySseEventTooLarge", "reply too large to read" },
+        .{ "OpenAICodexSseEventTooLarge", "reply too large to read" },
+        .{ "XaiGrokSseEventTooLarge", "reply too large to read" },
+        .{ "AccessDenied", "permission denied" },
+        .{ "ReadOnlyFileSystem", "the disk is read-only" },
+        .{ "NoSpaceLeft", "the disk is full" },
+        .{ "FileTooBig", "a file-size limit was reached" },
+        .{ "InputOutput", "a disk read or write failed" },
+        .{ "OutputWriteFailed", "couldn't write the output" },
+        .{ "CompactionBlockedByHook", "a PreCompact hook stopped the summary this session needs" },
+    };
+    inline for (pairs) |pair| {
+        if (std.mem.eql(u8, raw, pair[0])) return pair[1];
+    }
+    if (!isErrorName(raw)) return raw;
+    var len: usize = 0;
+    for (raw, 0..) |c, i| {
+        const starts_word = i > 0 and std.ascii.isUpper(c) and
+            (std.ascii.isLower(raw[i - 1]) or (i + 1 < raw.len and std.ascii.isLower(raw[i + 1])));
+        if (starts_word) {
+            if (len >= buf.len) break;
+            buf[len] = ' ';
+            len += 1;
+        }
+        if (len >= buf.len) break;
+        buf[len] = std.ascii.toLower(c);
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+fn isErrorName(raw: []const u8) bool {
+    if (raw.len == 0 or !std.ascii.isUpper(raw[0])) return false;
+    var lower = false;
+    for (raw) |c| {
+        if (!std.ascii.isAlphanumeric(c)) return false;
+        lower = lower or std.ascii.isLower(c);
+    }
+    return lower;
+}
+
+pub const RouteRecoveryStatus = struct {
+    pub const label_max_bytes: usize = 512;
+
+    pub const Kind = enum {
+        waiting,
+        retrying,
+        need_user,
+        recovered,
+        failed,
+        terminal_provider_error,
+        unsafe_assistant_output,
+        unsafe_tool_start,
+        content_filter,
+    };
+
+    kind: Kind,
+    need: ?recovery.Status.Need = null,
+    text: recovery.Text = .{},
+    short: recovery.Text = .{},
+    attempt: usize = 0,
+    failure: ?recovery.Failure.Kind = null,
+    cause: ?ModelRecoveryCause = null,
+    diagnostic: ?ModelFailureDiagnostic = null,
+
+    pub fn fromRecovery(status: recovery.Status, attempt: usize) ?RouteRecoveryStatus {
+        const kind: Kind = switch (status.kind) {
+            .clear => return null,
+            .waiting => .waiting,
+            .retrying => .retrying,
+            .need_user => .need_user,
+        };
+        return .{
+            .kind = kind,
+            .need = status.need,
+            .text = status.text,
+            .short = status.short,
+            .attempt = attempt,
+        };
+    }
+
+    pub fn fromModule(self: RouteRecoveryStatus) bool {
+        return switch (self.kind) {
+            .waiting, .retrying, .need_user => true,
+            .recovered,
+            .failed,
+            .terminal_provider_error,
+            .unsafe_assistant_output,
+            .unsafe_tool_start,
+            .content_filter,
+            => false,
+        };
+    }
+
+    pub const Report = struct {
+        state: ReportedState,
+        attempt: usize,
+        cause: ?recovery.Failure.Kind = null,
+        need: ?recovery.Status.Need = null,
+        message: ?[]const u8 = null,
+
+        pub fn writeJson(self: Report, writer: *std.Io.Writer) !void {
+            try writer.writeAll("{\"state\":");
+            try text_utils.writeJsonCompact(@tagName(self.state), writer);
+            try writer.print(",\"attempt\":{d}", .{self.attempt});
+            if (self.cause) |cause| {
+                try writer.writeAll(",\"cause\":");
+                try text_utils.writeJsonCompact(@tagName(cause), writer);
+            }
+            if (self.need) |need| {
+                try writer.writeAll(",\"need\":");
+                try text_utils.writeJsonCompact(@tagName(need), writer);
+            }
+            if (self.message) |message| {
+                try writer.writeAll(",\"message\":");
+                try text_utils.writeJsonCompact(message, writer);
+            }
+            try writer.writeByte('}');
+        }
+    };
+
+    pub fn report(self: RouteRecoveryStatus, buf: []u8) Report {
+        const message = self.label(buf);
+        return .{
+            .state = self.reportedState(),
+            .attempt = self.attempt,
+            .cause = self.failure,
+            .need = self.need,
+            .message = if (message.len == 0) null else message,
+        };
+    }
+
+    pub const ReportedState = enum {
+        waiting,
+        retrying,
+        need_user,
+        recovered,
+        failed,
+        interrupted,
+    };
+
+    fn reportedState(self: RouteRecoveryStatus) ReportedState {
+        return switch (self.kind) {
+            .waiting => .waiting,
+            .retrying => .retrying,
+            .need_user => .need_user,
+            .recovered => .recovered,
+            .failed,
+            .terminal_provider_error,
+            .unsafe_assistant_output,
+            .unsafe_tool_start,
+            .content_filter,
+            => .failed,
+        };
+    }
+
+    pub fn tone(self: RouteRecoveryStatus) RouteRecoveryStatusTone {
+        return switch (self.kind) {
+            .retrying => .live,
+            .waiting, .need_user => .warning,
+            .recovered => .success,
+            .failed,
+            .terminal_provider_error,
+            .unsafe_assistant_output,
+            .unsafe_tool_start,
+            .content_filter,
+            => .danger,
+        };
+    }
+
+    pub fn label(self: RouteRecoveryStatus, buf: []u8) []const u8 {
+        if (self.text.len > 0) {
+            const len = @min(self.text.len, buf.len);
+            @memcpy(buf[0..len], self.text.bytes[0..len]);
+            return buf[0..len];
+        }
+        return switch (self.kind) {
+            .waiting, .retrying, .need_user, .recovered, .failed => "",
+            .terminal_provider_error => self.terminalLabel(buf),
+            .unsafe_assistant_output => self.fixedFailureLabel(
+                buf,
+                "Response interrupted",
+                "partial output preserved",
+            ),
+            .unsafe_tool_start => self.fixedFailureLabel(
+                buf,
+                "Tool state needs review",
+                "context preserved",
+            ),
+            .content_filter => self.fixedFailureLabel(buf, "blocked", "content filter"),
+        };
+    }
+
+    fn fixedFailureLabel(
+        self: RouteRecoveryStatus,
+        buf: []u8,
+        cause: []const u8,
+        action: []const u8,
+    ) []const u8 {
+        if (self.diagnostic) |diagnostic| {
+            var words: [ModelFailureDiagnostic.max_bytes]u8 = undefined;
+            return std.mem.print(
+                buf,
+                "⚠ {s} · {s} · {s}",
+                .{ cause, diagnostic.humanText(&words), action },
+            ) catch "⚠ Model response failed";
+        }
+        return std.mem.print(buf, "⚠ {s} · {s}", .{ cause, action }) catch "⚠ Model response failed";
+    }
+
+    fn causeDisplayName(cause: ModelRecoveryCause) []const u8 {
+        return switch (cause) {
+            .network_interrupted => "Network interrupted",
+            .connectivity_lost => "Connection lost",
+            .response_interrupted => "Response ended early",
+            .provider_stream_timeout => "Gateway stream timed out",
+            .provider_unavailable => "Provider unavailable",
+            .rate_limited => "Rate limited",
+            .authentication => "Authentication expired",
+            .request_limit_reached => "Provider request limit reached",
+            .compaction_prepared => "Saved compaction",
+        };
+    }
+
+    fn terminalLabel(self: RouteRecoveryStatus, buf: []u8) []const u8 {
+        const name = if (self.cause) |cause| causeDisplayName(cause) else "Provider unavailable";
+        const plural: []const u8 = if (self.attempt == 1) "" else "s";
+        if (self.diagnostic) |diagnostic| {
+            var words: [ModelFailureDiagnostic.max_bytes]u8 = undefined;
+            return std.mem.print(
+                buf,
+                "⚠ {s} · {s} · stopped after {d} attempt{s}",
+                .{ name, diagnostic.humanText(&words), self.attempt, plural },
+            ) catch "⚠ Model response recovery ended";
+        }
+        return std.mem.print(
+            buf,
+            "⚠ {s} · stopped after {d} attempt{s}",
+            .{ name, self.attempt, plural },
+        ) catch "⚠ Model response recovery ended";
+    }
+};
+
+pub fn testRecoveryText(comptime value: []const u8) recovery.Text {
+    if (value.len > recovery.Text.capacity) {
+        @compileError("recovery text is longer than recovery.Text.capacity: " ++ value);
+    }
+    var text: recovery.Text = .{};
+    @memcpy(text.bytes[0..value.len], value);
+    text.len = value.len;
+    return text;
+}
+
+test "route recovery status carries the module's status and labels with its text" {
+    const module: recovery.Status = .{
+        .kind = .need_user,
+        .need = .content_filter,
+        .text = testRecoveryText("Blocked by the content filter · press Esc and rephrase"),
+        .short = testRecoveryText("Blocked by content filter · Esc, then rephrase"),
+    };
+    const status = RouteRecoveryStatus.fromRecovery(module, 3).?;
+    try std.testing.expectEqual(RouteRecoveryStatus.Kind.need_user, status.kind);
+    try std.testing.expectEqual(recovery.Status.Need.content_filter, status.need.?);
+    try std.testing.expectEqual(@as(usize, 3), status.attempt);
+    try std.testing.expect(status.fromModule());
+    try std.testing.expectEqualStrings("Blocked by content filter · Esc, then rephrase", status.short.slice());
+
+    var label_buf: [RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+    const label = status.label(&label_buf);
+    try std.testing.expectEqualStrings("Blocked by the content filter · press Esc and rephrase", label);
+    try std.testing.expectEqual(@intFromPtr(&label_buf), @intFromPtr(label.ptr));
+
+    try std.testing.expect(RouteRecoveryStatus.fromRecovery(.{ .kind = .clear }, 3) == null);
+}
+
+test "route recovery terminal label names the cause, diagnostic, and attempts" {
+    var label_buf: [RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "⚠ Provider unavailable · HTTP 503 · no_available_providers: No providers are currently available · stopped after 4 attempts",
+        (RouteRecoveryStatus{
+            .kind = .terminal_provider_error,
+            .attempt = 4,
+            .cause = .provider_unavailable,
+            .diagnostic = ModelFailureDiagnostic.init(
+                "HTTP 503 · no_available_providers: No providers are currently available",
+            ),
+        }).label(&label_buf),
+    );
+    try std.testing.expectEqualStrings(
+        "⚠ Response ended early · stream interrupted · stopped after 1 attempt",
+        (RouteRecoveryStatus{
+            .kind = .terminal_provider_error,
+            .attempt = 1,
+            .cause = .response_interrupted,
+            .diagnostic = ModelFailureDiagnostic.init("StreamInterrupted"),
+        }).label(&label_buf),
+    );
+    try std.testing.expectEqualStrings(
+        "⚠ Tool state needs review · context preserved",
+        (RouteRecoveryStatus{ .kind = .unsafe_tool_start }).label(&label_buf),
+    );
+}
+
+test "recovery reports write the shape fx ask and ACP share" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var label_buf: [RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+
+    const cases = [_]struct { status: RouteRecoveryStatus, json: []const u8 }{
+        .{
+            .status = .{ .kind = .waiting, .text = testRecoveryText("Gateway error · next try in 2s · attempt 1 · 0s"), .attempt = 1 },
+            .json = "{\"state\":\"waiting\",\"attempt\":1,\"message\":\"Gateway error · next try in 2s · attempt 1 · 0s\"}",
+        },
+        .{
+            .status = .{ .kind = .need_user, .need = .content_filter, .text = testRecoveryText("Blocked by the content filter · press Esc and rephrase"), .attempt = 2 },
+            .json = "{\"state\":\"need_user\",\"attempt\":2,\"need\":\"content_filter\",\"message\":\"Blocked by the content filter · press Esc and rephrase\"}",
+        },
+        .{ .status = .{ .kind = .recovered, .attempt = 3 }, .json = "{\"state\":\"recovered\",\"attempt\":3}" },
+        .{
+            .status = .{ .kind = .recovered, .attempt = 3, .failure = .rate_limited },
+            .json = "{\"state\":\"recovered\",\"attempt\":3,\"cause\":\"rate_limited\"}",
+        },
+        .{ .status = .{ .kind = .failed, .attempt = 2 }, .json = "{\"state\":\"failed\",\"attempt\":2}" },
+        .{
+            .status = .{ .kind = .unsafe_tool_start, .attempt = 1 },
+            .json = "{\"state\":\"failed\",\"attempt\":1,\"message\":\"⚠ Tool state needs review · context preserved\"}",
+        },
+    };
+    for (cases) |case| {
+        out.clearRetainingCapacity();
+        try case.status.report(&label_buf).writeJson(&out.writer);
+        try std.testing.expectEqualStrings(case.json, out.written());
+    }
+
+    out.clearRetainingCapacity();
+    try (RouteRecoveryStatus.Report{ .state = .interrupted, .attempt = 4, .message = "Interrupted turn" }).writeJson(&out.writer);
+    try std.testing.expectEqualStrings("{\"state\":\"interrupted\",\"attempt\":4,\"message\":\"Interrupted turn\"}", out.written());
+}
+
+test "model failure diagnostics read as plain words" {
+    var buf: [ModelFailureDiagnostic.max_bytes]u8 = undefined;
+    const cases = [_]struct { raw: []const u8, plain: []const u8 }{
+        .{ .raw = "ReadFailed", .plain = "connection dropped" },
+        .{ .raw = "TlsInitializationFailed", .plain = "couldn't make a secure connection" },
+        .{ .raw = "NoSpaceLeft", .plain = "the disk is full" },
+        .{ .raw = "WriteFailed", .plain = "connection dropped" },
+        .{ .raw = "OutputWriteFailed", .plain = "couldn't write the output" },
+        .{ .raw = "InvalidGatewaySseEvent", .plain = "unreadable reply" },
+        .{ .raw = "InvalidOpenAICodexSseEvent", .plain = "unreadable reply" },
+        .{ .raw = "InvalidXaiGrokSseEvent", .plain = "unreadable reply" },
+        .{ .raw = "OpenAICodexSseEventTooLarge", .plain = "reply too large to read" },
+        .{ .raw = "InvalidProviderCompletion", .plain = "invalid provider completion" },
+        .{ .raw = "HTTPRequestFailed", .plain = "http request failed" },
+        .{ .raw = "HTTP 503 · no_available_providers: No providers are currently available", .plain = "HTTP 503 · no_available_providers: No providers are currently available" },
+        .{ .raw = "provider_error", .plain = "provider_error" },
+        .{ .raw = "HTTP", .plain = "HTTP" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.plain, ModelFailureDiagnostic.init(case.raw).humanText(&buf));
+    }
+}
+
+test "plain error text cuts a split name short instead of overrunning" {
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("invalid ", plainErrorText("InvalidProviderCompletion", &buf));
+}
+
+test "model failure diagnostic truncation is bounded and utf8 safe" {
+    const long = "provider_error: " ++ text_utils.repeat("é", 200);
+    const diagnostic = ModelFailureDiagnostic.init(long);
+
+    try std.testing.expect(diagnostic.view().len <= ModelFailureDiagnostic.max_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(diagnostic.view()));
+    try std.testing.expect(std.mem.endsWith(u8, diagnostic.view(), "..."));
+}
+
+pub const ChatRole = enum {
+    system,
+    user,
+    assistant,
+    tool,
+};
+
+pub const FinalToolIdentity = enum {
+    valid,
+    absent,
+    empty,
+    wrong_type,
+};
+
+pub const ToolExecutionProvenance = enum {
+    fx_local,
+    provider_executed,
+};
+
+pub const ProviderResultIdentityFailure = enum {
+    absent,
+    empty,
+    wrong_type,
+    unmatched,
+    ambiguous,
+    missing_result,
+    incomplete_streamed_input,
+    invalid_tool_input,
+    conflicting_tool_name,
+    malformed_provider_executed,
+    provenance_contradiction,
+    malformed_preliminary,
+    duplicate_result,
+};
+
+pub const ToolArgumentIntegrity = enum {
+    valid,
+    malformed_json,
+    non_object_json,
+
+    pub fn classifySerialized(
+        alloc: std.mem.Allocator,
+        serialized: []const u8,
+    ) std.mem.Allocator.Error!ToolArgumentIntegrity {
+        if (json_depth.exceedsDepth(serialized, json_depth.stringify_max_depth)) return .malformed_json;
+        var parsed = std.json.parseFromSlice(std.json.Value, alloc, serialized, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .malformed_json,
+        };
+        defer parsed.deinit();
+        return .valid;
+    }
+
+    pub fn classifyFunctionInput(
+        alloc: std.mem.Allocator,
+        serialized: []const u8,
+    ) std.mem.Allocator.Error!ToolArgumentIntegrity {
+        const integrity = try classifySerialized(alloc, serialized);
+        if (integrity != .valid) return integrity;
+        return if (std.mem.trimStart(u8, serialized, " \t\r\n")[0] == '{') .valid else .non_object_json;
+    }
+};
+
+pub const SavedArguments = struct {
+    arguments_json: []const u8,
+    argument_integrity: ToolArgumentIntegrity,
+};
+
+pub fn savedArguments(arguments_json: []const u8, argument_integrity: ToolArgumentIntegrity) SavedArguments {
+    if (argument_integrity == .valid and json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) {
+        return .{ .arguments_json = "{}", .argument_integrity = .malformed_json };
+    }
+    return .{ .arguments_json = arguments_json, .argument_integrity = argument_integrity };
+}
+
+pub const ToolArgumentDiagnostic = struct {
+    pub const Failure = enum {
+        truncated,
+        syntax_error,
+        rejected_value,
+    };
+
+    failure: Failure,
+    input_bytes: usize,
+    error_offset: ?usize,
+
+    pub fn diagnose(scratch: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error!ToolArgumentDiagnostic {
+        var scanner = std.json.Scanner.initCompleteInput(scratch, raw);
+        defer scanner.deinit();
+        var position: std.json.Diagnostics = .{};
+        scanner.enableDiagnostics(&position);
+        while (true) {
+            const token = scanner.next() catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.UnexpectedEndOfInput, error.BufferUnderrun => .{
+                    .failure = .truncated,
+                    .input_bytes = raw.len,
+                    .error_offset = raw.len,
+                },
+                error.SyntaxError => .{
+                    .failure = .syntax_error,
+                    .input_bytes = raw.len,
+                    .error_offset = @min(raw.len, std.math.cast(usize, position.getByteOffset()) orelse raw.len),
+                },
+            };
+            if (token == .end_of_document) return .{
+                .failure = .rejected_value,
+                .input_bytes = raw.len,
+                .error_offset = null,
+            };
+        }
+    }
+};
+
+pub const McpToolBinding = struct {
+    runtime_generation: u64,
+    connection_generation: u64,
+    catalog_generation: u64,
+    auth_generation: u64,
+    authority_id: u64 = 0,
+    definition_digest: [32]u8 = @splat(0),
+
+    pub fn sameDefinition(self: McpToolBinding, other: McpToolBinding) bool {
+        return self.runtime_generation == other.runtime_generation and
+            self.authority_id == other.authority_id and
+            std.mem.eql(u8, &self.definition_digest, &other.definition_digest);
+    }
+};
+
+pub const ToolboxLookup = struct {
+    permission: []const u8,
+    target: []const u8,
+};
+
+pub const ToolCall = struct {
+    id: []const u8,
+    name: []const u8,
+    arguments_json: []const u8,
+    argument_integrity: ToolArgumentIntegrity = .valid,
+    argument_diagnostic: ?ToolArgumentDiagnostic = null,
+    provisional_id: ?[]const u8 = null,
+    provider_result: ?[]const u8 = null,
+    final_identity: FinalToolIdentity = .valid,
+    provenance: ToolExecutionProvenance = .fx_local,
+    resolved_display_target: ?[]const u8 = null,
+    carried_by: ?[]const u8 = null,
+    toolbox_lookup: ?ToolboxLookup = null,
+    command_placement: ?CommandPlacement = null,
+
+    pub fn calledName(self: ToolCall) []const u8 {
+        return self.carried_by orelse self.name;
+    }
+};
+
+pub const mcp_tool_prefix = "mcp_";
+
+pub fn isMcpToolName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, mcp_tool_prefix);
+}
+
+pub const WebSearchProgress = union(enum) {
+    query_started: []const u8,
+    results_received: struct {
+        query: []const u8,
+        result_count: usize,
+    },
+};
+
+pub const WebSearchCompletion = struct {
+    searches: u32,
+    duration_ms: u64,
+};
+
+pub const WebFetchProgress = union(enum) {
+    fetching: []const u8,
+    converting: []const u8,
+};
+
+pub const WebFetchArtifactState = enum {
+    none,
+    stored,
+    unavailable,
+};
+
+pub const WebFetchCompletion = struct {
+    pub const max_url_len: usize = 192;
+
+    url_buf: [max_url_len]u8 = @splat(0),
+    url_len: u8 = 0,
+    bytes: u64 = 0,
+    status: u16 = 0,
+    duration_ms: u64 = 0,
+    cache_hit: bool = false,
+    artifact_state: WebFetchArtifactState = .none,
+
+    pub fn setUrl(self: *WebFetchCompletion, url_value: []const u8) void {
+        const n = @min(url_value.len, max_url_len);
+        if (n > 0) @memcpy(self.url_buf[0..n], url_value[0..n]);
+        self.url_len = @intCast(n);
+    }
+
+    pub fn url(self: *const WebFetchCompletion) []const u8 {
+        return self.url_buf[0..self.url_len];
+    }
+};
+
+pub const SubagentStatus = struct {
+    session_title: ?[]const u8 = null,
+    model: []const u8,
+    effort: ReasoningEffort,
+    input_tokens: u64,
+    context_window: ?u32,
+};
+
+pub const SubagentStatusRenderer = struct {
+    ctx: *anyopaque,
+    render_fn: *const fn (*anyopaque, buf: []u8, SubagentStatus) []const u8,
+
+    pub fn render(self: SubagentStatusRenderer, buf: []u8, status: SubagentStatus) []const u8 {
+        return self.render_fn(self.ctx, buf, status);
+    }
+};
+
+pub const PersistedToolStatus = enum {
+    success,
+    failure,
+};
+
+pub const FileEvidenceAction = enum {
+    read,
+    write,
+    edit,
+    delete,
+    rename,
+    copy,
+    search,
+    list,
+    unknown,
+};
+
+pub const CommittedFilePresentationKind = enum {
+    added,
+    edited,
+};
+
+pub const CommittedFilePresentationLineKind = enum {
+    context,
+    addition,
+    deletion,
+    elision,
+    notice,
+};
+
+pub const CommittedFilePresentationLine = struct {
+    kind: CommittedFilePresentationLineKind,
+    old_line: ?u32 = null,
+    new_line: ?u32 = null,
+    text: []const u8,
+};
+
+pub const CommittedFilePresentation = struct {
+    path: []const u8,
+    kind: CommittedFilePresentationKind,
+    lines: []const CommittedFilePresentationLine,
+    additions: usize,
+    deletions: usize,
+    truncated: bool,
+    previous_content: ?[]const u8 = null,
+    after_content: ?[]const u8 = null,
+    lifecycle_id: ?ToolLifecycleId = null,
+    content_handle: ?[]const u8 = null,
+    review_lines: ?[]const CommittedFilePresentationLine = null,
+
+    pub fn jsonStringify(self: CommittedFilePresentation, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(CommittedFilePresentation).@"struct".field_names) |field_name| {
+            const optional = comptime std.mem.eql(u8, field_name, "review_lines");
+            if (!optional or self.review_lines != null) {
+                try writer.objectField(field_name);
+                try writer.write(@field(self, field_name));
+            }
+        }
+        try writer.endObject();
+    }
+};
+
+pub fn committedFilePresentationContentSourceValid(
+    presentation: CommittedFilePresentation,
+) bool {
+    if (presentation.review_lines != null) {
+        return presentation.previous_content == null and
+            presentation.after_content == null and
+            presentation.content_handle == null;
+    }
+    const handle = presentation.content_handle orelse return true;
+    return presentation.previous_content == null and
+        presentation.after_content == null and
+        std.mem.startsWith(u8, handle, "diff-") and
+        std.mem.endsWith(u8, handle, ".json");
+}
+
+pub const PersistedToolResult = struct {
+    tool_images: []ToolImage = &.{},
+    tool_image_handle: ?[]u8 = null,
+    tool_call_id: []u8,
+    tool_name: []u8,
+    status: PersistedToolStatus,
+    output: []u8,
+    output_handle: ?[]u8 = null,
+    preview: ?[]u8 = null,
+    output_bytes: usize,
+    stored_output_bytes: usize,
+    truncated: bool = false,
+    provider_native: bool = false,
+    review_feedback: bool = false,
+    created_at_ms: i64 = 0,
+    permission_feedback: [][]u8 = &.{},
+    committed_file_presentation: ?CommittedFilePresentation = null,
+    command_output_replay: ?CommandOutputReplay = null,
+    command_process_presentation: ?CommandProcessPresentation = null,
+    terminal_action_presentation: ?TerminalActionPresentation = null,
+    subagent_started: bool = false,
+    opened_record: ?OpenedRecord = null,
+    display_output: ?[]u8 = null,
+};
+
+pub const OpenedRecord = struct {
+    kind: Kind,
+    target: []const u8,
+
+    pub const Kind = enum { read, search, run, fetch, edit, write, mcp };
+
+    pub const max_target_bytes = 1024;
+
+    pub fn validTarget(target: []const u8) bool {
+        return target.len > 0 and target.len <= max_target_bytes and std.unicode.utf8ValidateSlice(target);
+    }
+};
+
+pub fn dupeOpenedRecord(alloc: std.mem.Allocator, record: ?OpenedRecord) !?OpenedRecord {
+    const value = record orelse return null;
+    return .{ .kind = value.kind, .target = try alloc.dupe(u8, value.target) };
+}
+
+pub fn freeOpenedRecord(alloc: std.mem.Allocator, record: ?OpenedRecord) void {
+    if (record) |value| alloc.free(value.target);
+}
+
+pub const CommandOutputReplayDescriptor = struct {
+    handle: []const u8,
+    framed_bytes: usize,
+};
+
+pub const CommandOutputReplay = union(enum) {
+    available: CommandOutputReplayDescriptor,
+    unavailable,
+};
+
+pub const CancelledCommandPresentation = struct {
+    output_replay: ?CommandOutputReplay = null,
+    command_artifact_handle: ?[]const u8 = null,
+};
+
+pub const CancelledWaitPresentation = struct {
+    waited_for: ?[]const u8 = null,
+};
+
+pub const CommandProcessPresentation = union(enum) {
+    exit_code: i64,
+    signal: u32,
+    timed_out,
+    output_capture_failed,
+};
+
+pub const TerminalReturnPresentation = union(enum) {
+    started,
+    condition_met,
+    safety_ceiling,
+    cancelled,
+    exited: i32,
+    signal: u32,
+};
+
+pub const TerminalFailurePresentation = enum {
+    invalid_request,
+    path_outside_workspace,
+    unsupported_host,
+    shell_unavailable,
+    pty_unavailable,
+    startup_failed,
+    process_identity_unavailable,
+    session_lost,
+    session_not_found,
+    invalid_lifecycle,
+    authority_denied,
+    authority_retired,
+    lease_conflict,
+    cursor_gap,
+    screen_unavailable,
+    protocol_incompatible,
+    capacity_exceeded,
+    cancelled,
+
+    pub fn detail(self: TerminalFailurePresentation) []const u8 {
+        return switch (self) {
+            .invalid_request => "invalid request",
+            .path_outside_workspace => "path is outside the workspace",
+            .unsupported_host => "terminal host is unavailable",
+            .shell_unavailable => "terminal shell is unavailable",
+            .pty_unavailable => "terminal PTY is unavailable",
+            .startup_failed => "terminal startup failed",
+            .process_identity_unavailable => "terminal process identity is unavailable",
+            .session_lost => "terminal session was lost",
+            .session_not_found => "terminal session not found",
+            .invalid_lifecycle => "terminal session is in an invalid lifecycle state",
+            .authority_denied => "terminal authority denied",
+            .authority_retired => "saved terminal authority is from an older fx version; start a new terminal",
+            .lease_conflict => "terminal control lease conflict",
+            .cursor_gap => "terminal output cursor gap",
+            .screen_unavailable => "terminal screen is unavailable",
+            .protocol_incompatible => "terminal protocol is incompatible",
+            .capacity_exceeded => "terminal capacity exceeded",
+            .cancelled => "terminal action was cancelled",
+        };
+    }
+};
+
+pub const TerminalActionPresentation = union(enum) {
+    returned: TerminalReturnPresentation,
+    failed: TerminalFailurePresentation,
+
+    pub fn outcomeKind(self: TerminalActionPresentation) ToolOutcomeKind {
+        return switch (self) {
+            .returned => |returned| switch (returned) {
+                .started, .condition_met, .safety_ceiling => .completed,
+                .cancelled => .cancelled,
+                .exited => |code| if (code == 0) .completed else .failed,
+                .signal => .failed,
+            },
+            .failed => |failed| if (failed == .cancelled)
+                .cancelled
+            else
+                .failed,
+        };
+    }
+};
+
+pub const deferred_tool_result_output = "Not executed";
+pub const context_deferred_tool_result_output = "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.";
+pub const context_deferred_tool_status_label = "Reading project instructions before continuing:";
+pub const scoped_instructions_pending_tool_result_output = "Not executed: new scoped project instructions apply to this path. Reissue this tool call so fx can load them before execution.";
+pub const target_changed_tool_result_output = "Not executed: the target of this call changed after this step was prepared. Reissue the call to run it on the current target.";
+pub const target_unavailable_tool_result_output = "Not executed: the target of this call was deleted or can no longer be resolved after this step was prepared. Reissue the call if you still want to run it.";
+pub const file_mutation_target_changed_tool_result_output = "Not executed: the file target of this mutation changed after this step was prepared. Reissue the call to prepare and run it on the current target.";
+pub const non_file_mutation_tool_result_output = "Not executed: this tool does not use built-in file-mutation target verification.";
+
+pub fn isContextDeferredToolResult(result: PersistedToolResult) bool {
+    return result.status == .failure and
+        std.mem.eql(u8, result.output, context_deferred_tool_result_output);
+}
+
+pub fn isDeferredToolResult(result: PersistedToolResult) bool {
+    return result.status == .failure and
+        (std.mem.eql(u8, result.output, deferred_tool_result_output) or
+            std.mem.eql(u8, result.output, context_deferred_tool_result_output) or
+            std.mem.eql(u8, result.output, scoped_instructions_pending_tool_result_output) or
+            std.mem.eql(u8, result.output, target_changed_tool_result_output) or
+            std.mem.eql(u8, result.output, target_unavailable_tool_result_output) or
+            std.mem.eql(u8, result.output, file_mutation_target_changed_tool_result_output) or
+            std.mem.eql(u8, result.output, non_file_mutation_tool_result_output));
+}
+
+test "persisted deferred tool result classifier is exact" {
+    var result = PersistedToolResult{
+        .tool_call_id = @constCast("call_deferred"),
+        .tool_name = @constCast("read_file"),
+        .status = .failure,
+        .output = @constCast(deferred_tool_result_output),
+        .output_bytes = deferred_tool_result_output.len,
+        .stored_output_bytes = deferred_tool_result_output.len,
+    };
+
+    try std.testing.expect(isDeferredToolResult(result));
+    try std.testing.expect(!isContextDeferredToolResult(result));
+
+    result.status = .success;
+    try std.testing.expect(!isDeferredToolResult(result));
+    try std.testing.expect(!isContextDeferredToolResult(result));
+
+    result.status = .failure;
+    result.output = @constCast("Not executed\n");
+    try std.testing.expect(!isDeferredToolResult(result));
+
+    result.output = @constCast("not executed");
+    try std.testing.expect(!isDeferredToolResult(result));
+
+    result.output = @constCast("tool failed");
+    try std.testing.expect(!isDeferredToolResult(result));
+
+    result.output = @constCast(context_deferred_tool_result_output);
+    try std.testing.expect(isDeferredToolResult(result));
+    try std.testing.expect(isContextDeferredToolResult(result));
+
+    result.output = @constCast(scoped_instructions_pending_tool_result_output);
+    try std.testing.expect(isDeferredToolResult(result));
+    try std.testing.expect(!isContextDeferredToolResult(result));
+
+    result.output = @constCast(scoped_instructions_pending_tool_result_output ++ "\n");
+    try std.testing.expect(!isDeferredToolResult(result));
+
+    result.status = .success;
+    result.output = @constCast(scoped_instructions_pending_tool_result_output);
+    try std.testing.expect(!isDeferredToolResult(result));
+
+    result.status = .failure;
+    for ([_][]const u8{
+        target_changed_tool_result_output,
+        target_unavailable_tool_result_output,
+        file_mutation_target_changed_tool_result_output,
+        non_file_mutation_tool_result_output,
+    }) |output| {
+        result.output = @constCast(output);
+        try std.testing.expect(isDeferredToolResult(result));
+        try std.testing.expect(!isContextDeferredToolResult(result));
+    }
+
+    result.status = .success;
+    result.output = @constCast(target_changed_tool_result_output);
+    try std.testing.expect(!isDeferredToolResult(result));
+}
+
+test "mid-step target freshness reasons stay true for both internal and external changes" {
+    try std.testing.expectEqualStrings(
+        "Not executed: the target of this call changed after this step was prepared. Reissue the call to run it on the current target.",
+        target_changed_tool_result_output,
+    );
+    try std.testing.expectEqualStrings(
+        "Not executed: the target of this call was deleted or can no longer be resolved after this step was prepared. Reissue the call if you still want to run it.",
+        target_unavailable_tool_result_output,
+    );
+    try std.testing.expectEqualStrings(
+        "Not executed: the file target of this mutation changed after this step was prepared. Reissue the call to prepare and run it on the current target.",
+        file_mutation_target_changed_tool_result_output,
+    );
+    for ([_][]const u8{
+        target_changed_tool_result_output,
+        target_unavailable_tool_result_output,
+        file_mutation_target_changed_tool_result_output,
+    }) |output| {
+        try std.testing.expect(std.mem.startsWith(u8, output, "Not executed: "));
+        try std.testing.expect(std.mem.find(u8, output, "an earlier call in this step") == null);
+    }
+}
+
+pub const ToolResultMemory = struct {
+    review_feedback: bool = false,
+    tool_images: []const ToolImage = &.{},
+    tool_image_handle: ?[]const u8 = null,
+    output_handle: ?[]const u8 = null,
+    preview: ?[]const u8 = null,
+    notice: ?[]const u8 = null,
+    output_bytes: usize = 0,
+    stored_output_bytes: usize = 0,
+    truncated: bool = false,
+    model_view_covers_full_file: ?bool = null,
+    committed_file_presentation: ?CommittedFilePresentation = null,
+    command_output_replay: ?CommandOutputReplay = null,
+    command_process_presentation: ?CommandProcessPresentation = null,
+    terminal_action_presentation: ?TerminalActionPresentation = null,
+    quiet_crossing: ?QuietCrossing = null,
+    subagent_started: bool = false,
+    opened_record: ?OpenedRecord = null,
+    command_placement: ?CommandPlacement = null,
+    display_output: ?[]const u8 = null,
+};
+
+pub const QuietCrossing = struct {
+    command: []const u8,
+    quiet_ms: u64,
+    activity: quiet_notice.Activity = .{},
+};
+
+pub const ToolExecutionStep = struct {
+    assistant: ?[]u8 = null,
+    tool_calls: []ToolCall = &.{},
+    tool_results: []PersistedToolResult = &.{},
+    provider_replay: ?ProviderReplay = null,
+};
+
+pub const PersistedSteering = struct {
+    text: []u8,
+    assistant_prefix: ?[]u8 = null,
+    after_tool_step_count: usize,
+    input_id: ?u64 = null,
+};
+
+pub const ContextNoteSource = struct {
+    path: []const u8,
+    stamp: u64,
+};
+
+pub const PersistedContextNote = struct {
+    text: []u8,
+    after_tool_step_count: usize,
+    sources: []ContextNoteSource = &.{},
+};
+
+pub const ModelCallPurpose = enum { turn, compaction };
+
+pub const ModelCallOutcome = enum { completed, failed, cancelled };
+
+pub const RequestEstimate = struct {
+    serialized_bytes: u64,
+    text_tokens: u64,
+    estimated_input_tokens: u64,
+    image_identity: ?[32]u8 = null,
+    compaction_count: ?u64 = null,
+};
+
+pub const ModelCallRecord = struct {
+    at_ms: i64,
+    elapsed_ms: u64 = 0,
+    purpose: ModelCallPurpose = .turn,
+    outcome: ModelCallOutcome = .completed,
+    provider: []const u8,
+    model: []const u8,
+    served_by: ?[]const u8 = null,
+    served_model: ?[]const u8 = null,
+    generation_id: ?[]const u8 = null,
+    finish: ?[]const u8 = null,
+    failure: ?[]const u8 = null,
+    retry_after_s: ?u32 = null,
+    next_try: ?u32 = null,
+    recovered_on_try: ?u32 = null,
+    resent_as_try: ?u32 = null,
+    showed_text: bool = false,
+    input_tokens: ?u64 = null,
+    output_tokens: ?u64 = null,
+    after_tool_step_count: usize = 0,
+    after_steering_count: usize = 0,
+    request_estimate: ?RequestEstimate = null,
+};
+
+pub const model_call_text_max_bytes = 256;
+
+pub fn validModelCallText(text: []const u8) bool {
+    return validCallRecordText(text, model_call_text_max_bytes);
+}
+
+pub fn validModelCallModel(text: []const u8) bool {
+    return validCallRecordText(text, durable_model.max_bytes);
+}
+
+fn validCallRecordText(text: []const u8, max_bytes: usize) bool {
+    if (text.len == 0 or text.len > max_bytes) return false;
+    if (!std.unicode.utf8ValidateSlice(text)) return false;
+    for (text) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+    return true;
+}
+
+pub fn dupeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallRecord) ![]ModelCallRecord {
+    const copies = try alloc.alloc(ModelCallRecord, records.len);
+    var done: usize = 0;
+    errdefer {
+        for (copies[0..done]) |copy| freeModelCallRecordStrings(alloc, copy);
+        alloc.free(copies);
+    }
+    for (records, copies) |record, *copy| {
+        copy.* = try dupeModelCallRecord(alloc, record);
+        done += 1;
+    }
+    return copies;
+}
+
+pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !ModelCallRecord {
+    var copy = record;
+    copy.provider = try alloc.dupe(u8, record.provider);
+    errdefer alloc.free(copy.provider);
+    copy.model = try alloc.dupe(u8, record.model);
+    errdefer alloc.free(copy.model);
+    copy.served_by = try dupeOptionalText(alloc, record.served_by);
+    errdefer if (copy.served_by) |text| alloc.free(text);
+    copy.served_model = try dupeOptionalText(alloc, record.served_model);
+    errdefer if (copy.served_model) |text| alloc.free(text);
+    copy.generation_id = try dupeOptionalText(alloc, record.generation_id);
+    errdefer if (copy.generation_id) |text| alloc.free(text);
+    copy.finish = try dupeOptionalText(alloc, record.finish);
+    errdefer if (copy.finish) |text| alloc.free(text);
+    copy.failure = try dupeOptionalText(alloc, record.failure);
+    return copy;
+}
+
+fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
+    return if (text) |value| try alloc.dupe(u8, value) else null;
+}
+
+pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
+    alloc.free(record.provider);
+    alloc.free(record.model);
+    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure }) |text| {
+        if (text) |value| alloc.free(value);
+    }
+}
+
+pub fn freeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallRecord) void {
+    for (records) |record| freeModelCallRecordStrings(alloc, record);
+    alloc.free(records);
+}
+
+pub const BridgeCallOutcome = enum {
+    completed,
+    failed,
+    cancelled,
+
+    pub fn toolOutcome(self: BridgeCallOutcome) ToolOutcomeKind {
+        return switch (self) {
+            .completed => .completed,
+            .failed => .failed,
+            .cancelled => .cancelled,
+        };
+    }
+};
+
+pub const BridgeCallRecord = struct {
+    call_id: []const u8,
+    request_id: []const u8,
+    tool: []const u8,
+    outcome: BridgeCallOutcome,
+};
+
+pub fn validBridgeCallRecord(record: BridgeCallRecord) bool {
+    inline for (.{ record.call_id, record.request_id, record.tool }) |text| {
+        if (!validModelCallText(text)) return false;
+    }
+    return true;
+}
+
+pub fn dupeBridgeCallRecord(alloc: std.mem.Allocator, record: BridgeCallRecord) !BridgeCallRecord {
+    const call_id = try alloc.dupe(u8, record.call_id);
+    errdefer alloc.free(call_id);
+    const request_id = try alloc.dupe(u8, record.request_id);
+    errdefer alloc.free(request_id);
+    return .{ .call_id = call_id, .request_id = request_id, .tool = try alloc.dupe(u8, record.tool), .outcome = record.outcome };
+}
+
+pub fn freeBridgeCallRecordStrings(alloc: std.mem.Allocator, record: BridgeCallRecord) void {
+    alloc.free(record.call_id);
+    alloc.free(record.request_id);
+    alloc.free(record.tool);
+}
+
+pub fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) ![]BridgeCallRecord {
+    const copies = try alloc.alloc(BridgeCallRecord, records.len);
+    var done: usize = 0;
+    errdefer {
+        for (copies[0..done]) |copy| freeBridgeCallRecordStrings(alloc, copy);
+        alloc.free(copies);
+    }
+    for (records, copies) |record, *copy| {
+        copy.* = try dupeBridgeCallRecord(alloc, record);
+        done += 1;
+    }
+    return copies;
+}
+
+pub fn freeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) void {
+    for (records) |record| freeBridgeCallRecordStrings(alloc, record);
+    alloc.free(records);
+}
+
+pub const SteeringDelivery = enum(u8) { queued, applied, not_applied };
+
+pub const FileEvidence = struct {
+    path: []u8,
+    new_path: ?[]u8 = null,
+    tool_call_id: []u8,
+    tool_name: []u8,
+    action: FileEvidenceAction = .unknown,
+    status: PersistedToolStatus = .success,
+    model_view_covers_full_file: bool = false,
+    stale: bool = false,
+};
+
+pub const SavedToolboxMenu = struct {
+    text: []u8,
+    entries_hash: u64,
+};
+
+pub const ToolboxNoted = struct {
+    entries_hash: u64,
+    compaction_count: usize,
+};
+
+pub const ExecutionMemory = struct {
+    tool_steps: []ToolExecutionStep = &.{},
+    files: []FileEvidence = &.{},
+    steering: []PersistedSteering = &.{},
+    context_notes: []PersistedContextNote = &.{},
+    runtime_context: ?[][]u8 = null,
+    toolbox_menu: ?SavedToolboxMenu = null,
+    toolbox_noted: ?ToolboxNoted = null,
+    turn_effort: ?ReasoningEffort = null,
+    effort_update: ?ReasoningEffort = null,
+    turn_summary: ?TurnSummary = null,
+    model_calls: []ModelCallRecord = &.{},
+    bridge_calls: []BridgeCallRecord = &.{},
+
+    pub fn isEmpty(self: ExecutionMemory) bool {
+        return self.tool_steps.len == 0 and self.files.len == 0 and self.steering.len == 0 and self.context_notes.len == 0;
+    }
+};
+
+pub const ToolImage = struct {
+    data: []u8,
+    mime_type: []u8,
+    source_ref: ?[]u8 = null,
+    name: ?[64]u8 = null,
+
+    pub fn droppedFromSession(self: ToolImage) bool {
+        return self.data.len == 0 and self.name != null;
+    }
+};
+
+pub fn freeToolImages(alloc: std.mem.Allocator, images: []const ToolImage) void {
+    for (images) |image| {
+        alloc.free(image.data);
+        alloc.free(image.mime_type);
+        if (image.source_ref) |source_ref| alloc.free(source_ref);
+    }
+    alloc.free(images);
+}
+
+pub fn dupeToolImages(alloc: std.mem.Allocator, images: []const ToolImage) ![]ToolImage {
+    const copies = try alloc.alloc(ToolImage, images.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (copies[0..initialized]) |image| {
+            alloc.free(image.data);
+            alloc.free(image.mime_type);
+            if (image.source_ref) |source_ref| alloc.free(source_ref);
+        }
+        alloc.free(copies);
+    }
+    for (images, 0..) |image, index| {
+        const data = try alloc.dupe(u8, image.data);
+        errdefer alloc.free(data);
+        const mime_type = try alloc.dupe(u8, image.mime_type);
+        errdefer alloc.free(mime_type);
+        copies[index] = .{
+            .data = data,
+            .mime_type = mime_type,
+            .source_ref = if (image.source_ref) |source_ref| try alloc.dupe(u8, source_ref) else null,
+            .name = image.name,
+        };
+        initialized += 1;
+    }
+    return copies;
+}
+
+pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) !ToolResultMemory {
+    const tool_images = try dupeToolImages(alloc, memory.tool_images);
+    errdefer freeToolImages(alloc, tool_images);
+    const tool_image_handle = if (memory.tool_image_handle) |handle| try alloc.dupe(u8, handle) else null;
+    errdefer if (tool_image_handle) |handle| alloc.free(handle);
+    const output_handle = if (memory.output_handle) |handle| try alloc.dupe(u8, handle) else null;
+    errdefer if (output_handle) |handle| alloc.free(handle);
+    const preview = if (memory.preview) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (preview) |value| alloc.free(value);
+    const committed_file_presentation = if (memory.committed_file_presentation) |presentation|
+        try dupeCommittedFilePresentation(alloc, presentation)
+    else
+        null;
+    errdefer if (committed_file_presentation) |presentation| freeCommittedFilePresentation(alloc, presentation);
+    const command_output_replay = if (memory.command_output_replay) |replay|
+        try dupeCommandOutputReplay(alloc, replay)
+    else
+        null;
+    errdefer if (command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
+    const quiet_crossing: ?QuietCrossing = if (memory.quiet_crossing) |crossing|
+        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms, .activity = crossing.activity }
+    else
+        null;
+    errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
+    const opened_record = try dupeOpenedRecord(alloc, memory.opened_record);
+    errdefer freeOpenedRecord(alloc, opened_record);
+    const display_output = if (memory.display_output) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (display_output) |value| alloc.free(value);
+    return .{
+        .review_feedback = memory.review_feedback,
+        .tool_images = tool_images,
+        .tool_image_handle = tool_image_handle,
+        .output_handle = output_handle,
+        .preview = preview,
+        .output_bytes = memory.output_bytes,
+        .stored_output_bytes = memory.stored_output_bytes,
+        .truncated = memory.truncated,
+        .model_view_covers_full_file = memory.model_view_covers_full_file,
+        .committed_file_presentation = committed_file_presentation,
+        .command_output_replay = command_output_replay,
+        .command_process_presentation = memory.command_process_presentation,
+        .terminal_action_presentation = memory.terminal_action_presentation,
+        .quiet_crossing = quiet_crossing,
+        .subagent_started = memory.subagent_started,
+        .opened_record = opened_record,
+        .command_placement = memory.command_placement,
+        .display_output = display_output,
+    };
+}
+
+pub fn freeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) void {
+    freeToolImages(alloc, memory.tool_images);
+    if (memory.tool_image_handle) |handle| alloc.free(handle);
+    if (memory.output_handle) |handle| alloc.free(handle);
+    if (memory.preview) |value| alloc.free(value);
+    if (memory.committed_file_presentation) |presentation| freeCommittedFilePresentation(alloc, presentation);
+    if (memory.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
+    if (memory.quiet_crossing) |crossing| alloc.free(crossing.command);
+    freeOpenedRecord(alloc, memory.opened_record);
+    if (memory.display_output) |value| alloc.free(value);
+}
+
+test "dupeToolResultMemory copies survive teardown of every source allocation" {
+    const alloc = std.testing.allocator;
+    const source_images = try alloc.alloc(ToolImage, 1);
+    source_images[0] = .{
+        .data = try alloc.dupe(u8, "aW1hZ2UtZGF0YQ=="),
+        .mime_type = try alloc.dupe(u8, "image/png"),
+        .source_ref = try alloc.dupe(u8, "host:original"),
+    };
+    const source: ToolResultMemory = .{
+        .review_feedback = true,
+        .tool_images = source_images,
+        .tool_image_handle = try alloc.dupe(u8, "image-result-1"),
+        .output_handle = try alloc.dupe(u8, "result-1"),
+        .preview = try alloc.dupe(u8, "preview text"),
+        .output_bytes = 128,
+        .stored_output_bytes = 64,
+        .truncated = true,
+        .model_view_covers_full_file = false,
+        .command_output_replay = .{ .available = .{ .handle = try alloc.dupe(u8, "cmd-replay-1"), .framed_bytes = 42 } },
+        .command_process_presentation = .{ .exit_code = 3 },
+        .command_placement = .remote,
+    };
+    const copy = try dupeToolResultMemory(alloc, source);
+    freeToolImages(alloc, source_images);
+    alloc.free(source.tool_image_handle.?);
+    alloc.free(source.output_handle.?);
+    alloc.free(source.preview.?);
+    freeCommandOutputReplay(alloc, source.command_output_replay.?);
+
+    try std.testing.expect(copy.review_feedback);
+    try std.testing.expectEqual(@as(usize, 1), copy.tool_images.len);
+    try std.testing.expectEqualStrings("aW1hZ2UtZGF0YQ==", copy.tool_images[0].data);
+    try std.testing.expectEqualStrings("image/png", copy.tool_images[0].mime_type);
+    try std.testing.expectEqualStrings("host:original", copy.tool_images[0].source_ref.?);
+    try std.testing.expectEqualStrings("image-result-1", copy.tool_image_handle.?);
+    try std.testing.expectEqualStrings("result-1", copy.output_handle.?);
+    try std.testing.expectEqualStrings("preview text", copy.preview.?);
+    try std.testing.expectEqual(@as(usize, 128), copy.output_bytes);
+    try std.testing.expectEqual(@as(usize, 64), copy.stored_output_bytes);
+    try std.testing.expect(copy.truncated);
+    try std.testing.expectEqual(@as(?bool, false), copy.model_view_covers_full_file);
+    switch (copy.command_output_replay.?) {
+        .available => |descriptor| {
+            try std.testing.expectEqualStrings("cmd-replay-1", descriptor.handle);
+            try std.testing.expectEqual(@as(usize, 42), descriptor.framed_bytes);
+        },
+        .unavailable => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(copy.command_process_presentation.? == .exit_code);
+    try std.testing.expectEqual(?CommandPlacement, @TypeOf(copy.command_placement));
+    try std.testing.expectEqual(@as(?CommandPlacement, .remote), copy.command_placement);
+
+    freeToolResultMemory(alloc, copy);
+}
+
+test "dupeToolResultMemory frees only its own copies on allocation failure" {
+    const source: ToolResultMemory = .{
+        .tool_images = &.{
+            .{ .data = @constCast("aW1hZ2U="), .mime_type = @constCast("image/png"), .source_ref = @constCast("host:original") },
+            .{ .data = @constCast(""), .mime_type = @constCast("image/jpeg"), .source_ref = @constCast("host:large") },
+        },
+        .tool_image_handle = "image-result-1",
+        .output_handle = "result-1",
+        .preview = "preview",
+        .command_output_replay = .{ .available = .{ .handle = "cmd-replay-1", .framed_bytes = 7 } },
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn check(alloc: std.mem.Allocator) !void {
+            const copy = try dupeToolResultMemory(alloc, source);
+            freeToolResultMemory(alloc, copy);
+        }
+    }.check, .{});
+}
+
+pub const ContextHistoryCut = struct {
+    turns: usize = 0,
+    tool_steps: usize = 0,
+    steering: usize = 0,
+};
+
+pub const ImageAttachment = struct {
+    id: usize = 0,
+    path: []u8,
+    media_type: []u8,
+    snapshot_path: ?[]u8 = null,
+    snapshot_sha256: ?[]u8 = null,
+    inline_data: ?[]u8 = null,
+    source_ref: ?[]u8 = null,
+    blob_path: ?[]u8 = null,
+
+    pub fn droppedFromSession(self: ImageAttachment) bool {
+        return self.inline_data == null and self.snapshot_path == null and self.blob_path == null and self.snapshot_sha256 != null;
+    }
+};
+
+pub const MessageAuthor = enum {
+    user,
+    parent,
+    child,
+};
+
+pub const UserTurn = struct {
+    text: []u8,
+    images: []ImageAttachment = &.{},
+    work_id: ?[]u8 = null,
+    author: MessageAuthor = .user,
+    sent_at_ms: i64 = 0,
+    input_id: ?u64 = null,
+};
+
+pub const ProviderReplay = struct {
+    pub const max_bytes: usize = 4 * 1024 * 1024;
+    pub const max_source_model_bytes: usize = durable_model.max_bytes;
+    pub const message_separator = "\n\n";
+    pub const openai_compaction_kind = "openai.compaction";
+    source: @import("../config/model_provider.zig").ProviderSelection,
+    parts_json: []const u8,
+
+    pub fn matches(self: ProviderReplay, source: @import("../config/model_provider.zig").ProviderSelection) bool {
+        return self.source.provider.same_authority(source.provider) and std.mem.eql(u8, self.source.model, source.model);
+    }
+};
+
+pub fn dupeProviderReplay(alloc: std.mem.Allocator, value: ProviderReplay) !ProviderReplay {
+    const model = try alloc.dupe(u8, value.source.model);
+    errdefer alloc.free(model);
+    const parts = try alloc.dupe(u8, value.parts_json);
+    return .{ .source = .{ .provider = value.source.provider, .model = model }, .parts_json = parts };
+}
+
+pub fn freeProviderReplay(alloc: std.mem.Allocator, value: ProviderReplay) void {
+    alloc.free(value.source.model);
+    alloc.free(value.parts_json);
+}
+
+pub const ChatMessage = struct {
+    role: ChatRole,
+    content: ?[]const u8 = null,
+    images: []const ImageAttachment = &.{},
+    tool_call_id: ?[]const u8 = null,
+    tool_name: ?[]const u8 = null,
+    tool_calls: []const ToolCall = &.{},
+    provider_replay: ?ProviderReplay = null,
+    tool_result_status: ?PersistedToolStatus = null,
+    tool_result_memory: ?ToolResultMemory = null,
+    tool_result_created_at_ms: ?i64 = null,
+    permission_feedback: bool = false,
+    restored_steering: bool = false,
+    recovery_prompt: bool = false,
+    context_note: bool = false,
+    context_note_sources: []const ContextNoteSource = &.{},
+    context_origin: enum { ordinary, user_turn, handoff } = .ordinary,
+    standalone_response: bool = false,
+    cache_breakpoint: bool = false,
+    input_id: ?u64 = null,
+    replay_fallback: ?[]const u8 = null,
+    effort_update: ?ReasoningEffort = null,
+    user_answer: bool = false,
+    stored_user_answer: bool = false,
+};
+
+pub const user_question_tool_name = "ask_user_question";
+
+pub fn answeredQuestions(arena: std.mem.Allocator, output: []const u8) std.mem.Allocator.Error!?[]const QuestionAnswer {
+    return json_decode.parseFromSliceLeaky([]const QuestionAnswer, arena, output, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
+pub fn questionAnswers(arena: std.mem.Allocator, output: []const u8) std.mem.Allocator.Error!?[]const []const u8 {
+    const pairs = try answeredQuestions(arena, output) orelse return null;
+    const answers = try arena.alloc([]const u8, pairs.len);
+    for (answers, pairs) |*answer, pair| answer.* = pair.answer;
+    return answers;
+}
+
+pub fn isUserAnswer(alloc: std.mem.Allocator, ran_tool: []const u8, status: ?PersistedToolStatus, output: []const u8) std.mem.Allocator.Error!bool {
+    if (!std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return false;
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    return try answeredQuestions(scratch.allocator(), output) != null;
+}
+
+pub fn isStoredUserAnswer(ran_tool: []const u8, status: ?PersistedToolStatus, memory: ?ToolResultMemory) bool {
+    if (!std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return false;
+    const stored = memory orelse return false;
+    return stored.truncated and stored.output_handle != null;
+}
+
+test "only a question's listed answers are the user's answer" {
+    const alloc = std.testing.allocator;
+    const answered = "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]";
+    try std.testing.expect(try isUserAnswer(alloc, "ask_user_question", .success, answered));
+    try std.testing.expect(try isUserAnswer(alloc, "ask_user_question", null, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .failure, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "toolbox", .success, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "shell", .success, answered));
+    for ([_][]const u8{
+        "(user cancelled the question)",
+        "(ask_user_question is only available in the interactive shell; ask the user freeform instead)",
+        "(ask_user_question: invalid arguments; provide {questions})",
+        "[{\"question\":\"Choose next step?\"}]",
+    }) |note| try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .success, note));
+}
+
+test "a question's result gives each question with its answer, in order" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pairs = (try answeredQuestions(arena, "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"},{\"question\":\"When may I push?\",\"answer\":\"only after CI is green\"}]")).?;
+    try std.testing.expectEqual(@as(usize, 2), pairs.len);
+    try std.testing.expectEqualStrings("Choose next step?", pairs[0].question);
+    try std.testing.expectEqualStrings("Run tests", pairs[0].answer);
+    try std.testing.expectEqualStrings("When may I push?", pairs[1].question);
+    try std.testing.expectEqualStrings("only after CI is green", pairs[1].answer);
+    const unasked = (try answeredQuestions(arena, "[{\"answer\":\"Run tests\"}]")).?;
+    try std.testing.expectEqualStrings("", unasked[0].question);
+    try std.testing.expect(try answeredQuestions(arena, "(user cancelled the question)") == null);
+    try std.testing.expect(try answeredQuestions(arena, "[{\"question\":5,\"answer\":\"Run tests\"}]") == null);
+    try std.testing.expectEqual(@as(usize, 0), (try answeredQuestions(arena, "[]")).?.len);
+    var full: std.Io.Writer.Allocating = .init(arena);
+    try full.writer.writeByte('[');
+    for (0..20) |n| try full.writer.print("{s}{{\"question\":\"Q{d}?\",\"answer\":\"A{d}\"}}", .{ if (n == 0) "" else ",", n, n });
+    try full.writer.writeByte(']');
+    const batch = (try answeredQuestions(arena, full.written())).?;
+    try std.testing.expectEqual(@as(usize, 20), batch.len);
+    try std.testing.expectEqualStrings("Q19?", batch[19].question);
+    try std.testing.expectEqualStrings("A19", batch[19].answer);
+}
+
+pub fn projectProviderReplay(
+    alloc: std.mem.Allocator,
+    messages: []const ChatMessage,
+    source: @import("../config/model_provider.zig").ProviderSelection,
+) !?[]ChatMessage {
+    var projected: ?[]ChatMessage = null;
+    errdefer if (projected) |owned| alloc.free(owned);
+    for (messages, 0..) |message, index| {
+        const replay = message.provider_replay orelse continue;
+        if (replay.matches(source)) continue;
+        if (projected == null) projected = try alloc.dupe(ChatMessage, messages);
+        projected.?[index].provider_replay = null;
+        if (message.replay_fallback) |text| projected.?[index] = .{ .role = .user, .content = text, .context_origin = message.context_origin };
+    }
+    return projected;
+}
+
+test "a compaction block another model cannot read goes as fx's text of the same turns" {
+    const alloc = std.testing.allocator;
+    const writer = @import("../config/model_provider.zig").ProviderSelection{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
+    const messages = [_]ChatMessage{
+        .{ .role = .assistant, .content = "block summary", .provider_replay = .{ .source = writer, .parts_json = "[]" }, .replay_fallback = "fx's exact text", .context_origin = .handoff },
+        .{ .role = .user, .content = "next" },
+    };
+    try std.testing.expect(try projectProviderReplay(alloc, &messages, writer) == null);
+    const projected = (try projectProviderReplay(alloc, &messages, .{ .provider = .gateway, .model = "openai/gpt-6.1-sol" })).?;
+    defer alloc.free(projected);
+    try std.testing.expectEqual(ChatRole.user, projected[0].role);
+    try std.testing.expectEqualStrings("fx's exact text", projected[0].content.?);
+    try std.testing.expect(projected[0].provider_replay == null);
+    try std.testing.expectEqualStrings("next", projected[1].content.?);
+}
+
+test "provider replay projection preserves matching origin and excludes other routes" {
+    const alloc = std.testing.allocator;
+    const source = @import("../config/model_provider.zig").ProviderSelection{ .provider = .gateway, .model = "model" };
+    const messages = [_]ChatMessage{.{ .role = .assistant, .content = "answer", .provider_replay = .{ .source = source, .parts_json = "[]" } }};
+    try std.testing.expect(try projectProviderReplay(alloc, &messages, source) == null);
+    for ([_]@import("../config/model_provider.zig").ProviderSelection{
+        .{ .provider = .codex, .model = "model" },
+        .{ .provider = .grok, .model = "model" },
+        .{ .provider = .gateway, .model = "different" },
+    }) |other| {
+        const projected = (try projectProviderReplay(alloc, &messages, other)).?;
+        defer alloc.free(projected);
+        try std.testing.expect(projected[0].provider_replay == null);
+        try std.testing.expectEqualStrings("answer", projected[0].content.?);
+        try std.testing.expect(messages[0].provider_replay != null);
+        try std.testing.expect(try projectProviderReplay(alloc, projected, other) == null);
+    }
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn check(a: std.mem.Allocator) !void {
+            const input = [_]ChatMessage{.{ .role = .assistant, .provider_replay = .{ .source = .{ .provider = .gateway, .model = "model" }, .parts_json = "[]" } }};
+            const projected = (try projectProviderReplay(a, &input, .{ .provider = .codex, .model = "model" })).?;
+            defer a.free(projected);
+            const copy = try dupeProviderReplay(a, input[0].provider_replay.?);
+            defer freeProviderReplay(a, copy);
+        }
+    }.check, .{});
+}
+
+pub const Usage = struct {
+    input_tokens: ?u64 = null,
+    output_tokens: ?u64 = null,
+    cache_read_tokens: ?u64 = null,
+    cache_write_tokens: ?u64 = null,
+    reasoning_tokens: ?u64 = null,
+
+    pub fn add(self: *Usage, other: Usage) void {
+        inline for (@typeInfo(Usage).@"struct".field_names) |name| {
+            if (@field(other, name)) |amount| {
+                @field(self, name) = std.math.add(u64, @field(self, name) orelse 0, amount) catch std.math.maxInt(u64);
+            }
+        }
+    }
+};
+
+pub const TurnTokenProgress = struct {
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    input_exact: bool = true,
+    output_exact: bool = true,
+};
+
+pub const ToolUsage = struct {
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    web_search_requests: u32 = 0,
+};
+
+pub const TurnSummary = struct {
+    started_at_ms: i64 = 0,
+    completed_at_ms: i64 = 0,
+    thinking_duration_ms: u64 = 0,
+    turn_duration_ms: u64 = 0,
+    token_progress: TurnTokenProgress = .{},
+};
+
+pub const ProviderFinishReason = enum {
+    stop,
+    length,
+    content_filter,
+    tool_calls,
+    provider_error,
+    other,
+
+    pub fn parse_unified(raw: []const u8) ?ProviderFinishReason {
+        if (std.mem.eql(u8, raw, "stop")) return .stop;
+        if (std.mem.eql(u8, raw, "length")) return .length;
+        if (std.mem.eql(u8, raw, "content-filter")) return .content_filter;
+        if (std.mem.eql(u8, raw, "tool-calls")) return .tool_calls;
+        if (std.mem.eql(u8, raw, "error")) return .provider_error;
+        if (std.mem.eql(u8, raw, "other")) return .other;
+        return null;
+    }
+
+    pub fn parse_legacy(raw: []const u8) ?ProviderFinishReason {
+        if (std.mem.eql(u8, raw, "tool_calls")) return .tool_calls;
+        if (std.mem.eql(u8, raw, "content_filter")) return .content_filter;
+        return parse_unified(raw);
+    }
+
+    pub fn label(self: ProviderFinishReason) []const u8 {
+        return switch (self) {
+            .stop => "stop",
+            .length => "length",
+            .content_filter => "content-filter",
+            .tool_calls => "tool-calls",
+            .provider_error => "error",
+            .other => "other",
+        };
+    }
+};
+
+pub const ProviderFinishRaw = struct {
+    pub const capacity = 48;
+
+    bytes: [capacity]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn init(raw: []const u8) ProviderFinishRaw {
+        var result: ProviderFinishRaw = .{};
+        const kept = raw[0..@min(raw.len, capacity)];
+        for (kept, result.bytes[0..kept.len]) |byte, *out| {
+            out.* = if (byte >= 0x21 and byte <= 0x7e) byte else '?';
+        }
+        result.len = @intCast(kept.len);
+        return result;
+    }
+
+    pub fn slice(self: *const ProviderFinishRaw) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+pub const malformed_function_call_reason = "MALFORMED_FUNCTION_CALL";
+
+pub fn isMalformedToolCallFinish(
+    finish_reason: ?ProviderFinishReason,
+    finish_reason_raw: ProviderFinishRaw,
+) bool {
+    const reason = finish_reason orelse return false;
+    return reason == .provider_error and
+        std.mem.eql(u8, finish_reason_raw.slice(), malformed_function_call_reason);
+}
+
+test "only a provider error named MALFORMED_FUNCTION_CALL is a malformed tool call" {
+    const malformed = ProviderFinishRaw.init("MALFORMED_FUNCTION_CALL");
+    try std.testing.expect(isMalformedToolCallFinish(.provider_error, malformed));
+    try std.testing.expect(!isMalformedToolCallFinish(.other, malformed));
+    try std.testing.expect(!isMalformedToolCallFinish(.stop, malformed));
+    try std.testing.expect(!isMalformedToolCallFinish(null, malformed));
+    try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("provider_error")));
+    try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("malformed_function_call")));
+    try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("MALFORMED_FUNCTION_CALL_X")));
+    try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("")));
+}
+
+test "provider finish raw keeps a bounded printable copy" {
+    try std.testing.expectEqualStrings("UNEXPECTED_TOOL_CALL", ProviderFinishRaw.init("UNEXPECTED_TOOL_CALL").slice());
+    try std.testing.expectEqualStrings("", ProviderFinishRaw.init("").slice());
+    try std.testing.expectEqualStrings("A?B?C??", ProviderFinishRaw.init("A\x07B C\xc3\xa9").slice());
+    const long = ProviderFinishRaw.init(text_utils.repeat("X", 100));
+    try std.testing.expectEqualStrings(text_utils.repeat("X", ProviderFinishRaw.capacity), long.slice());
+}
+
+fn fuzzProviderFinishRaw(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input_buffer: [256]u8 = undefined;
+    const input_len: usize = @intCast(smith.slice(&input_buffer));
+    const input = input_buffer[0..input_len];
+    const raw = ProviderFinishRaw.init(input);
+    const kept = raw.slice();
+    try std.testing.expectEqual(@min(input.len, ProviderFinishRaw.capacity), kept.len);
+    for (kept, input[0..kept.len]) |byte, source| {
+        try std.testing.expect(byte >= 0x21 and byte <= 0x7e);
+        try std.testing.expectEqual(if (source >= 0x21 and source <= 0x7e) source else '?', byte);
+    }
+    try std.testing.expectEqual(
+        std.mem.eql(u8, input, malformed_function_call_reason),
+        isMalformedToolCallFinish(.provider_error, raw),
+    );
+    try std.testing.expect(!isMalformedToolCallFinish(.other, raw));
+}
+
+test "fuzz provider finish raw" {
+    try std.testing.fuzz({}, fuzzProviderFinishRaw, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "UNEXPECTED_TOOL_CALL",
+            "MALFORMED_FUNCTION_CALL",
+            "",
+            "BAD\x07REASON",
+            "\xc3\xa9 \x00\xff",
+        }) ++ @import("fuzz_corpus").provider_finish_raw.*),
+    });
+}
+
+test "every saved input of the provider_finish_raw fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_finish_raw);
+}
+
+pub const ProviderFailureCause = enum {
+    gateway_stream_timeout,
+    non_retryable,
+    rate_limited,
+    uncoded_error,
+    unexplained_error_finish,
+};
+
+pub const ProviderServiceTier = enum {
+    standard,
+    flex,
+    priority,
+    ultrafast,
+
+    pub fn parse(raw: []const u8) ?ProviderServiceTier {
+        if (std.mem.eql(u8, raw, "default") or std.mem.eql(u8, raw, "standard")) return .standard;
+        if (std.mem.eql(u8, raw, "priority") or std.mem.eql(u8, raw, "fast")) return .priority;
+        if (std.mem.eql(u8, raw, "flex")) return .flex;
+        if (std.mem.eql(u8, raw, "ultrafast")) return .ultrafast;
+        return null;
+    }
+};
+
+test "Provider service tier parser recognizes Gateway tiers" {
+    const cases = [_]struct {
+        raw: []const u8,
+        expected: ?ProviderServiceTier,
+    }{
+        .{ .raw = "default", .expected = .standard },
+        .{ .raw = "standard", .expected = .standard },
+        .{ .raw = "priority", .expected = .priority },
+        .{ .raw = "fast", .expected = .priority },
+        .{ .raw = "flex", .expected = .flex },
+        .{ .raw = "ultrafast", .expected = .ultrafast },
+        .{ .raw = "unknown", .expected = null },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, ProviderServiceTier.parse(case.raw));
+    }
+}
+
+pub const ModelCompletion = struct {
+    content: ?[]const u8 = null,
+    tool_calls: []const ToolCall = &.{},
+    generation_id: ?[]const u8 = null,
+    resolved_provider: ?[]const u8 = null,
+    served_model: ?[]const u8 = null,
+    service_tier: ?ProviderServiceTier = null,
+    generation_metadata_invalid: bool = false,
+    delivery_ambiguous: bool = false,
+    provider_result_identity_failure: ?ProviderResultIdentityFailure = null,
+    provider_failure_cause: ?ProviderFailureCause = null,
+    provider_failure_detail: ?[]const u8 = null,
+    provider_state_json: ?[]const u8 = null,
+    finish_reason: ?ProviderFinishReason = null,
+    finish_reason_raw: ProviderFinishRaw = .{},
+    usage: Usage = .{},
+};
+
+pub fn validGatewayGenerationId(id: []const u8) bool {
+    if (id.len != 30 or !std.mem.startsWith(u8, id, "gen_")) return false;
+    for (id[4..]) |char| switch (char) {
+        '0'...'9', 'A'...'H', 'J'...'K', 'M'...'N', 'P'...'T', 'V'...'Z' => {},
+        else => return false,
+    };
+    return true;
+}
+
+pub fn validGatewayTeam(team: []const u8) bool {
+    if (team.len == 0 or team.len > 128) return false;
+    for (team) |char| switch (char) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => {},
+        else => return false,
+    };
+    return true;
+}
+
+pub fn displayGatewayTeam(slug: ?[]const u8, id: ?[]const u8) ?[]const u8 {
+    if (slug) |value| if (validGatewayTeam(value)) return value;
+    if (id) |value| if (validGatewayTeam(value)) return value;
+    return null;
+}
+
+test "displayGatewayTeam shows only a valid team name" {
+    try std.testing.expectEqualStrings("vercel-labs", displayGatewayTeam("vercel-labs", "team_123").?);
+    try std.testing.expectEqualStrings("team_123", displayGatewayTeam("\x1b]2;title\x07\x1b[2J", "team_123").?);
+    try std.testing.expectEqualStrings("team_123", displayGatewayTeam("", "team_123").?);
+    try std.testing.expectEqualStrings("team_123", displayGatewayTeam(null, "team_123").?);
+    try std.testing.expectEqualStrings("team_123", displayGatewayTeam("\xe2\x80\xaeslug", "team_123").?);
+    try std.testing.expect(displayGatewayTeam("bad slug", "team a") == null);
+    try std.testing.expect(displayGatewayTeam(null, null) == null);
+    const longest = text_utils.repeat("a", 128);
+    try std.testing.expectEqualStrings(longest, displayGatewayTeam(longest, "team_123").?);
+    try std.testing.expectEqualStrings("team_123", displayGatewayTeam(text_utils.repeat("a", 129), "team_123").?);
+}
+
+fn fuzzDisplayGatewayTeam(_: void, smith: *std.testing.Smith) anyerror!void {
+    var slug_buffer: [192]u8 = undefined;
+    const slug_len: usize = @intCast(smith.slice(&slug_buffer));
+    var id_buffer: [192]u8 = undefined;
+    const id_len: usize = @intCast(smith.slice(&id_buffer));
+    const slug = slug_buffer[0..slug_len];
+    const id = id_buffer[0..id_len];
+    const shown = displayGatewayTeam(slug, id) orelse {
+        try std.testing.expect(!validGatewayTeam(slug) and !validGatewayTeam(id));
+        return;
+    };
+    try std.testing.expect(validGatewayTeam(shown));
+    try std.testing.expect(shown.ptr == slug.ptr or shown.ptr == id.ptr);
+    for (shown) |byte| try std.testing.expect(byte >= 0x21 and byte <= 0x7e);
+}
+
+test "fuzzed team slugs and ids show only a valid team name" {
+    try std.testing.fuzz({}, fuzzDisplayGatewayTeam, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "vercel-labs",
+            "",
+            "\x1b]2;title\x07\x1b[2J",
+            "\xe2\x80\xaeslug",
+        }) ++ @import("fuzz_corpus").gateway_team_display.*),
+    });
+}
+
+test "every saved input of the gateway_team_display fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_team_display);
+}
+
+pub fn validCredentialAccountId(account_id: []const u8) bool {
+    if (account_id.len == 0 or account_id.len > 1024) return false;
+    for (account_id) |byte| {
+        if (byte < 0x21 or byte > 0x7e) return false;
+    }
+    return true;
+}
+
+pub const ProviderCompletionDisposition = enum {
+    completed,
+    length_limited,
+    interrupted,
+    provider_failure,
+    invalid_completion,
+    step_limited,
+    kept_failure,
+};
+
+pub fn allToolCallsProviderExecuted(tool_calls: []const ToolCall) bool {
+    if (tool_calls.len == 0) return false;
+    for (tool_calls) |call| {
+        if (call.provenance != .provider_executed) return false;
+    }
+    return true;
+}
+
+pub fn classifyProviderCompletion(completion: ModelCompletion) ProviderCompletionDisposition {
+    const finish_reason = completion.finish_reason orelse return .interrupted;
+    return switch (finish_reason) {
+        .provider_error, .content_filter => .provider_failure,
+        .length => .length_limited,
+        .tool_calls => if (completion.tool_calls.len > 0) .completed else .invalid_completion,
+        .stop => if (completion.tool_calls.len == 0 or allToolCallsProviderExecuted(completion.tool_calls)) .completed else .invalid_completion,
+        .other => if (completion.tool_calls.len == 0) .completed else .invalid_completion,
+    };
+}
+
+test "provider completion disposition classifies finish reason and tool presence" {
+    const call = ToolCall{
+        .id = "call_1",
+        .name = "read_file",
+        .arguments_json = "{}",
+    };
+    const cases = [_]struct {
+        finish_reason: ?ProviderFinishReason,
+        has_tool_calls: bool,
+        expected: ProviderCompletionDisposition,
+    }{
+        .{ .finish_reason = null, .has_tool_calls = false, .expected = .interrupted },
+        .{ .finish_reason = null, .has_tool_calls = true, .expected = .interrupted },
+        .{ .finish_reason = .provider_error, .has_tool_calls = false, .expected = .provider_failure },
+        .{ .finish_reason = .provider_error, .has_tool_calls = true, .expected = .provider_failure },
+        .{ .finish_reason = .content_filter, .has_tool_calls = false, .expected = .provider_failure },
+        .{ .finish_reason = .content_filter, .has_tool_calls = true, .expected = .provider_failure },
+        .{ .finish_reason = .length, .has_tool_calls = false, .expected = .length_limited },
+        .{ .finish_reason = .length, .has_tool_calls = true, .expected = .length_limited },
+        .{ .finish_reason = .tool_calls, .has_tool_calls = true, .expected = .completed },
+        .{ .finish_reason = .tool_calls, .has_tool_calls = false, .expected = .invalid_completion },
+        .{ .finish_reason = .stop, .has_tool_calls = true, .expected = .invalid_completion },
+        .{ .finish_reason = .other, .has_tool_calls = true, .expected = .invalid_completion },
+        .{ .finish_reason = .stop, .has_tool_calls = false, .expected = .completed },
+        .{ .finish_reason = .other, .has_tool_calls = false, .expected = .completed },
+    };
+
+    for (cases) |case| {
+        try std.testing.expectEqual(
+            case.expected,
+            classifyProviderCompletion(.{
+                .finish_reason = case.finish_reason,
+                .tool_calls = if (case.has_tool_calls) &.{call} else &.{},
+            }),
+        );
+    }
+}
+
+test "provider completion disposition allows terminal provider-executed tool calls" {
+    const provider_call = ToolCall{
+        .id = "provider_search",
+        .name = "perplexity_search",
+        .arguments_json = "{}",
+        .provider_result = "{\"results\":[]}",
+        .provenance = .provider_executed,
+    };
+    const local_call = ToolCall{
+        .id = "local_read",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"README.md\"}",
+    };
+    const mixed_calls = [_]ToolCall{ provider_call, local_call };
+
+    try std.testing.expectEqual(
+        ProviderCompletionDisposition.completed,
+        classifyProviderCompletion(.{
+            .finish_reason = .stop,
+            .tool_calls = &.{provider_call},
+        }),
+    );
+    try std.testing.expectEqual(
+        ProviderCompletionDisposition.invalid_completion,
+        classifyProviderCompletion(.{
+            .finish_reason = .stop,
+            .tool_calls = &.{local_call},
+        }),
+    );
+    try std.testing.expectEqual(
+        ProviderCompletionDisposition.invalid_completion,
+        classifyProviderCompletion(.{
+            .finish_reason = .stop,
+            .tool_calls = &mixed_calls,
+        }),
+    );
+    try std.testing.expectEqual(
+        ProviderCompletionDisposition.invalid_completion,
+        classifyProviderCompletion(.{
+            .finish_reason = .other,
+            .tool_calls = &.{provider_call},
+        }),
+    );
+}
+
+test "ProviderFinishReason accepts only the canonical provider domain" {
+    const cases = [_]struct {
+        raw: []const u8,
+        reason: ProviderFinishReason,
+    }{
+        .{ .raw = "stop", .reason = .stop },
+        .{ .raw = "length", .reason = .length },
+        .{ .raw = "content-filter", .reason = .content_filter },
+        .{ .raw = "tool-calls", .reason = .tool_calls },
+        .{ .raw = "error", .reason = .provider_error },
+        .{ .raw = "other", .reason = .other },
+    };
+
+    for (cases) |case| {
+        try std.testing.expectEqual(case.reason, ProviderFinishReason.parse_unified(case.raw).?);
+        try std.testing.expectEqualStrings(case.raw, case.reason.label());
+    }
+    try std.testing.expect(ProviderFinishReason.parse_unified("") == null);
+    try std.testing.expect(ProviderFinishReason.parse_unified("future-reason") == null);
+    try std.testing.expectEqual(ProviderFinishReason.tool_calls, ProviderFinishReason.parse_legacy("tool_calls").?);
+    try std.testing.expectEqual(ProviderFinishReason.content_filter, ProviderFinishReason.parse_legacy("content_filter").?);
+}
+
+pub const ConversationIdentity = struct {
+    pub const max_bytes: usize = 256;
+    pub const Failure = enum { empty, too_long, invalid_utf8 };
+
+    pub fn invalidReason(value: []const u8) ?Failure {
+        return invalidReasonWithin(value, max_bytes);
+    }
+
+    pub fn invalidReasonWithin(value: []const u8, max: usize) ?Failure {
+        if (value.len == 0) return .empty;
+        if (value.len > max) return .too_long;
+        if (!std.unicode.utf8ValidateSlice(value)) return .invalid_utf8;
+        return null;
+    }
+
+    pub fn isBlank(value: []const u8) bool {
+        return std.mem.trim(u8, value, " \t\r\n").len == 0;
+    }
+};
+
+test "ConversationIdentity's bounded form keeps its three checks at every bound" {
+    const oversized: [257]u8 = @splat('m');
+    for ([_][]const u8{ "", "\xff", "a", "a\nb", "\x00", " leading" }) |value| {
+        try std.testing.expectEqual(ConversationIdentity.invalidReason(value), ConversationIdentity.invalidReasonWithin(value, ConversationIdentity.max_bytes));
+    }
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, .too_long), ConversationIdentity.invalidReasonWithin(&oversized, ConversationIdentity.max_bytes));
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, null), ConversationIdentity.invalidReasonWithin(&oversized, 1024));
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, .empty), ConversationIdentity.invalidReasonWithin("", 1024));
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, .invalid_utf8), ConversationIdentity.invalidReasonWithin("\xff", 1024));
+}
+
+pub const AuthoritativeToolAdmission = union(enum) {
+    admitted,
+    reject_malformed_identity: FinalToolIdentity,
+    reject_unstorable_identity: struct {
+        field: enum { id, name, provisional_id },
+        reason: ConversationIdentity.Failure,
+    },
+    reject_malformed_provider_result: ProviderResultIdentityFailure,
+    reject_malformed_provider_arguments,
+    reject_duplicate_identity,
+};
+
+pub fn authoritativeToolAdmission(completion: ModelCompletion) AuthoritativeToolAdmission {
+    if (completion.provider_result_identity_failure) |failure| {
+        return .{ .reject_malformed_provider_result = failure };
+    }
+
+    for (completion.tool_calls) |call| {
+        const final_identity = if (call.final_identity == .valid and ConversationIdentity.isBlank(call.id))
+            FinalToolIdentity.empty
+        else
+            call.final_identity;
+        if (final_identity != .valid) {
+            return if (call.provenance == .provider_executed)
+                .{ .reject_malformed_provider_result = switch (final_identity) {
+                    .absent => .absent,
+                    .empty => .empty,
+                    .wrong_type => .wrong_type,
+                    .valid => unreachable,
+                } }
+            else
+                .{ .reject_malformed_identity = final_identity };
+        }
+    }
+
+    for (completion.tool_calls, 0..) |call, i| {
+        for (completion.tool_calls[0..i]) |prior| {
+            if (std.mem.eql(u8, prior.id, call.id)) return .reject_duplicate_identity;
+        }
+    }
+
+    for (completion.tool_calls) |call| {
+        if (ConversationIdentity.invalidReason(call.id)) |reason| {
+            return .{ .reject_unstorable_identity = .{ .field = .id, .reason = reason } };
+        }
+        if (ConversationIdentity.invalidReason(call.name)) |reason| {
+            return .{ .reject_unstorable_identity = .{ .field = .name, .reason = reason } };
+        }
+        if (call.provisional_id) |id| {
+            if (ConversationIdentity.invalidReason(id)) |reason| {
+                return .{ .reject_unstorable_identity = .{ .field = .provisional_id, .reason = reason } };
+            }
+        }
+    }
+
+    for (completion.tool_calls) |call| {
+        if (call.provenance == .provider_executed and
+            call.argument_integrity == .malformed_json)
+        {
+            return .reject_malformed_provider_arguments;
+        }
+    }
+
+    for (completion.tool_calls) |call| {
+        if (call.provenance == .provider_executed and call.provider_result == null) {
+            return .{ .reject_malformed_provider_result = .missing_result };
+        }
+    }
+
+    return .admitted;
+}
+
+test "authoritative tool admission rejects blank current call ids" {
+    for ([_][]const u8{ "", " ", "\t\r\n" }) |id| {
+        const calls = [_]ToolCall{.{ .id = id, .name = "read_file", .arguments_json = "{}" }};
+        try std.testing.expectEqualDeep(
+            AuthoritativeToolAdmission{ .reject_malformed_identity = .empty },
+            authoritativeToolAdmission(.{ .tool_calls = &calls }),
+        );
+    }
+}
+
+test "authoritative tool admission rejects unstorable names" {
+    const oversized: [257]u8 = @splat('n');
+    const cases = [_]struct { value: []const u8, reason: ConversationIdentity.Failure }{
+        .{ .value = "", .reason = .empty },
+        .{ .value = &oversized, .reason = .too_long },
+        .{ .value = "\xff", .reason = .invalid_utf8 },
+    };
+    for ([_]ToolExecutionProvenance{ .fx_local, .provider_executed }) |provenance| {
+        for (cases) |case| {
+            const calls = [_]ToolCall{.{ .id = "call", .name = case.value, .arguments_json = "{}", .provenance = provenance, .provider_result = "result" }};
+            try std.testing.expectEqualDeep(
+                AuthoritativeToolAdmission{ .reject_unstorable_identity = .{ .field = .name, .reason = case.reason } },
+                authoritativeToolAdmission(.{ .tool_calls = &calls }),
+            );
+        }
+    }
+}
+
+test "authoritative tool admission rejects unstorable correlation identities" {
+    const oversized: [257]u8 = @splat('i');
+    const cases = [_]struct { value: []const u8, reason: ConversationIdentity.Failure }{
+        .{ .value = &oversized, .reason = .too_long },
+        .{ .value = "\xff", .reason = .invalid_utf8 },
+    };
+    for (cases) |case| {
+        const calls = [_]ToolCall{.{ .id = case.value, .name = "read_file", .arguments_json = "{}" }};
+        try std.testing.expectEqualDeep(
+            AuthoritativeToolAdmission{ .reject_unstorable_identity = .{ .field = .id, .reason = case.reason } },
+            authoritativeToolAdmission(.{ .tool_calls = &calls }),
+        );
+        const provisional = [_]ToolCall{.{ .id = "call", .name = "read_file", .arguments_json = "{}", .provisional_id = case.value }};
+        try std.testing.expectEqualDeep(
+            AuthoritativeToolAdmission{ .reject_unstorable_identity = .{ .field = .provisional_id, .reason = case.reason } },
+            authoritativeToolAdmission(.{ .tool_calls = &provisional }),
+        );
+    }
+    const empty_provisional = [_]ToolCall{.{ .id = "call", .name = "read_file", .arguments_json = "{}", .provisional_id = "" }};
+    try std.testing.expectEqualDeep(
+        AuthoritativeToolAdmission{ .reject_unstorable_identity = .{ .field = .provisional_id, .reason = .empty } },
+        authoritativeToolAdmission(.{ .tool_calls = &empty_provisional }),
+    );
+}
+
+test "authoritative tool admission preserves bounded canonical identity formats" {
+    const boundary: [256]u8 = @splat('i');
+    const unicode_boundary = text_utils.repeat("é", 128);
+    for ([_][]const u8{ &boundary, unicode_boundary, "functions.read_file:0", "unknown/tool" }) |identity| {
+        for ([_]ToolExecutionProvenance{ .fx_local, .provider_executed }) |provenance| {
+            const calls = [_]ToolCall{.{ .id = identity, .name = identity, .provisional_id = identity, .arguments_json = "{}", .provenance = provenance, .provider_result = "result" }};
+            try std.testing.expectEqual(AuthoritativeToolAdmission.admitted, authoritativeToolAdmission(.{ .tool_calls = &calls }));
+            try std.testing.expectEqualStrings(identity, calls[0].id);
+            try std.testing.expectEqualStrings(identity, calls[0].name);
+        }
+    }
+}
+
+test "authoritative tool admission rejects duplicate final ids across provenance" {
+    const local_calls = [_]ToolCall{
+        .{ .id = "duplicate_1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" },
+        .{ .id = "duplicate_1", .name = "read_file", .arguments_json = "{\"path\":\"b\"}" },
+    };
+    const provider_calls = [_]ToolCall{
+        .{
+            .id = "duplicate_1",
+            .name = "parallel_search",
+            .arguments_json = "{}",
+            .provider_result = "{\"results\":[]}",
+            .provenance = .provider_executed,
+        },
+        .{
+            .id = "duplicate_1",
+            .name = "parallel_search",
+            .arguments_json = "{}",
+            .provider_result = "{\"results\":[]}",
+            .provenance = .provider_executed,
+        },
+    };
+    const mixed_calls = [_]ToolCall{
+        .{
+            .id = "duplicate_1",
+            .name = "parallel_search",
+            .arguments_json = "{}",
+            .provider_result = "{\"results\":[]}",
+            .provenance = .provider_executed,
+        },
+        .{ .id = "duplicate_1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" },
+    };
+    const cases = [_][]const ToolCall{
+        &local_calls,
+        &provider_calls,
+        &mixed_calls,
+    };
+
+    for (cases) |calls| {
+        switch (authoritativeToolAdmission(.{ .tool_calls = calls })) {
+            .reject_duplicate_identity => {},
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "authoritative tool admission rejects malformed provider arguments but admits local recovery" {
+    const local_call = ToolCall{
+        .id = "local_1",
+        .name = "read_file",
+        .arguments_json = "{}",
+        .argument_integrity = .malformed_json,
+    };
+    try std.testing.expectEqual(
+        AuthoritativeToolAdmission.admitted,
+        authoritativeToolAdmission(.{ .tool_calls = &.{local_call} }),
+    );
+
+    const provider_call = ToolCall{
+        .id = "provider_1",
+        .name = "parallel_search",
+        .arguments_json = "{}",
+        .argument_integrity = .malformed_json,
+        .provider_result = "{\"results\":[]}",
+        .provenance = .provider_executed,
+    };
+    try std.testing.expectEqual(
+        AuthoritativeToolAdmission.reject_malformed_provider_arguments,
+        authoritativeToolAdmission(.{ .tool_calls = &.{provider_call} }),
+    );
+}
+
+pub const ConversationLanguage = struct {
+    pub const max_len: usize = 24;
+
+    bytes: [max_len]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn default() ConversationLanguage {
+        return literal("und");
+    }
+
+    pub fn literal(comptime tag: []const u8) ConversationLanguage {
+        if (tag.len == 0 or tag.len > max_len) @compileError("invalid conversation language literal");
+
+        var value: ConversationLanguage = .{};
+        value.len = @intCast(tag.len);
+        @memcpy(value.bytes[0..tag.len], tag);
+        return value;
+    }
+
+    pub fn fromSlice(tag: []const u8) !ConversationLanguage {
+        const trimmed = std.mem.trim(u8, tag, " \t\r\n");
+        if (trimmed.len == 0 or trimmed.len > max_len) return error.InvalidConversationLanguage;
+
+        var value: ConversationLanguage = .{};
+        value.len = @intCast(trimmed.len);
+        @memcpy(value.bytes[0..trimmed.len], trimmed);
+        return value;
+    }
+
+    pub fn view(self: *const ConversationLanguage) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+pub const AssistantHistoryTurn = struct {
+    user: UserTurn,
+    assistant: []u8,
+    execution: ExecutionMemory = .{},
+    provider_replay: ?ProviderReplay = null,
+    saved_execution: ?ExecutionMemory = null,
+};
+
+pub const RecoveryResume = struct {
+    record: ?[32]u8 = null,
+    crashes: u8 = 0,
+    continues: bool = false,
+};
+
+pub const RecoveryRecordWrite = union(enum) {
+    keep,
+    save: SavedRecoveryRecord,
+    clear,
+};
+
+pub const SavedRecoveryRecord = struct {
+    record: [32]u8,
+    own_resend_try: ?u16 = null,
+};
+
+pub const InterruptedTerminalReason = enum {
+    cancelled,
+    failed,
+};
+
+pub const CancellationOrigin = enum {
+    turn,
+    compaction,
+};
+
+pub const InterruptedHistoryTurn = struct {
+    user: UserTurn,
+    assistant: ?[]u8 = null,
+    tool_call: ?ToolCall = null,
+    completed_tool_names: [][]u8 = &.{},
+    execution: ExecutionMemory = .{},
+    cancelled_command: ?CancelledCommandPresentation = null,
+    cancelled_wait: ?CancelledWaitPresentation = null,
+    terminal_reason: InterruptedTerminalReason = .cancelled,
+    cancellation_origin: CancellationOrigin = .turn,
+    stopped_by_exit: bool = false,
+    yielded: bool = false,
+    saved_execution: ?ExecutionMemory = null,
+};
+
+pub const CompactedSummaryHistoryTurn = struct {
+    summary: []u8,
+    removed_turn_count: usize,
+    compaction_count: usize,
+    root_user_messages: [][]u8 = &.{},
+    root_user_messages_complete: bool = true,
+    permission_feedback: [][]u8 = &.{},
+    permission_feedback_complete: bool = true,
+    kept_turns: usize = 0,
+};
+
+pub const HistoryTurn = union(enum) {
+    compacted_summary: CompactedSummaryHistoryTurn,
+    assistant: AssistantHistoryTurn,
+    interrupted: InterruptedHistoryTurn,
+};
+
+pub fn setHistoryTurnSummary(turn: *HistoryTurn, summary: TurnSummary) void {
+    switch (turn.*) {
+        .assistant => |*entry| {
+            entry.execution.turn_summary = summary;
+            if (entry.saved_execution) |*whole| whole.turn_summary = summary;
+        },
+        .interrupted => |*entry| {
+            entry.execution.turn_summary = summary;
+            if (entry.saved_execution) |*whole| whole.turn_summary = summary;
+        },
+        .compacted_summary => {},
+    }
+}
+
+pub fn historyTurnSummary(turn: HistoryTurn) ?TurnSummary {
+    return switch (turn) {
+        .assistant => |entry| entry.execution.turn_summary,
+        .interrupted => |entry| entry.execution.turn_summary,
+        .compacted_summary => null,
+    };
+}
+
+pub const FinishedPromptProjection = enum {
+    history_default,
+    assistant_text,
+};
+
+pub const SnapshotFileOwnership = struct {
+    ctx: *anyopaque,
+    retain_fn: *const fn (*anyopaque) void,
+    release_fn: *const fn (*anyopaque) void,
+    transfer_fn: *const fn (*anyopaque) void,
+
+    pub fn retain(self: SnapshotFileOwnership) void {
+        self.retain_fn(self.ctx);
+    }
+
+    pub fn release(self: SnapshotFileOwnership) void {
+        self.release_fn(self.ctx);
+    }
+
+    pub fn transfer(self: SnapshotFileOwnership) void {
+        self.transfer_fn(self.ctx);
+    }
+};
+
+pub const FinishedPrompt = struct {
+    turn: HistoryTurn,
+    presentation_text: ?[]const u8 = null,
+    summary: ?TurnSummary = null,
+    terminal_projection: FinishedPromptProjection = .history_default,
+    terminal_outcome: ?TurnPresentationOutcome = null,
+    snapshot_file_ownership: ?SnapshotFileOwnership = null,
+    capture_turn: u64 = 0,
+};
+
+pub const PermissionMode = enum {
+    ask,
+    auto,
+    yolo,
+
+    pub fn parse(raw: []const u8) ?PermissionMode {
+        if (std.ascii.eqlIgnoreCase(raw, "ask")) return .ask;
+        if (std.ascii.eqlIgnoreCase(raw, "auto")) return .auto;
+        if (std.ascii.eqlIgnoreCase(raw, "full-access") or
+            std.ascii.eqlIgnoreCase(raw, "full access") or
+            std.ascii.eqlIgnoreCase(raw, "yolo")) return .yolo;
+        return null;
+    }
+
+    pub fn label(self: PermissionMode) []const u8 {
+        return switch (self) {
+            .ask => "ask",
+            .auto => "auto",
+            .yolo => "full-access",
+        };
+    }
+};
+
+pub const RuleDecision = enum {
+    none,
+    allow,
+    ask,
+    deny,
+};
+
+pub const ContentHash = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+
+pub const ToolChoice = enum {
+    auto,
+    none,
+    required,
+
+    pub fn label(self: ToolChoice) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn parse(raw: []const u8) ?ToolChoice {
+        if (std.ascii.eqlIgnoreCase(raw, "auto")) return .auto;
+        if (std.ascii.eqlIgnoreCase(raw, "none")) return .none;
+        return null;
+    }
+};
+
+pub const ReasoningEffort = union(enum) {
+    auto,
+    named: Name,
+
+    pub const max_name_bytes = 64;
+    pub const max_options = 16;
+
+    pub const Name = struct {
+        bytes: [max_name_bytes]u8,
+        len: u8,
+
+        fn parse(raw: []const u8) ?Name {
+            if (raw.len == 0 or raw.len > max_name_bytes) return null;
+            for (raw) |byte| {
+                if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_' and byte != '.') return null;
+            }
+
+            var name = Name{
+                .bytes = @as([max_name_bytes]u8, @splat(0)),
+                .len = @intCast(raw.len),
+            };
+            @memcpy(name.bytes[0..raw.len], raw);
+            return name;
+        }
+
+        fn literal(comptime raw: []const u8) Name {
+            const parsed = comptime Name.parse(raw);
+            if (parsed) |name| return name;
+            @compileError("invalid reasoning effort literal: " ++ raw);
+        }
+
+        fn view(self: *const Name) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
+
+    pub fn literal(comptime raw: []const u8) ReasoningEffort {
+        return .{ .named = Name.literal(raw) };
+    }
+
+    pub fn label(self: *const ReasoningEffort) []const u8 {
+        return switch (self.*) {
+            .auto => "auto",
+            .named => |*name| name.view(),
+        };
+    }
+
+    pub fn displayLabel(self: *const ReasoningEffort) []const u8 {
+        return switch (self.*) {
+            .auto => "default",
+            .named => self.label(),
+        };
+    }
+
+    pub fn gatewayValue(self: *const ReasoningEffort) ?[]const u8 {
+        return switch (self.*) {
+            .auto => null,
+            .named => self.label(),
+        };
+    }
+
+    pub fn parse(raw: []const u8) ?ReasoningEffort {
+        if (std.ascii.eqlIgnoreCase(raw, "auto") or
+            std.ascii.eqlIgnoreCase(raw, "adaptive") or
+            std.ascii.eqlIgnoreCase(raw, "default")) return .auto;
+        return .{ .named = Name.parse(raw) orelse return null };
+    }
+
+    pub fn parseDisplayLabel(raw: []const u8) ?ReasoningEffort {
+        return parse(raw);
+    }
+
+    pub fn eql(a: ReasoningEffort, b: ReasoningEffort) bool {
+        return switch (a) {
+            .auto => b == .auto,
+            .named => |a_name| switch (b) {
+                .auto => false,
+                .named => |b_name| std.mem.eql(u8, a_name.view(), b_name.view()),
+            },
+        };
+    }
+
+    pub fn isDefault(self: ReasoningEffort) bool {
+        return self == .auto;
+    }
+};
+
+pub const ToolPermissionDenialReason = enum {
+    user_denied,
+    auto_denied,
+    review_caution,
+    review_evidence_incomplete,
+    review_unavailable,
+    policy_denied,
+    permission_required,
+};
+
+pub const ToolPermissionDecision = enum {
+    once,
+    always,
+    deny,
+    policy_denied,
+    permission_required,
+
+    pub fn isDenied(self: ToolPermissionDecision) bool {
+        return switch (self) {
+            .deny, .policy_denied, .permission_required => true,
+            .once, .always => false,
+        };
+    }
+
+    pub fn denialReason(self: ToolPermissionDecision) ?ToolPermissionDenialReason {
+        return switch (self) {
+            .deny => .user_denied,
+            .policy_denied => .policy_denied,
+            .permission_required => .permission_required,
+            .once, .always => null,
+        };
+    }
+};
+
+pub const PermissionGrant = struct {
+    tool_name: []u8,
+    target_path: []u8,
+    shell_epoch: u64,
+};
+
+pub const PermissionAction = enum {
+    allow,
+    ask,
+    deny,
+};
+
+pub const PermissionRule = struct {
+    permission: []u8,
+    pattern: []u8,
+    action: PermissionAction,
+};
+
+pub const PermissionRuleSet = struct {
+    rules: []PermissionRule = &.{},
+
+    pub fn deinit(self: *PermissionRuleSet, alloc: std.mem.Allocator) void {
+        freePermissionRuleSlice(alloc, self.rules);
+        self.* = .{};
+    }
+};
+
+pub const ToolActivityKind = enum {
+    read,
+    list,
+    write,
+    edit,
+    open,
+    command,
+    subagent,
+    ask,
+    mcp,
+};
+
+pub const QuestionOption = struct {
+    label: []const u8,
+    description: ?[]const u8 = null,
+};
+
+pub const QuestionBatchEntry = struct {
+    question: []const u8,
+    markdown: bool = false,
+    options: []const QuestionOption,
+    submission: enum { none, input, choice } = .none,
+};
+
+pub const QuestionAnswer = struct {
+    question: []const u8 = "",
+    answer: []const u8,
+};
+
+pub const ResolveMode = enum {
+    existing,
+    create,
+};
+
+pub fn freeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) void {
+    switch (turn) {
+        .compacted_summary => |entry| {
+            alloc.free(entry.summary);
+            freeCompletedToolNames(alloc, entry.root_user_messages);
+            freePermissionFeedback(alloc, entry.permission_feedback);
+        },
+        .assistant => |entry| {
+            freeUserTurn(alloc, entry.user);
+            alloc.free(entry.assistant);
+            if (entry.provider_replay) |replay| freeProviderReplay(alloc, replay);
+            freeExecutionMemory(alloc, entry.execution);
+            if (entry.saved_execution) |saved| freeExecutionMemory(alloc, saved);
+        },
+        .interrupted => |entry| {
+            freeUserTurn(alloc, entry.user);
+            if (entry.assistant) |assistant| alloc.free(assistant);
+            if (entry.tool_call) |tool_call| freeToolCall(alloc, tool_call);
+            freeCompletedToolNames(alloc, entry.completed_tool_names);
+            freeExecutionMemory(alloc, entry.execution);
+            if (entry.saved_execution) |saved| freeExecutionMemory(alloc, saved);
+            if (entry.cancelled_command) |presentation| {
+                freeCancelledCommandPresentation(alloc, presentation);
+            }
+            if (entry.cancelled_wait) |presentation| freeCancelledWaitPresentation(alloc, presentation);
+        },
+    }
+}
+
+pub fn savedHistoryTurn(turn: HistoryTurn) HistoryTurn {
+    var saved = turn;
+    switch (saved) {
+        .assistant => |*entry| if (entry.saved_execution) |whole| {
+            entry.execution = whole;
+            entry.saved_execution = null;
+        },
+        .interrupted => |*entry| if (entry.saved_execution) |whole| {
+            entry.execution = whole;
+            entry.saved_execution = null;
+        },
+        .compacted_summary => {},
+    }
+    return saved;
+}
+
+pub fn dropSavedExecution(alloc: std.mem.Allocator, turn: *HistoryTurn) void {
+    const saved = switch (turn.*) {
+        .assistant => |*entry| &entry.saved_execution,
+        .interrupted => |*entry| &entry.saved_execution,
+        .compacted_summary => return,
+    };
+    if (saved.*) |whole| freeExecutionMemory(alloc, whole);
+    saved.* = null;
+}
+
+pub fn freeHistoryTurnSlice(alloc: std.mem.Allocator, turns: []HistoryTurn) void {
+    for (turns) |turn| {
+        freeHistoryTurn(alloc, turn);
+    }
+    alloc.free(turns);
+}
+
+pub fn freeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) void {
+    freeHistoryTurn(alloc, finished.turn);
+    if (finished.presentation_text) |text| alloc.free(text);
+    if (finished.snapshot_file_ownership) |ownership| ownership.release();
+}
+
+pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn {
+    return switch (turn) {
+        .compacted_summary => |entry| blk: {
+            const summary = try alloc.dupe(u8, entry.summary);
+            errdefer alloc.free(summary);
+            const root_user_messages = try dupeCompletedToolNames(
+                alloc,
+                entry.root_user_messages,
+            );
+            errdefer freeCompletedToolNames(alloc, root_user_messages);
+            const permission_feedback = try dupePermissionFeedback(
+                alloc,
+                entry.permission_feedback,
+            );
+            break :blk .{ .compacted_summary = .{
+                .summary = summary,
+                .removed_turn_count = entry.removed_turn_count,
+                .compaction_count = entry.compaction_count,
+                .root_user_messages = root_user_messages,
+                .root_user_messages_complete = entry.root_user_messages_complete,
+                .permission_feedback = permission_feedback,
+                .permission_feedback_complete = entry.permission_feedback_complete,
+                .kept_turns = entry.kept_turns,
+            } };
+        },
+        .assistant => |entry| blk: {
+            const user = try dupeUserTurn(alloc, entry.user);
+            errdefer freeUserTurn(alloc, user);
+
+            const assistant = try alloc.dupe(u8, entry.assistant);
+            errdefer alloc.free(assistant);
+
+            const execution = try dupeExecutionMemory(alloc, entry.execution);
+            errdefer freeExecutionMemory(alloc, execution);
+            const saved_execution = if (entry.saved_execution) |saved| try dupeExecutionMemory(alloc, saved) else null;
+            errdefer if (saved_execution) |saved| freeExecutionMemory(alloc, saved);
+            const replay = if (entry.provider_replay) |value| try dupeProviderReplay(alloc, value) else null;
+            break :blk .{ .assistant = .{
+                .user = user,
+                .assistant = assistant,
+                .execution = execution,
+                .provider_replay = replay,
+                .saved_execution = saved_execution,
+            } };
+        },
+        .interrupted => |entry| blk: {
+            const user = try dupeUserTurn(alloc, entry.user);
+            errdefer freeUserTurn(alloc, user);
+
+            const assistant = if (entry.assistant) |text| try alloc.dupe(u8, text) else null;
+            errdefer if (assistant) |text| alloc.free(text);
+
+            const tool_call = if (entry.tool_call) |call| try dupeToolCall(alloc, call) else null;
+            errdefer if (tool_call) |call| freeToolCall(alloc, call);
+
+            const completed_tool_names = try dupeCompletedToolNames(alloc, entry.completed_tool_names);
+            errdefer freeCompletedToolNames(alloc, completed_tool_names);
+
+            const cancelled_command = if (entry.cancelled_command) |presentation|
+                try dupeCancelledCommandPresentation(alloc, presentation)
+            else
+                null;
+            errdefer if (cancelled_command) |presentation| {
+                freeCancelledCommandPresentation(alloc, presentation);
+            };
+
+            const cancelled_wait = if (entry.cancelled_wait) |presentation|
+                try dupeCancelledWaitPresentation(alloc, presentation)
+            else
+                null;
+            errdefer if (cancelled_wait) |presentation| freeCancelledWaitPresentation(alloc, presentation);
+
+            const execution = try dupeExecutionMemory(alloc, entry.execution);
+            errdefer freeExecutionMemory(alloc, execution);
+            const saved_execution = if (entry.saved_execution) |saved| try dupeExecutionMemory(alloc, saved) else null;
+
+            break :blk .{ .interrupted = .{
+                .user = user,
+                .assistant = assistant,
+                .tool_call = tool_call,
+                .completed_tool_names = completed_tool_names,
+                .execution = execution,
+                .cancelled_command = cancelled_command,
+                .cancelled_wait = cancelled_wait,
+                .terminal_reason = entry.terminal_reason,
+                .cancellation_origin = entry.cancellation_origin,
+                .stopped_by_exit = entry.stopped_by_exit,
+                .yielded = entry.yielded,
+                .saved_execution = saved_execution,
+            } };
+        },
+    };
+}
+
+pub fn dupeCancelledCommandPresentation(
+    alloc: std.mem.Allocator,
+    presentation: CancelledCommandPresentation,
+) !CancelledCommandPresentation {
+    const output_replay = if (presentation.output_replay) |replay|
+        try dupeCommandOutputReplay(alloc, replay)
+    else
+        null;
+    errdefer if (output_replay) |replay| freeCommandOutputReplay(alloc, replay);
+    return .{
+        .output_replay = output_replay,
+        .command_artifact_handle = if (presentation.command_artifact_handle) |handle|
+            try alloc.dupe(u8, handle)
+        else
+            null,
+    };
+}
+
+pub fn freeCancelledCommandPresentation(
+    alloc: std.mem.Allocator,
+    presentation: CancelledCommandPresentation,
+) void {
+    if (presentation.output_replay) |replay| freeCommandOutputReplay(alloc, replay);
+    if (presentation.command_artifact_handle) |handle| alloc.free(@constCast(handle));
+}
+
+pub fn dupeCancelledWaitPresentation(
+    alloc: std.mem.Allocator,
+    presentation: CancelledWaitPresentation,
+) !CancelledWaitPresentation {
+    return .{ .waited_for = if (presentation.waited_for) |names| try alloc.dupe(u8, names) else null };
+}
+
+pub fn freeCancelledWaitPresentation(
+    alloc: std.mem.Allocator,
+    presentation: CancelledWaitPresentation,
+) void {
+    if (presentation.waited_for) |names| alloc.free(@constCast(names));
+}
+
+pub fn dupeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) !FinishedPrompt {
+    const turn = try dupeHistoryTurn(alloc, finished.turn);
+    errdefer freeHistoryTurn(alloc, turn);
+    const presentation_text = if (finished.presentation_text) |text| try alloc.dupe(u8, text) else null;
+    if (finished.snapshot_file_ownership) |ownership| ownership.retain();
+    return .{
+        .turn = turn,
+        .presentation_text = presentation_text,
+        .summary = finished.summary,
+        .terminal_projection = finished.terminal_projection,
+        .terminal_outcome = finished.terminal_outcome,
+        .snapshot_file_ownership = finished.snapshot_file_ownership,
+        .capture_turn = finished.capture_turn,
+    };
+}
+
+pub fn dupeCompletedToolNames(alloc: std.mem.Allocator, items: []const []u8) ![][]u8 {
+    if (items.len == 0) return &.{};
+
+    const copy = try alloc.alloc([]u8, items.len);
+    errdefer alloc.free(copy);
+
+    var copied: usize = 0;
+    errdefer {
+        var i: usize = 0;
+        while (i < copied) : (i += 1) {
+            alloc.free(copy[i]);
+        }
+    }
+
+    for (items, 0..) |item, i| {
+        copy[i] = try alloc.dupe(u8, item);
+        copied += 1;
+    }
+    return copy;
+}
+
+pub fn freeCompletedToolNames(alloc: std.mem.Allocator, items: [][]u8) void {
+    for (items) |item| alloc.free(item);
+    if (items.len > 0) alloc.free(items);
+}
+
+pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !ExecutionMemory {
+    const tool_steps = try dupeToolExecutionSteps(alloc, memory.tool_steps);
+    errdefer freeToolExecutionSteps(alloc, tool_steps);
+    const files = try dupeFileEvidenceSlice(alloc, memory.files);
+    errdefer freeFileEvidenceSlice(alloc, files);
+    const steering = try dupePersistedSteering(alloc, memory.steering);
+    errdefer freePersistedSteering(alloc, steering);
+    const context_notes = try dupePersistedContextNotes(alloc, memory.context_notes);
+    errdefer freePersistedContextNotes(alloc, context_notes);
+    const runtime_context = if (memory.runtime_context) |texts| try dupeRuntimeContext(alloc, texts) else null;
+    errdefer if (runtime_context) |texts| freeRuntimeContext(alloc, texts);
+    const toolbox_menu: ?SavedToolboxMenu = if (memory.toolbox_menu) |menu|
+        .{ .text = try alloc.dupe(u8, menu.text), .entries_hash = menu.entries_hash }
+    else
+        null;
+    errdefer if (toolbox_menu) |menu| alloc.free(menu.text);
+    const model_calls = try dupeModelCallRecords(alloc, memory.model_calls);
+    errdefer freeModelCallRecords(alloc, model_calls);
+    const bridge_calls = try dupeBridgeCallRecords(alloc, memory.bridge_calls);
+    return .{
+        .tool_steps = tool_steps,
+        .files = files,
+        .steering = steering,
+        .context_notes = context_notes,
+        .runtime_context = runtime_context,
+        .toolbox_menu = toolbox_menu,
+        .toolbox_noted = memory.toolbox_noted,
+        .turn_effort = memory.turn_effort,
+        .effort_update = memory.effort_update,
+        .turn_summary = memory.turn_summary,
+        .model_calls = model_calls,
+        .bridge_calls = bridge_calls,
+    };
+}
+
+pub fn freeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) void {
+    freeBridgeCallRecords(alloc, memory.bridge_calls);
+    freeModelCallRecords(alloc, memory.model_calls);
+    freeToolExecutionSteps(alloc, memory.tool_steps);
+    freeFileEvidenceSlice(alloc, memory.files);
+    freePersistedSteering(alloc, memory.steering);
+    freePersistedContextNotes(alloc, memory.context_notes);
+    if (memory.runtime_context) |texts| freeRuntimeContext(alloc, texts);
+    if (memory.toolbox_menu) |menu| alloc.free(menu.text);
+}
+
+pub fn dupeRuntimeContext(alloc: std.mem.Allocator, texts: []const []const u8) ![][]u8 {
+    const copies = try alloc.alloc([]u8, texts.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (copies[0..initialized]) |text| alloc.free(text);
+        alloc.free(copies);
+    }
+    for (texts, copies) |text, *copy| {
+        copy.* = try alloc.dupe(u8, text);
+        initialized += 1;
+    }
+    return copies;
+}
+
+pub fn freeRuntimeContext(alloc: std.mem.Allocator, texts: []const []u8) void {
+    for (texts) |text| alloc.free(text);
+    alloc.free(texts);
+}
+
+fn dupePersistedContextNotes(
+    alloc: std.mem.Allocator,
+    notes: []const PersistedContextNote,
+) ![]PersistedContextNote {
+    if (notes.len == 0) return &.{};
+    const copy = try alloc.alloc(PersistedContextNote, notes.len);
+    errdefer alloc.free(copy);
+    var copied: usize = 0;
+    errdefer for (copy[0..copied]) |item| freePersistedContextNote(alloc, item);
+    for (notes, copy) |item, *dest| {
+        const text = try alloc.dupe(u8, item.text);
+        errdefer alloc.free(text);
+        dest.* = .{
+            .text = text,
+            .after_tool_step_count = item.after_tool_step_count,
+            .sources = try dupeNoteSources(alloc, item.sources),
+        };
+        copied += 1;
+    }
+    return copy;
+}
+
+pub fn dupeNoteSources(alloc: std.mem.Allocator, sources: []const ContextNoteSource) ![]ContextNoteSource {
+    if (sources.len == 0) return &.{};
+    const copy = try alloc.alloc(ContextNoteSource, sources.len);
+    errdefer alloc.free(copy);
+    var copied: usize = 0;
+    errdefer for (copy[0..copied]) |source| alloc.free(source.path);
+    for (sources, copy) |source, *dest| {
+        dest.* = .{ .path = try alloc.dupe(u8, source.path), .stamp = source.stamp };
+        copied += 1;
+    }
+    return copy;
+}
+
+pub fn freeNoteSources(alloc: std.mem.Allocator, sources: []const ContextNoteSource) void {
+    for (sources) |source| alloc.free(source.path);
+    if (sources.len > 0) alloc.free(sources);
+}
+
+pub fn freePersistedContextNotes(alloc: std.mem.Allocator, notes: []PersistedContextNote) void {
+    for (notes) |item| freePersistedContextNote(alloc, item);
+    if (notes.len > 0) alloc.free(notes);
+}
+
+pub fn freePersistedContextNote(alloc: std.mem.Allocator, note: PersistedContextNote) void {
+    alloc.free(note.text);
+    freeNoteSources(alloc, note.sources);
+}
+
+pub fn dupePersistedSteering(
+    alloc: std.mem.Allocator,
+    steering: []const PersistedSteering,
+) ![]PersistedSteering {
+    if (steering.len == 0) return &.{};
+    const copy = try alloc.alloc(PersistedSteering, steering.len);
+    errdefer alloc.free(copy);
+    var copied: usize = 0;
+    errdefer for (copy[0..copied]) |item| {
+        alloc.free(item.text);
+        if (item.assistant_prefix) |prefix| alloc.free(prefix);
+    };
+    for (steering, copy) |item, *dest| {
+        const text = try alloc.dupe(u8, item.text);
+        errdefer alloc.free(text);
+        const assistant_prefix = if (item.assistant_prefix) |prefix|
+            try alloc.dupe(u8, prefix)
+        else
+            null;
+        errdefer if (assistant_prefix) |prefix| alloc.free(prefix);
+        dest.* = .{
+            .text = text,
+            .assistant_prefix = assistant_prefix,
+            .after_tool_step_count = item.after_tool_step_count,
+            .input_id = item.input_id,
+        };
+        copied += 1;
+    }
+    return copy;
+}
+
+pub fn freePersistedSteering(alloc: std.mem.Allocator, steering: []PersistedSteering) void {
+    for (steering) |item| {
+        alloc.free(item.text);
+        if (item.assistant_prefix) |prefix| alloc.free(prefix);
+    }
+    if (steering.len > 0) alloc.free(steering);
+}
+
+pub fn dupeToolExecutionSteps(alloc: std.mem.Allocator, steps: []const ToolExecutionStep) ![]ToolExecutionStep {
+    if (steps.len == 0) return &.{};
+
+    const copy = try alloc.alloc(ToolExecutionStep, steps.len);
+    errdefer alloc.free(copy);
+
+    var copied: usize = 0;
+    errdefer {
+        var i: usize = 0;
+        while (i < copied) : (i += 1) freeToolExecutionStep(alloc, copy[i]);
+    }
+
+    for (steps, 0..) |step, i| {
+        copy[i] = try dupeToolExecutionStep(alloc, step);
+        copied += 1;
+    }
+    return copy;
+}
+
+pub fn freeToolExecutionSteps(alloc: std.mem.Allocator, steps: []ToolExecutionStep) void {
+    for (steps) |step| freeToolExecutionStep(alloc, step);
+    if (steps.len > 0) alloc.free(steps);
+}
+
+fn dupeToolExecutionStep(alloc: std.mem.Allocator, step: ToolExecutionStep) !ToolExecutionStep {
+    const assistant = if (step.assistant) |text| try alloc.dupe(u8, text) else null;
+    errdefer if (assistant) |text| alloc.free(text);
+    const tool_calls = try dupeToolCallSlice(alloc, step.tool_calls);
+    errdefer freeToolCallSlice(alloc, tool_calls);
+    const tool_results = try dupePersistedToolResults(alloc, step.tool_results);
+    errdefer freePersistedToolResults(alloc, tool_results);
+    const replay = if (step.provider_replay) |value| try dupeProviderReplay(alloc, value) else null;
+
+    return .{
+        .assistant = assistant,
+        .provider_replay = replay,
+        .tool_calls = tool_calls,
+        .tool_results = tool_results,
+    };
+}
+
+fn freeToolExecutionStep(alloc: std.mem.Allocator, step: ToolExecutionStep) void {
+    if (step.assistant) |assistant| alloc.free(assistant);
+    if (step.provider_replay) |replay| freeProviderReplay(alloc, replay);
+    freeToolCallSlice(alloc, step.tool_calls);
+    freePersistedToolResults(alloc, step.tool_results);
+}
+
+pub fn dupeToolCallSlice(alloc: std.mem.Allocator, calls: []const ToolCall) ![]ToolCall {
+    if (calls.len == 0) return &.{};
+
+    const copy = try alloc.alloc(ToolCall, calls.len);
+    errdefer alloc.free(copy);
+
+    var copied: usize = 0;
+    errdefer {
+        var i: usize = 0;
+        while (i < copied) : (i += 1) freeToolCall(alloc, copy[i]);
+    }
+
+    for (calls, 0..) |call, i| {
+        copy[i] = try dupeToolCall(alloc, call);
+        copied += 1;
+    }
+    return copy;
+}
+
+pub fn freeToolCallSlice(alloc: std.mem.Allocator, calls: []ToolCall) void {
+    for (calls) |call| freeToolCall(alloc, call);
+    if (calls.len > 0) alloc.free(calls);
+}
+
+pub fn dupePersistedToolResults(alloc: std.mem.Allocator, results: []const PersistedToolResult) ![]PersistedToolResult {
+    if (results.len == 0) return &.{};
+
+    const copy = try alloc.alloc(PersistedToolResult, results.len);
+    errdefer alloc.free(copy);
+
+    var copied: usize = 0;
+    errdefer {
+        var i: usize = 0;
+        while (i < copied) : (i += 1) freePersistedToolResult(alloc, copy[i]);
+    }
+
+    for (results, 0..) |result, i| {
+        copy[i] = try dupePersistedToolResult(alloc, result);
+        copied += 1;
+    }
+    return copy;
+}
+
+pub fn freePersistedToolResults(alloc: std.mem.Allocator, results: []PersistedToolResult) void {
+    for (results) |result| freePersistedToolResult(alloc, result);
+    if (results.len > 0) alloc.free(results);
+}
+
+pub fn dupeCommittedFilePresentationLines(
+    alloc: std.mem.Allocator,
+    lines: []const CommittedFilePresentationLine,
+) ![]CommittedFilePresentationLine {
+    const copy = try alloc.alloc(CommittedFilePresentationLine, lines.len);
+    errdefer alloc.free(copy);
+    var copied_lines: usize = 0;
+    errdefer {
+        for (copy[0..copied_lines]) |line| alloc.free(@constCast(line.text));
+    }
+    for (lines, 0..) |line, index| {
+        copy[index] = .{
+            .kind = line.kind,
+            .old_line = line.old_line,
+            .new_line = line.new_line,
+            .text = try alloc.dupe(u8, line.text),
+        };
+        copied_lines += 1;
+    }
+    return copy;
+}
+
+pub fn freeCommittedFilePresentationLines(
+    alloc: std.mem.Allocator,
+    lines: []const CommittedFilePresentationLine,
+) void {
+    for (lines) |line| alloc.free(@constCast(line.text));
+    if (lines.len > 0) alloc.free(@constCast(lines));
+}
+
+pub fn dupeCommittedFilePresentation(
+    alloc: std.mem.Allocator,
+    presentation: CommittedFilePresentation,
+) !CommittedFilePresentation {
+    const path = try alloc.dupe(u8, presentation.path);
+    errdefer alloc.free(path);
+    const lines = try dupeCommittedFilePresentationLines(alloc, presentation.lines);
+    errdefer freeCommittedFilePresentationLines(alloc, lines);
+    const previous_content = if (presentation.previous_content) |content|
+        try alloc.dupe(u8, content)
+    else
+        null;
+    errdefer if (previous_content) |content| alloc.free(content);
+    const after_content = if (presentation.after_content) |content|
+        try alloc.dupe(u8, content)
+    else
+        null;
+    errdefer if (after_content) |content| alloc.free(content);
+    const lifecycle_id: ?ToolLifecycleId = if (presentation.lifecycle_id) |id| .{
+        .turn_id = id.turn_id,
+        .call_id = try alloc.dupe(u8, id.call_id),
+    } else null;
+    errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
+    const content_handle = if (presentation.content_handle) |handle|
+        try alloc.dupe(u8, handle)
+    else
+        null;
+    errdefer if (content_handle) |handle| alloc.free(handle);
+    const review_lines = if (presentation.review_lines) |rows|
+        try dupeCommittedFilePresentationLines(alloc, rows)
+    else
+        null;
+    return .{
+        .path = path,
+        .kind = presentation.kind,
+        .lines = lines,
+        .additions = presentation.additions,
+        .deletions = presentation.deletions,
+        .truncated = presentation.truncated,
+        .previous_content = previous_content,
+        .after_content = after_content,
+        .lifecycle_id = lifecycle_id,
+        .content_handle = content_handle,
+        .review_lines = review_lines,
+    };
+}
+
+pub fn freeCommittedFilePresentation(
+    alloc: std.mem.Allocator,
+    presentation: CommittedFilePresentation,
+) void {
+    alloc.free(@constCast(presentation.path));
+    freeCommittedFilePresentationLines(alloc, presentation.lines);
+    if (presentation.previous_content) |content| alloc.free(@constCast(content));
+    if (presentation.after_content) |content| alloc.free(@constCast(content));
+    if (presentation.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
+    if (presentation.content_handle) |handle| alloc.free(@constCast(handle));
+    if (presentation.review_lines) |rows| freeCommittedFilePresentationLines(alloc, rows);
+}
+
+fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult) !PersistedToolResult {
+    const tool_call_id = try alloc.dupe(u8, result.tool_call_id);
+    errdefer alloc.free(tool_call_id);
+    const tool_name = try alloc.dupe(u8, result.tool_name);
+    errdefer alloc.free(tool_name);
+    const output = try alloc.dupe(u8, result.output);
+    errdefer alloc.free(output);
+    const output_handle = if (result.output_handle) |handle| try alloc.dupe(u8, handle) else null;
+    errdefer if (output_handle) |handle| alloc.free(handle);
+    const preview = if (result.preview) |text| try alloc.dupe(u8, text) else null;
+    errdefer if (preview) |text| alloc.free(text);
+    const permission_feedback = try dupePermissionFeedback(alloc, result.permission_feedback);
+    errdefer freePermissionFeedback(alloc, permission_feedback);
+    const committed_file_presentation = if (result.committed_file_presentation) |presentation|
+        try dupeCommittedFilePresentation(alloc, presentation)
+    else
+        null;
+    errdefer if (committed_file_presentation) |presentation| freeCommittedFilePresentation(alloc, presentation);
+    const command_output_replay = if (result.command_output_replay) |replay|
+        try dupeCommandOutputReplay(alloc, replay)
+    else
+        null;
+    errdefer if (command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
+    const tool_image_handle = if (result.tool_image_handle) |handle| try alloc.dupe(u8, handle) else null;
+    errdefer if (tool_image_handle) |handle| alloc.free(handle);
+    const opened_record = try dupeOpenedRecord(alloc, result.opened_record);
+    errdefer freeOpenedRecord(alloc, opened_record);
+    const display_output = if (result.display_output) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (display_output) |value| alloc.free(value);
+    const tool_images = try dupeToolImages(alloc, result.tool_images);
+    return .{
+        .tool_images = tool_images,
+        .tool_image_handle = tool_image_handle,
+        .tool_call_id = tool_call_id,
+        .tool_name = tool_name,
+        .status = result.status,
+        .output = output,
+        .output_handle = output_handle,
+        .preview = preview,
+        .output_bytes = result.output_bytes,
+        .stored_output_bytes = result.stored_output_bytes,
+        .truncated = result.truncated,
+        .provider_native = result.provider_native,
+        .review_feedback = result.review_feedback,
+        .created_at_ms = result.created_at_ms,
+        .permission_feedback = permission_feedback,
+        .committed_file_presentation = committed_file_presentation,
+        .command_output_replay = command_output_replay,
+        .command_process_presentation = result.command_process_presentation,
+        .terminal_action_presentation = result.terminal_action_presentation,
+        .subagent_started = result.subagent_started,
+        .opened_record = opened_record,
+        .display_output = display_output,
+    };
+}
+
+pub fn freePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult) void {
+    alloc.free(result.tool_call_id);
+    alloc.free(result.tool_name);
+    alloc.free(result.output);
+    freeToolImages(alloc, result.tool_images);
+    if (result.tool_image_handle) |handle| alloc.free(handle);
+    if (result.output_handle) |handle| alloc.free(handle);
+    if (result.preview) |preview| alloc.free(preview);
+    freePermissionFeedback(alloc, result.permission_feedback);
+    if (result.committed_file_presentation) |presentation| {
+        freeCommittedFilePresentation(alloc, presentation);
+    }
+    if (result.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
+    freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |value| alloc.free(value);
+}
+
+pub fn dupeCommandOutputReplay(
+    alloc: std.mem.Allocator,
+    replay: CommandOutputReplay,
+) !CommandOutputReplay {
+    return switch (replay) {
+        .available => |descriptor| .{ .available = .{
+            .handle = try alloc.dupe(u8, descriptor.handle),
+            .framed_bytes = descriptor.framed_bytes,
+        } },
+        .unavailable => .unavailable,
+    };
+}
+
+pub fn freeCommandOutputReplay(
+    alloc: std.mem.Allocator,
+    replay: CommandOutputReplay,
+) void {
+    switch (replay) {
+        .available => |descriptor| alloc.free(@constCast(descriptor.handle)),
+        .unavailable => {},
+    }
+}
+
+pub fn dupePermissionFeedback(
+    alloc: std.mem.Allocator,
+    feedback: []const []const u8,
+) ![][]u8 {
+    if (feedback.len == 0) return &.{};
+
+    const copy = try alloc.alloc([]u8, feedback.len);
+    errdefer alloc.free(copy);
+
+    var copied: usize = 0;
+    errdefer {
+        for (copy[0..copied]) |text| alloc.free(text);
+    }
+    for (feedback, 0..) |text, i| {
+        copy[i] = try alloc.dupe(u8, text);
+        copied += 1;
+    }
+    return copy;
+}
+
+pub fn freePermissionFeedback(alloc: std.mem.Allocator, feedback: [][]u8) void {
+    for (feedback) |text| alloc.free(text);
+    if (feedback.len > 0) alloc.free(feedback);
+}
+
+pub fn dupeFileEvidenceSlice(alloc: std.mem.Allocator, files: []const FileEvidence) ![]FileEvidence {
+    if (files.len == 0) return &.{};
+
+    const copy = try alloc.alloc(FileEvidence, files.len);
+    errdefer alloc.free(copy);
+
+    var copied: usize = 0;
+    errdefer {
+        var i: usize = 0;
+        while (i < copied) : (i += 1) freeFileEvidence(alloc, copy[i]);
+    }
+
+    for (files, 0..) |file, i| {
+        copy[i] = try dupeFileEvidence(alloc, file);
+        copied += 1;
+    }
+    return copy;
+}
+
+pub fn freeFileEvidenceSlice(alloc: std.mem.Allocator, files: []FileEvidence) void {
+    for (files) |file| freeFileEvidence(alloc, file);
+    if (files.len > 0) alloc.free(files);
+}
+
+fn dupeFileEvidence(alloc: std.mem.Allocator, file: FileEvidence) !FileEvidence {
+    const path = try alloc.dupe(u8, file.path);
+    errdefer alloc.free(path);
+    const new_path = if (file.new_path) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (new_path) |value| alloc.free(value);
+    const tool_call_id = try alloc.dupe(u8, file.tool_call_id);
+    errdefer alloc.free(tool_call_id);
+    const tool_name = try alloc.dupe(u8, file.tool_name);
+    return .{
+        .path = path,
+        .new_path = new_path,
+        .tool_call_id = tool_call_id,
+        .tool_name = tool_name,
+        .action = file.action,
+        .status = file.status,
+        .model_view_covers_full_file = file.model_view_covers_full_file,
+        .stale = file.stale,
+    };
+}
+
+pub fn freeFileEvidence(alloc: std.mem.Allocator, file: FileEvidence) void {
+    alloc.free(file.path);
+    if (file.new_path) |new_path| alloc.free(new_path);
+    alloc.free(file.tool_call_id);
+    alloc.free(file.tool_name);
+}
+
+pub fn dupeToolCall(alloc: std.mem.Allocator, call: ToolCall) !ToolCall {
+    const id = try alloc.dupe(u8, call.id);
+    errdefer alloc.free(id);
+    const name = try alloc.dupe(u8, call.name);
+    errdefer alloc.free(name);
+    const arguments_json = try alloc.dupe(u8, call.arguments_json);
+    errdefer alloc.free(arguments_json);
+    const provisional_id = if (call.provisional_id) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (provisional_id) |value| alloc.free(value);
+    const provider_result = if (call.provider_result) |result| try alloc.dupe(u8, result) else null;
+    errdefer if (provider_result) |result| alloc.free(result);
+    return .{
+        .id = id,
+        .name = name,
+        .arguments_json = arguments_json,
+        .argument_integrity = call.argument_integrity,
+        .argument_diagnostic = call.argument_diagnostic,
+        .provisional_id = provisional_id,
+        .provider_result = provider_result,
+        .final_identity = call.final_identity,
+        .provenance = call.provenance,
+    };
+}
+
+pub fn freeToolCall(alloc: std.mem.Allocator, call: ToolCall) void {
+    alloc.free(call.id);
+    alloc.free(call.name);
+    alloc.free(call.arguments_json);
+    if (call.provisional_id) |provisional_id| alloc.free(provisional_id);
+    if (call.provider_result) |provider_result| alloc.free(provider_result);
+}
+
+test "dupeHistoryTurn keeps a turn fx stopped as stopped" {
+    const alloc = std.testing.allocator;
+    const source: HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("go") },
+        .terminal_reason = .failed,
+        .stopped_by_exit = true,
+        .yielded = true,
+    } };
+    const copy = try dupeHistoryTurn(alloc, source);
+    defer freeHistoryTurn(alloc, copy);
+    try std.testing.expect(copy.interrupted.stopped_by_exit);
+    try std.testing.expect(copy.interrupted.yielded);
+    try std.testing.expectEqual(InterruptedTerminalReason.failed, copy.interrupted.terminal_reason);
+}
+
+test "dupeToolCall preserves argument integrity" {
+    const source = ToolCall{
+        .id = "call_1",
+        .name = "ask_user_question",
+        .arguments_json = "{}",
+        .argument_integrity = .malformed_json,
+    };
+
+    const copy = try dupeToolCall(std.testing.allocator, source);
+    defer freeToolCall(std.testing.allocator, copy);
+
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, copy.argument_integrity);
+}
+
+test "dupeToolCall drops action scoped bindings" {
+    const source: ToolCall = .{
+        .id = "open",
+        .name = "toolbox",
+        .arguments_json = "{\"open\":\"/skills/workflow\"}",
+        .toolbox_lookup = .{ .permission = "skill", .target = "workflow" },
+        .resolved_display_target = "more output from zig build test",
+        .command_placement = .remote,
+    };
+    const copy = try dupeToolCall(std.testing.allocator, source);
+    defer freeToolCall(std.testing.allocator, copy);
+    try std.testing.expect(copy.toolbox_lookup == null);
+    try std.testing.expect(copy.resolved_display_target == null);
+    try std.testing.expect(copy.command_placement == null);
+    try std.testing.expectEqualStrings(source.arguments_json, copy.arguments_json);
+}
+
+test "function input classification distinguishes syntax from object shape" {
+    const cases = [_]struct { input: []const u8, expected: ToolArgumentIntegrity }{
+        .{ .input = "{}", .expected = .valid },
+        .{ .input = " \n{\"nested\":[1,null,{}]}\t", .expected = .valid },
+        .{ .input = "[]", .expected = .non_object_json },
+        .{ .input = "42", .expected = .non_object_json },
+        .{ .input = "null", .expected = .non_object_json },
+        .{ .input = "true", .expected = .non_object_json },
+        .{ .input = "\"text\"", .expected = .non_object_json },
+        .{ .input = "", .expected = .malformed_json },
+        .{ .input = "{} trailing", .expected = .malformed_json },
+        .{ .input = "{\"a\":1,\"a\":2}", .expected = .malformed_json },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, try ToolArgumentIntegrity.classifyFunctionInput(std.testing.allocator, case.input));
+        try std.testing.expectEqual(case.expected, try ToolArgumentIntegrity.classifyFunctionInput(std.testing.allocator, case.input));
+        if (case.expected == .non_object_json) {
+            try std.testing.expectEqual(ToolArgumentIntegrity.valid, try ToolArgumentIntegrity.classifySerialized(std.testing.allocator, case.input));
+        }
+    }
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, ToolArgumentIntegrity.classifyFunctionInput(failing.allocator(), "{\"path\":\"file\"}"));
+}
+
+test "ToolArgumentIntegrity accepts complete serialized JSON roots" {
+    const cases = [_][]const u8{
+        "  {\"first\":1,\"second\":1e+02} \n",
+        "[1,{\"nested\":true}]",
+        "null",
+        "true",
+        "42",
+        "\"text\"",
+    };
+
+    for (cases) |serialized| {
+        try std.testing.expectEqual(
+            ToolArgumentIntegrity.valid,
+            try ToolArgumentIntegrity.classifySerialized(std.testing.allocator, serialized),
+        );
+    }
+}
+
+test "ToolArgumentIntegrity rejects malformed trailing and duplicate-key JSON" {
+    const cases = [_][]const u8{
+        "{]",
+        "{} trailing",
+        "{\"depth\":1,\"depth\":2}",
+    };
+
+    for (cases) |serialized| {
+        try std.testing.expectEqual(
+            ToolArgumentIntegrity.malformed_json,
+            try ToolArgumentIntegrity.classifySerialized(std.testing.allocator, serialized),
+        );
+    }
+}
+
+test "ToolArgumentIntegrity preserves parser allocation failure" {
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        ToolArgumentIntegrity.classifySerialized(failing.allocator(), "{\"path\":\"src/main.zig\"}"),
+    );
+}
+
+test "tool argument diagnostic locates truncated, syntax, and rejected input" {
+    const alloc = std.testing.allocator;
+    const cut = "{\"request\":{\"action\":\"run\",\"task\":\"Investigate the \\\"slow exit\\\" path and report";
+    try std.testing.expectEqual(
+        ToolArgumentDiagnostic{ .failure = .truncated, .input_bytes = cut.len, .error_offset = cut.len },
+        try ToolArgumentDiagnostic.diagnose(alloc, cut),
+    );
+
+    const unescaped = "{\"task\":\"say \"hi\" now\"}";
+    try std.testing.expectEqual(
+        ToolArgumentDiagnostic{ .failure = .syntax_error, .input_bytes = unescaped.len, .error_offset = std.mem.find(u8, unescaped, "hi").? },
+        try ToolArgumentDiagnostic.diagnose(alloc, unescaped),
+    );
+
+    const trailing = "{\"path\":\"a\",}";
+    try std.testing.expectEqual(
+        ToolArgumentDiagnostic{ .failure = .syntax_error, .input_bytes = trailing.len, .error_offset = trailing.len - 1 },
+        try ToolArgumentDiagnostic.diagnose(alloc, trailing),
+    );
+
+    const repeated = "{\"path\":\"a\",\"path\":\"b\"}";
+    try std.testing.expectEqual(
+        ToolArgumentDiagnostic{ .failure = .rejected_value, .input_bytes = repeated.len, .error_offset = null },
+        try ToolArgumentDiagnostic.diagnose(alloc, repeated),
+    );
+
+    try std.testing.expectEqual(
+        ToolArgumentDiagnostic{ .failure = .truncated, .input_bytes = 0, .error_offset = 0 },
+        try ToolArgumentDiagnostic.diagnose(alloc, ""),
+    );
+
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, ToolArgumentDiagnostic.diagnose(failing.allocator(), text_utils.repeat("[", 4096)));
+}
+
+test "dupeToolCall keeps the argument diagnostic" {
+    const diagnostic = try ToolArgumentDiagnostic.diagnose(std.testing.allocator, "{\"path\":");
+    const source: ToolCall = .{
+        .id = "bad",
+        .name = "read_file",
+        .arguments_json = "{}",
+        .argument_integrity = .malformed_json,
+        .argument_diagnostic = diagnostic,
+    };
+    const copy = try dupeToolCall(std.testing.allocator, source);
+    defer freeToolCall(std.testing.allocator, copy);
+    try std.testing.expectEqual(diagnostic, copy.argument_diagnostic.?);
+}
+
+test "classifySerialized refuses arguments nested past the stringify limit, as invalid JSON" {
+    const at_limit = "{\"a\":" ++ text_utils.repeat("[", 255) ++ text_utils.repeat("]", 255) ++ "}";
+    const past_limit = "{\"a\":" ++ text_utils.repeat("[", 256) ++ text_utils.repeat("]", 256) ++ "}";
+    try std.testing.expectEqual(ToolArgumentIntegrity.valid, try ToolArgumentIntegrity.classifySerialized(std.testing.allocator, at_limit));
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, try ToolArgumentIntegrity.classifySerialized(std.testing.allocator, past_limit));
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, try ToolArgumentIntegrity.classifyFunctionInput(std.testing.allocator, past_limit));
+}
+
+test "savedArguments keeps depth 256 and stores depth 257 as malformed JSON" {
+    const at_limit = "{\"a\":" ++ text_utils.repeat("[", 255) ++ text_utils.repeat("]", 255) ++ "}";
+    const past_limit = "{\"a\":" ++ text_utils.repeat("[", 256) ++ text_utils.repeat("]", 256) ++ "}";
+    const kept = savedArguments(at_limit, .valid);
+    try std.testing.expectEqualStrings(at_limit, kept.arguments_json);
+    try std.testing.expectEqual(ToolArgumentIntegrity.valid, kept.argument_integrity);
+    const stored = savedArguments(past_limit, .valid);
+    try std.testing.expectEqualStrings("{}", stored.arguments_json);
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, stored.argument_integrity);
+    const already_malformed = savedArguments(past_limit, .malformed_json);
+    try std.testing.expectEqualStrings(past_limit, already_malformed.arguments_json);
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, already_malformed.argument_integrity);
+}
+
+fn fuzzToolArgumentDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input_buffer: [1024]u8 = undefined;
+    const input_len: usize = @intCast(smith.slice(&input_buffer));
+    const input = input_buffer[0..input_len];
+    if (try ToolArgumentIntegrity.classifyFunctionInput(std.testing.allocator, input) != .malformed_json) return;
+    const diagnostic = try ToolArgumentDiagnostic.diagnose(std.testing.allocator, input);
+    try std.testing.expectEqual(input.len, diagnostic.input_bytes);
+    if (diagnostic.error_offset) |offset| try std.testing.expect(offset <= input.len);
+    try std.testing.expectEqual(diagnostic.failure == .rejected_value, diagnostic.error_offset == null);
+}
+
+test "fuzz tool argument diagnostic" {
+    try std.testing.fuzz({}, fuzzToolArgumentDiagnostic, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"request\":{\"task\":\"cut",
+            "{\"a\":1,}",
+            "{\"a\":1,\"a\":2}",
+            "{\"t\":\"\xc3\xa9\xe2\x82",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").tool_argument_diagnostic.*),
+    });
+}
+
+test "every saved input of the tool_argument_diagnostic fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_argument_diagnostic);
+}
+
+pub fn freeUserTurn(alloc: std.mem.Allocator, user: UserTurn) void {
+    alloc.free(user.text);
+    freeImageAttachmentSlice(alloc, user.images);
+    if (user.work_id) |work_id| alloc.free(work_id);
+}
+
+pub fn dupeUserTurn(alloc: std.mem.Allocator, user: UserTurn) !UserTurn {
+    const text = try alloc.dupe(u8, user.text);
+    errdefer alloc.free(text);
+
+    const images = try dupeImageAttachmentSlice(alloc, user.images);
+    errdefer freeImageAttachmentSlice(alloc, images);
+
+    const work_id = if (user.work_id) |value| try alloc.dupe(u8, value) else null;
+
+    return .{
+        .text = text,
+        .images = images,
+        .work_id = work_id,
+        .author = user.author,
+        .sent_at_ms = user.sent_at_ms,
+        .input_id = user.input_id,
+    };
+}
+
+pub fn dupeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []const ImageAttachment) ![]ImageAttachment {
+    if (attachments.len == 0) return &.{};
+
+    const copy = try alloc.alloc(ImageAttachment, attachments.len);
+    errdefer alloc.free(copy);
+
+    var copied: usize = 0;
+    errdefer {
+        var i: usize = 0;
+        while (i < copied) : (i += 1) {
+            freeImageAttachment(alloc, copy[i]);
+        }
+    }
+
+    for (attachments, 0..) |attachment, i| {
+        copy[i] = try dupeImageAttachment(alloc, attachment);
+        copied += 1;
+    }
+    return copy;
+}
+
+pub fn dupeImageAttachment(alloc: std.mem.Allocator, attachment: ImageAttachment) !ImageAttachment {
+    const path = try alloc.dupe(u8, attachment.path);
+    errdefer alloc.free(path);
+
+    const media_type = try alloc.dupe(u8, attachment.media_type);
+    errdefer alloc.free(media_type);
+
+    const snapshot_path = if (attachment.snapshot_path) |value|
+        try alloc.dupe(u8, value)
+    else
+        null;
+    errdefer if (snapshot_path) |value| alloc.free(value);
+
+    const snapshot_sha256 = if (attachment.snapshot_sha256) |value|
+        try alloc.dupe(u8, value)
+    else
+        null;
+    errdefer if (snapshot_sha256) |value| alloc.free(value);
+
+    const inline_data = if (attachment.inline_data) |value|
+        try alloc.dupe(u8, value)
+    else
+        null;
+    errdefer if (inline_data) |value| alloc.free(value);
+    const source_ref = if (attachment.source_ref) |value|
+        try alloc.dupe(u8, value)
+    else
+        null;
+    errdefer if (source_ref) |value| alloc.free(value);
+    const blob_path = if (attachment.blob_path) |value|
+        try alloc.dupe(u8, value)
+    else
+        null;
+    return .{
+        .id = attachment.id,
+        .path = path,
+        .media_type = media_type,
+        .snapshot_path = snapshot_path,
+        .snapshot_sha256 = snapshot_sha256,
+        .inline_data = inline_data,
+        .source_ref = source_ref,
+        .blob_path = blob_path,
+    };
+}
+
+pub fn freeImageAttachment(alloc: std.mem.Allocator, attachment: ImageAttachment) void {
+    alloc.free(attachment.path);
+    alloc.free(attachment.media_type);
+    if (attachment.snapshot_path) |path| alloc.free(path);
+    if (attachment.snapshot_sha256) |sha256| alloc.free(sha256);
+    if (attachment.inline_data) |data| alloc.free(data);
+    if (attachment.source_ref) |source_ref| alloc.free(source_ref);
+    if (attachment.blob_path) |path| alloc.free(path);
+}
+
+pub fn freeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []ImageAttachment) void {
+    if (attachments.len == 0) return;
+    for (attachments) |attachment| freeImageAttachment(alloc, attachment);
+    alloc.free(attachments);
+}
+
+pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const PermissionGrant) ![]PermissionGrant {
+    const copy = try alloc.alloc(PermissionGrant, grants.len);
+    errdefer alloc.free(copy);
+
+    var copied: usize = 0;
+    errdefer {
+        var i: usize = 0;
+        while (i < copied) : (i += 1) {
+            alloc.free(copy[i].tool_name);
+            alloc.free(copy[i].target_path);
+        }
+    }
+
+    for (grants, 0..) |grant, i| {
+        const tool_name = try alloc.dupe(u8, grant.tool_name);
+        errdefer alloc.free(tool_name);
+
+        const target_path = try alloc.dupe(u8, grant.target_path);
+        copy[i] = .{
+            .tool_name = tool_name,
+            .target_path = target_path,
+            .shell_epoch = grant.shell_epoch,
+        };
+        copied += 1;
+    }
+
+    return copy;
+}
+
+pub fn freePermissionGrantSlice(alloc: std.mem.Allocator, grants: []PermissionGrant) void {
+    for (grants) |grant| {
+        alloc.free(grant.tool_name);
+        alloc.free(grant.target_path);
+    }
+    alloc.free(grants);
+}
+
+pub fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const PermissionRule) ![]PermissionRule {
+    if (rules.len == 0) return &.{};
+
+    const copy = try alloc.alloc(PermissionRule, rules.len);
+    errdefer alloc.free(copy);
+
+    var copied: usize = 0;
+    errdefer {
+        var i: usize = 0;
+        while (i < copied) : (i += 1) {
+            alloc.free(copy[i].permission);
+            alloc.free(copy[i].pattern);
+        }
+    }
+
+    for (rules, 0..) |rule, i| {
+        const permission = try alloc.dupe(u8, rule.permission);
+        errdefer alloc.free(permission);
+
+        const pattern = try alloc.dupe(u8, rule.pattern);
+        copy[i] = .{
+            .permission = permission,
+            .pattern = pattern,
+            .action = rule.action,
+        };
+        copied += 1;
+    }
+
+    return copy;
+}
+
+pub fn freePermissionRuleSlice(alloc: std.mem.Allocator, rules: []PermissionRule) void {
+    if (rules.len == 0) return;
+    for (rules) |rule| {
+        alloc.free(rule.permission);
+        alloc.free(rule.pattern);
+    }
+    alloc.free(rules);
+}
+
+pub fn dupePermissionRuleSet(alloc: std.mem.Allocator, rules: PermissionRuleSet) !PermissionRuleSet {
+    return .{
+        .rules = try dupePermissionRuleSlice(alloc, rules.rules),
+    };
+}
+
+test "ConversationLanguage preserves core constructors" {
+    const default_lang = ConversationLanguage.default();
+    try std.testing.expectEqualStrings("und", default_lang.view());
+
+    const literal = ConversationLanguage.literal("en");
+    try std.testing.expectEqual(@as(u8, 2), literal.len);
+    try std.testing.expectEqualStrings("en", literal.view());
+
+    const parsed = try ConversationLanguage.fromSlice("  ja  ");
+    try std.testing.expectEqualStrings("ja", parsed.view());
+
+    try std.testing.expectError(error.InvalidConversationLanguage, ConversationLanguage.fromSlice(""));
+    try std.testing.expectError(error.InvalidConversationLanguage, ConversationLanguage.fromSlice(" \t\r\n "));
+    try std.testing.expectError(error.InvalidConversationLanguage, ConversationLanguage.fromSlice("this-is-way-too-long-for-a-language-tag"));
+}
+
+test "ReasoningEffort preserves default aliases and opaque names" {
+    const default_aliases = [_][]const u8{ "auto", "AUTO", "adaptive", "default" };
+    for (default_aliases) |alias| {
+        const parsed = ReasoningEffort.parseDisplayLabel(alias) orelse return error.ExpectedReasoningEffort;
+        try std.testing.expectEqual(ReasoningEffort.auto, parsed);
+        try std.testing.expectEqualStrings("auto", parsed.label());
+        try std.testing.expectEqualStrings("default", parsed.displayLabel());
+        try std.testing.expect(parsed.gatewayValue() == null);
+    }
+
+    const named_values = [_][]const u8{ "none", "low", "xhigh", "future-tier" };
+    for (named_values) |raw| {
+        const parsed = ReasoningEffort.parse(raw) orelse return error.ExpectedReasoningEffort;
+        try std.testing.expectEqualStrings(raw, parsed.label());
+        try std.testing.expectEqualStrings(raw, parsed.displayLabel());
+        try std.testing.expectEqualStrings(raw, parsed.gatewayValue().?);
+    }
+
+    try std.testing.expect(ReasoningEffort.parse("") == null);
+    try std.testing.expect(ReasoningEffort.parse("contains space") == null);
+    try std.testing.expect(ReasoningEffort.parse("this-effort-name-is-deliberately-longer-than-the-supported-wire-boundary-of-sixty-four-bytes") == null);
+}
+
+test "HistoryTurn helpers duplicate and free owned turns" {
+    const alloc = std.testing.allocator;
+
+    const assistant_original: HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = try alloc.dupe(u8, "hello") },
+        .assistant = try alloc.dupe(u8, "response"),
+    } };
+    const assistant_copy = try dupeHistoryTurn(alloc, assistant_original);
+    try std.testing.expectEqualStrings("hello", assistant_copy.assistant.user.text);
+    try std.testing.expectEqualStrings("response", assistant_copy.assistant.assistant);
+    try std.testing.expect(assistant_copy.assistant.user.text.ptr != assistant_original.assistant.user.text.ptr);
+    freeHistoryTurn(alloc, assistant_copy);
+    freeHistoryTurn(alloc, assistant_original);
+
+    var summary_root_messages = try alloc.alloc([]u8, 1);
+    summary_root_messages[0] = try alloc.dupe(u8, "exact root request");
+    var summary_feedback = try alloc.alloc([]u8, 1);
+    summary_feedback[0] = try alloc.dupe(u8, "deny writes outside the workspace");
+    const summary_original: HistoryTurn = .{ .compacted_summary = .{
+        .summary = try alloc.dupe(u8, "summary"),
+        .removed_turn_count = 3,
+        .compaction_count = 2,
+        .root_user_messages = summary_root_messages,
+        .root_user_messages_complete = false,
+        .permission_feedback = summary_feedback,
+        .permission_feedback_complete = false,
+    } };
+    const summary_copy = try dupeHistoryTurn(alloc, summary_original);
+    try std.testing.expectEqualStrings("summary", summary_copy.compacted_summary.summary);
+    try std.testing.expectEqual(@as(usize, 3), summary_copy.compacted_summary.removed_turn_count);
+    try std.testing.expect(!summary_copy.compacted_summary.root_user_messages_complete);
+    try std.testing.expect(!summary_copy.compacted_summary.permission_feedback_complete);
+    try std.testing.expectEqualStrings(
+        "deny writes outside the workspace",
+        summary_copy.compacted_summary.permission_feedback[0],
+    );
+    try std.testing.expect(
+        summary_copy.compacted_summary.permission_feedback[0].ptr !=
+            summary_original.compacted_summary.permission_feedback[0].ptr,
+    );
+    try std.testing.expect(summary_copy.compacted_summary.summary.ptr != summary_original.compacted_summary.summary.ptr);
+    freeHistoryTurn(alloc, summary_copy);
+    freeHistoryTurn(alloc, summary_original);
+
+    const interrupted_original: HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = try alloc.dupe(u8, "stop") },
+        .execution = .{ .files = blk: {
+            const files = try alloc.alloc(FileEvidence, 1);
+            files[0] = .{
+                .path = try alloc.dupe(u8, "README.md"),
+                .tool_call_id = try alloc.dupe(u8, "call_2"),
+                .tool_name = try alloc.dupe(u8, "read_file"),
+                .action = .read,
+                .status = .failure,
+            };
+            break :blk files;
+        } },
+        .cancelled_command = .{
+            .output_replay = .{ .available = .{
+                .handle = try alloc.dupe(u8, "fx-command-replay.bin"),
+                .framed_bytes = 42,
+            } },
+            .command_artifact_handle = try alloc.dupe(u8, "fx-command.log"),
+        },
+        .terminal_reason = .failed,
+    } };
+    const interrupted_copy = try dupeHistoryTurn(alloc, interrupted_original);
+    try std.testing.expectEqualStrings("README.md", interrupted_copy.interrupted.execution.files[0].path);
+    try std.testing.expect(interrupted_copy.interrupted.execution.files[0].path.ptr != interrupted_original.interrupted.execution.files[0].path.ptr);
+    const copied_presentation = interrupted_copy.interrupted.cancelled_command.?;
+    const original_presentation = interrupted_original.interrupted.cancelled_command.?;
+    try std.testing.expectEqualStrings(
+        "fx-command-replay.bin",
+        copied_presentation.output_replay.?.available.handle,
+    );
+    try std.testing.expect(
+        copied_presentation.output_replay.?.available.handle.ptr !=
+            original_presentation.output_replay.?.available.handle.ptr,
+    );
+    try std.testing.expect(
+        copied_presentation.command_artifact_handle.?.ptr !=
+            original_presentation.command_artifact_handle.?.ptr,
+    );
+    try std.testing.expectEqual(
+        InterruptedTerminalReason.failed,
+        interrupted_copy.interrupted.terminal_reason,
+    );
+    freeHistoryTurn(alloc, interrupted_copy);
+    freeHistoryTurn(alloc, interrupted_original);
+
+    const wait_original: HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = try alloc.dupe(u8, "wait") },
+        .cancelled_wait = .{ .waited_for = try alloc.dupe(u8, "lander, scout") },
+    } };
+    const wait_copy = try dupeHistoryTurn(alloc, wait_original);
+    const copied_names = wait_copy.interrupted.cancelled_wait.?.waited_for.?;
+    try std.testing.expectEqualStrings("lander, scout", copied_names);
+    try std.testing.expect(copied_names.ptr != wait_original.interrupted.cancelled_wait.?.waited_for.?.ptr);
+    freeHistoryTurn(alloc, wait_copy);
+    freeHistoryTurn(alloc, wait_original);
+
+    const finished_original = FinishedPrompt{
+        .turn = .{ .interrupted = .{
+            .user = .{ .text = try alloc.dupe(u8, "cancel") },
+            .assistant = try alloc.dupe(u8, "I stopped here."),
+        } },
+        .terminal_projection = .assistant_text,
+        .terminal_outcome = .completed,
+        .presentation_text = try alloc.dupe(u8, "Earlier reply.\nI stopped here."),
+    };
+    const finished_copy = try dupeFinishedPrompt(alloc, finished_original);
+    try std.testing.expectEqual(FinishedPromptProjection.assistant_text, finished_copy.terminal_projection);
+    try std.testing.expectEqual(@as(?TurnPresentationOutcome, .completed), finished_copy.terminal_outcome);
+    try std.testing.expectEqualStrings(finished_original.presentation_text.?, finished_copy.presentation_text.?);
+    try std.testing.expect(finished_original.presentation_text.?.ptr != finished_copy.presentation_text.?.ptr);
+    freeFinishedPrompt(alloc, finished_copy);
+    freeFinishedPrompt(alloc, finished_original);
+}
+
+test "finished prompt presentation allocation failures preserve ownership" {
+    const Case = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const original: FinishedPrompt = .{
+                .turn = .{ .assistant = .{
+                    .user = .{ .text = @constCast("request") },
+                    .assistant = @constCast("current"),
+                } },
+                .presentation_text = "earlier\ncurrent",
+            };
+            const copy = try dupeFinishedPrompt(alloc, original);
+            defer freeFinishedPrompt(alloc, copy);
+            try std.testing.expectEqualStrings("current", copy.turn.assistant.assistant);
+            try std.testing.expectEqualStrings("earlier\ncurrent", copy.presentation_text.?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{});
+}
+
+test "TurnSummary carries shared turn token progress" {
+    const progress: TurnTokenProgress = .{
+        .input_tokens = 50_000,
+        .output_tokens = 240,
+        .input_exact = true,
+        .output_exact = false,
+    };
+    const summary: TurnSummary = .{
+        .thinking_duration_ms = 15_000,
+        .turn_duration_ms = 130_000,
+        .token_progress = progress,
+    };
+    try std.testing.expectEqual(progress, summary.token_progress);
+}
+
+test "ImageAttachment helpers duplicate empty and populated slices" {
+    const alloc = std.testing.allocator;
+
+    const empty = try dupeImageAttachmentSlice(alloc, &.{});
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    freeImageAttachmentSlice(alloc, empty);
+
+    var originals = try alloc.alloc(ImageAttachment, 1);
+    originals[0] = .{
+        .path = try alloc.dupe(u8, "/tmp/image.png"),
+        .media_type = try alloc.dupe(u8, "image/png"),
+    };
+
+    const copy = try dupeImageAttachmentSlice(alloc, originals);
+    try std.testing.expectEqualStrings("/tmp/image.png", copy[0].path);
+    try std.testing.expectEqualStrings("image/png", copy[0].media_type);
+    try std.testing.expect(copy[0].path.ptr != originals[0].path.ptr);
+
+    freeImageAttachmentSlice(alloc, copy);
+    freeImageAttachmentSlice(alloc, originals);
+}
+
+test "dupeImageAttachment frees path when media_type allocation fails" {
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 1 });
+    try std.testing.expectError(error.OutOfMemory, dupeImageAttachment(failing.allocator(), .{
+        .path = @constCast("/tmp/a.png"),
+        .media_type = @constCast("image/png"),
+    }));
+}
+
+test "dupeImageAttachment preserves stable image id" {
+    const alloc = std.testing.allocator;
+    const copy = try dupeImageAttachment(alloc, .{
+        .id = 41,
+        .path = @constCast("/tmp/a.png"),
+        .media_type = @constCast("image/png"),
+    });
+    defer {
+        alloc.free(copy.path);
+        alloc.free(copy.media_type);
+    }
+
+    try std.testing.expectEqual(@as(usize, 41), copy.id);
+}
+
+test "ImageAttachment source references clone independently and clean up allocation failures" {
+    const originals = [_]ImageAttachment{
+        .{
+            .id = 1,
+            .path = @constCast("inline://image-1"),
+            .media_type = @constCast("image/png"),
+            .inline_data = @constCast("pixels"),
+            .snapshot_sha256 = @constCast("digest"),
+            .source_ref = @constCast("host:original"),
+        },
+        .{
+            .id = 2,
+            .path = @constCast("inline://image-2"),
+            .media_type = @constCast("image/jpeg"),
+            .source_ref = @constCast("host:large"),
+        },
+    };
+    const alloc = std.testing.allocator;
+    const source = try dupeImageAttachmentSlice(alloc, &originals);
+    defer freeImageAttachmentSlice(alloc, source);
+    const copy = try dupeImageAttachmentSlice(alloc, source);
+    defer freeImageAttachmentSlice(alloc, copy);
+    for (copy, source) |cloned, original| {
+        try std.testing.expect(cloned.source_ref.?.ptr != original.source_ref.?.ptr);
+        original.source_ref.?[0] = 'X';
+    }
+    source[0].inline_data.?[0] = 'X';
+    try std.testing.expectEqualStrings("host:original", copy[0].source_ref.?);
+    try std.testing.expectEqualStrings("host:large", copy[1].source_ref.?);
+    try std.testing.expectEqualStrings("pixels", copy[0].inline_data.?);
+    try std.testing.expect(copy[1].inline_data == null);
+    try std.testing.expect(copy[1].snapshot_path == null);
+    try std.testing.expect(copy[1].snapshot_sha256 == null);
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn check(a: std.mem.Allocator, images: []const ImageAttachment) !void {
+            const cloned = try dupeImageAttachmentSlice(a, images);
+            defer freeImageAttachmentSlice(a, cloned);
+        }
+    }.check, .{&originals});
+}
+
+test "Permission helpers duplicate and free grants rules and rule sets" {
+    const alloc = std.testing.allocator;
+
+    const grants = [_]PermissionGrant{.{
+        .shell_epoch = 0,
+        .tool_name = @constCast("run_command"),
+        .target_path = @constCast("/tmp/workspace"),
+    }};
+    const grant_copy = try dupePermissionGrantSlice(alloc, &grants);
+    try std.testing.expectEqualStrings("run_command", grant_copy[0].tool_name);
+    try std.testing.expectEqualStrings("/tmp/workspace", grant_copy[0].target_path);
+    try std.testing.expect(grant_copy[0].tool_name.ptr != grants[0].tool_name.ptr);
+    freePermissionGrantSlice(alloc, grant_copy);
+
+    const expected_empty_grants = try alloc.alloc(PermissionGrant, 0);
+    const empty_grant_copy = try dupePermissionGrantSlice(alloc, &.{});
+    try std.testing.expectEqual(expected_empty_grants.ptr, empty_grant_copy.ptr);
+    alloc.free(expected_empty_grants);
+    freePermissionGrantSlice(alloc, empty_grant_copy);
+
+    var rules = [_]PermissionRule{.{
+        .permission = @constCast("write_file"),
+        .pattern = @constCast("src/**"),
+        .action = .allow,
+    }};
+    const rule_copy = try dupePermissionRuleSlice(alloc, &rules);
+    try std.testing.expectEqualStrings("write_file", rule_copy[0].permission);
+    try std.testing.expectEqualStrings("src/**", rule_copy[0].pattern);
+    try std.testing.expectEqual(PermissionAction.allow, rule_copy[0].action);
+    try std.testing.expect(rule_copy[0].permission.ptr != rules[0].permission.ptr);
+    freePermissionRuleSlice(alloc, rule_copy);
+
+    var ruleset = try dupePermissionRuleSet(alloc, .{ .rules = &rules });
+    try std.testing.expectEqual(@as(usize, 1), ruleset.rules.len);
+    ruleset.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), ruleset.rules.len);
+
+    var empty_ruleset = PermissionRuleSet{};
+    empty_ruleset.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), empty_ruleset.rules.len);
+}
+
+test "public types remain constructible" {
+    const layout: Layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    };
+    try std.testing.expectEqual(@as(u16, 80), layout.cols);
+
+    const metrics = Metrics{ .ansi_bytes = 1, .stream_chunks = 2 };
+    try std.testing.expectEqual(@as(usize, 2), metrics.stream_chunks);
+
+    const stream = StreamState{ .active = true, .last_activity_kind = .ask };
+    try std.testing.expect(stream.active);
+    try std.testing.expectEqual(ToolActivityKind.ask, stream.last_activity_kind.?);
+
+    const tool_call = ToolCall{
+        .id = "call_1",
+        .name = "read_file",
+        .arguments_json = "{}",
+        .provider_result = "ok",
+    };
+    const image = ImageAttachment{
+        .path = @constCast("/tmp/image.png"),
+        .media_type = @constCast("image/png"),
+    };
+    const chat = ChatMessage{
+        .role = .assistant,
+        .content = "content",
+        .images = &.{image},
+        .tool_calls = &.{tool_call},
+    };
+    try std.testing.expectEqual(ChatRole.assistant, chat.role);
+    try std.testing.expectEqualStrings("ok", chat.tool_calls[0].provider_result.?);
+
+    const completion = ModelCompletion{
+        .content = "done",
+        .tool_calls = &.{tool_call},
+        .finish_reason = .stop,
+    };
+    try std.testing.expectEqual(ProviderFinishReason.stop, completion.finish_reason.?);
+
+    const option = QuestionOption{ .label = "Yes", .description = "Proceed" };
+    const batch = QuestionBatchEntry{ .question = "Continue?", .options = &.{option} };
+    try std.testing.expectEqualStrings("Continue?", batch.question);
+
+    const mode = PermissionMode.ask;
+    const decision = ToolPermissionDecision.always;
+    const action = PermissionAction.deny;
+    const resolve_mode = ResolveMode.create;
+    _ = mode;
+    _ = decision;
+    _ = action;
+    _ = resolve_mode;
+}
+
+fn dupeThenFreeContextNotes(alloc: std.mem.Allocator, notes: []const PersistedContextNote) !void {
+    freePersistedContextNotes(alloc, try dupePersistedContextNotes(alloc, notes));
+}
+
+test "dupePersistedContextNotes leaves nothing behind when a later note fails to copy" {
+    var first_sources = [_]ContextNoteSource{.{ .path = "AGENTS.md", .stamp = 1 }};
+    var second_sources = [_]ContextNoteSource{.{ .path = "src/AGENTS.md", .stamp = 2 }};
+    var first_text = "first".*;
+    var second_text = "second".*;
+    const notes = [_]PersistedContextNote{
+        .{ .text = &first_text, .after_tool_step_count = 1, .sources = &first_sources },
+        .{ .text = &second_text, .after_tool_step_count = 2, .sources = &second_sources },
+    };
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        dupeThenFreeContextNotes,
+        .{@as([]const PersistedContextNote, &notes)},
+    );
+}
+
+test "copying permission grants keeps each shell epoch" {
+    const alloc = std.testing.allocator;
+    var grants = [_]PermissionGrant{.{ .tool_name = @constCast("bash"), .target_path = @constCast("echo x"), .shell_epoch = 3 }};
+    const copy = try dupePermissionGrantSlice(alloc, &grants);
+    defer freePermissionGrantSlice(alloc, copy);
+    try std.testing.expectEqual(@as(u64, 3), copy[0].shell_epoch);
+}

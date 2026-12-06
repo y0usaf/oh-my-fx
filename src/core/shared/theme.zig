@@ -1,0 +1,1799 @@
+const std = @import("std");
+const build_options = @import("build_options");
+const debug_trace = @import("debug_trace.zig");
+const io_mod = @import("io.zig");
+const profile_paths = @import("profile_paths.zig");
+const sort_utils = @import("sort_utils.zig");
+const text_utils = @import("text_utils.zig");
+const testing_fifo = @import("testing_fifo.zig");
+const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
+
+pub const Rgb = struct { r: u8, g: u8, b: u8 };
+
+pub const SyntaxPalette = struct {
+    enabled: bool = true,
+    keyword_style: []const u8,
+    string_style: []const u8,
+    number_style: []const u8,
+    comment_style: []const u8,
+    function_style: []const u8,
+    variable_style: []const u8,
+    operator_style: []const u8,
+};
+
+pub const Theme = struct {
+    name: []const u8,
+    light: bool,
+
+    divider_style: []const u8,
+    hint_style: []const u8,
+    statusline_style: []const u8,
+    tag_style: []const u8,
+    subtitle_style: []const u8,
+    system_notice_label_style: []const u8,
+    system_notice_text_style: []const u8,
+    dim_style: []const u8,
+    warning_style: []const u8,
+    green_style: []const u8,
+    red_style: []const u8,
+    diff_added_style: []const u8,
+    diff_removed_style: []const u8,
+    diff_added_marker_truecolor: []const u8,
+    diff_removed_marker_truecolor: []const u8,
+    diff_added_marker_fallback: []const u8,
+    diff_removed_marker_fallback: []const u8,
+    approval_button_active_style: []const u8,
+    approval_button_inactive_style: []const u8,
+    selected_completion_style: []const u8,
+    permission_auto_style: []const u8,
+    user_card_marker_style: []const u8,
+    user_card_accent_style: []const u8,
+    inline_code_open: []const u8,
+    task_completed_open: []const u8,
+    tool_stdout_style: []const u8,
+    tool_stderr_style: []const u8,
+    link_style: []const u8,
+    syntax: SyntaxPalette,
+};
+
+pub const fx_dark: Theme = .{
+    .name = "fx-dark",
+    .light = false,
+
+    .divider_style = "\x1b[38;5;240m",
+    .hint_style = "\x1b[38;5;255m",
+    .statusline_style = "\x1b[38;5;245m",
+    .tag_style = "\x1b[1;38;5;255m",
+    .subtitle_style = "\x1b[1;38;5;255m",
+    .system_notice_label_style = "\x1b[1;38;5;252m",
+    .system_notice_text_style = "\x1b[38;5;250m",
+    .dim_style = "\x1b[38;5;245m",
+    .warning_style = "\x1b[38;5;252m",
+    .green_style = "\x1b[38;5;252m",
+    .red_style = "\x1b[38;5;252m",
+    .diff_added_style = "\x1b[38;5;252m",
+    .diff_removed_style = "\x1b[38;5;252m",
+    .diff_added_marker_truecolor = "\x1b[38;2;48;164;108m",
+    .diff_removed_marker_truecolor = "\x1b[38;2;229;72;77m",
+    .diff_added_marker_fallback = "\x1b[38;5;71m",
+    .diff_removed_marker_fallback = "\x1b[38;5;167m",
+    .approval_button_active_style = "\x1b[48;5;255m\x1b[38;5;235m\x1b[1m",
+    .approval_button_inactive_style = "\x1b[48;5;239m\x1b[38;5;255m",
+    .selected_completion_style = "\x1b[1;38;5;255m",
+    .permission_auto_style = "\x1b[38;5;252m",
+    .user_card_marker_style = "\x1b[38;5;255m",
+    .user_card_accent_style = "\x1b[38;5;252m",
+    .inline_code_open = "\x1b[38;5;255m",
+    .task_completed_open = "\x1b[38;5;252m",
+    .tool_stdout_style = "\x1b[38;5;245m",
+    .tool_stderr_style = "\x1b[38;5;252m",
+    .link_style = "\x1b[38;5;75m",
+    .syntax = .{
+        .keyword_style = "\x1b[38;5;252m",
+        .string_style = "\x1b[38;5;250m",
+        .number_style = "\x1b[38;5;250m",
+        .comment_style = "\x1b[38;5;245m",
+        .function_style = "\x1b[38;5;252m",
+        .variable_style = "\x1b[38;5;252m",
+        .operator_style = "\x1b[38;5;252m",
+    },
+};
+
+pub const fx_light: Theme = .{
+    .name = "fx-light",
+    .light = true,
+
+    .divider_style = "\x1b[38;5;250m",
+    .hint_style = "\x1b[38;5;235m",
+    .statusline_style = "\x1b[38;5;241m",
+    .tag_style = "\x1b[1;38;5;235m",
+    .subtitle_style = "\x1b[1;38;5;235m",
+    .system_notice_label_style = "\x1b[1;38;5;238m",
+    .system_notice_text_style = "\x1b[38;5;241m",
+    .dim_style = "\x1b[38;5;247m",
+    .warning_style = "\x1b[38;5;238m",
+    .green_style = "\x1b[38;5;238m",
+    .red_style = "\x1b[38;5;238m",
+    .diff_added_style = "\x1b[38;5;238m",
+    .diff_removed_style = "\x1b[38;5;238m",
+    .diff_added_marker_truecolor = "\x1b[38;2;48;164;108m",
+    .diff_removed_marker_truecolor = "\x1b[38;2;229;72;77m",
+    .diff_added_marker_fallback = "\x1b[38;5;71m",
+    .diff_removed_marker_fallback = "\x1b[38;5;167m",
+    .approval_button_active_style = "\x1b[48;5;236m\x1b[38;5;255m\x1b[1m",
+    .approval_button_inactive_style = "\x1b[48;5;251m\x1b[38;5;237m",
+    .selected_completion_style = "\x1b[1;38;5;235m",
+    .permission_auto_style = "\x1b[38;5;238m",
+    .user_card_marker_style = "\x1b[38;5;235m",
+    .user_card_accent_style = "\x1b[38;5;238m",
+    .inline_code_open = "\x1b[38;5;235m",
+    .link_style = "\x1b[38;5;25m",
+    .task_completed_open = "\x1b[38;5;238m",
+    .tool_stdout_style = "\x1b[38;5;245m",
+    .tool_stderr_style = "\x1b[38;5;252m",
+    .syntax = .{
+        .keyword_style = "\x1b[38;5;238m",
+        .string_style = "\x1b[38;5;241m",
+        .number_style = "\x1b[38;5;241m",
+        .comment_style = "\x1b[38;5;243m",
+        .function_style = "\x1b[38;5;238m",
+        .variable_style = "\x1b[38;5;238m",
+        .operator_style = "\x1b[38;5;238m",
+    },
+};
+
+pub fn builtin(light: bool) Theme {
+    return if (light) fx_light else fx_dark;
+}
+
+pub const style_slot_count: usize = blk: {
+    var count: usize = 0;
+    const theme_info = @typeInfo(Theme).@"struct";
+    for (theme_info.field_names, theme_info.field_types) |field_name, field_type| {
+        if (field_type == []const u8 and !std.mem.eql(u8, field_name, "name")) count += 1;
+    }
+    for (@typeInfo(SyntaxPalette).@"struct".field_types) |field_type| {
+        if (field_type == []const u8) count += 1;
+    }
+    break :blk count;
+};
+
+pub fn styleSlot(theme: Theme, index: usize) []const u8 {
+    var copy = theme;
+    return styleSlotPtr(&copy, index).*;
+}
+
+noinline fn styleSlotPtr(theme: *Theme, index: usize) *[]const u8 {
+    comptime var field_index: usize = 0;
+    const theme_info = @typeInfo(Theme).@"struct";
+    inline for (theme_info.field_names, theme_info.field_types) |field_name, field_type| {
+        if (comptime field_type == []const u8 and !std.mem.eql(u8, field_name, "name")) {
+            if (index == field_index) return &@field(theme.*, field_name);
+            field_index += 1;
+        }
+    }
+    const syntax_palette_info = @typeInfo(SyntaxPalette).@"struct";
+    inline for (syntax_palette_info.field_names, syntax_palette_info.field_types) |field_name, field_type| {
+        if (comptime field_type == []const u8) {
+            if (index == field_index) return &@field(theme.syntax, field_name);
+            field_index += 1;
+        }
+    }
+    unreachable;
+}
+
+pub const max_restorable_open_bytes: usize = 24;
+
+const max_added_zeros: usize = 2;
+
+fn giveSlotsDistinctEscapes(alloc: std.mem.Allocator, theme: *Theme) ParseError!void {
+    const base = builtin(theme.light);
+    var originals: [style_slot_count][]const u8 = undefined;
+    var inherited: [style_slot_count]bool = undefined;
+    for (&originals, &inherited, 0..) |*original, *from_base, index| {
+        original.* = styleSlotPtr(theme, index).*;
+        from_base.* = std.mem.eql(u8, original.*, styleSlot(base, index));
+    }
+    for (originals, inherited, 0..) |original, from_base, index| {
+        if (original.len == 0 or from_base) continue;
+        var shares_inherited = false;
+        var earlier_set: usize = 0;
+        for (originals, inherited, 0..) |other, other_from_base, other_index| {
+            if (other_index == index or !std.mem.eql(u8, other, original)) continue;
+            if (other_from_base) {
+                shares_inherited = true;
+            } else if (other_index < index) {
+                earlier_set += 1;
+            }
+        }
+        const repeats = @intFromBool(shares_inherited) + earlier_set;
+        if (repeats == 0) continue;
+        if (try zeroPaddedEscape(alloc, original, repeats)) |padded| {
+            styleSlotPtr(theme, index).* = padded;
+        } else {
+            var starts: [3]usize = undefined;
+            if (lastColorValueStarts(original, &starts) != null) {
+                debug_trace.logf("theme", "theme_slot_escape_shared slot={d} repeat={d} reason=padding_limit", .{ index, repeats });
+            }
+        }
+    }
+}
+
+fn zeroPaddedEscape(alloc: std.mem.Allocator, escape: []const u8, repeat: usize) ParseError!?[]u8 {
+    var starts: [3]usize = undefined;
+    const values = lastColorValueStarts(escape, &starts) orelse return null;
+    var zeros: [3]usize = .{ 0, 0, 0 };
+    distinctZeroCounts(repeat, zeros[0..values]);
+    var added: usize = 0;
+    for (zeros[0..values]) |count| added += count;
+    if (added > max_added_zeros) return null;
+    if (escape.len <= max_restorable_open_bytes and escape.len + added > max_restorable_open_bytes) return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var copied: usize = 0;
+    for (starts[0..values], zeros[0..values]) |start, count| {
+        try out.appendSlice(alloc, escape[copied..start]);
+        try out.appendNTimes(alloc, '0', count);
+        copied = start;
+    }
+    try out.appendSlice(alloc, escape[copied..]);
+    return try out.toOwnedSlice(alloc);
+}
+
+fn distinctZeroCounts(repeat: usize, zeros: []usize) void {
+    std.debug.assert(zeros.len == 1 or zeros.len == 3);
+    if (zeros.len == 1) {
+        zeros[0] = repeat;
+        return;
+    }
+    var seen: usize = 0;
+    var total: usize = 1;
+    while (true) : (total += 1) {
+        var first: usize = 0;
+        while (first <= total) : (first += 1) {
+            var second: usize = 0;
+            while (second <= total - first) : (second += 1) {
+                seen += 1;
+                if (seen == repeat) {
+                    zeros[0] = first;
+                    zeros[1] = second;
+                    zeros[2] = total - first - second;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn lastColorValueStarts(escape: []const u8, starts: *[3]usize) ?usize {
+    if (escape.len < 4 or !std.mem.startsWith(u8, escape, "\x1b[") or escape[escape.len - 1] != 'm') return null;
+    const body_start: usize = 2;
+    const body = escape[body_start .. escape.len - 1];
+    var owed: usize = 0;
+    var expect_mode = false;
+    var color_values: usize = 0;
+    var ends_with_color = false;
+    var part_start: usize = 0;
+    var index: usize = 0;
+    while (index <= body.len) : (index += 1) {
+        if (index < body.len and body[index] != ';') {
+            if (!std.ascii.isDigit(body[index])) return null;
+            continue;
+        }
+        const part = body[part_start..index];
+        if (part.len == 0) return null;
+        if (expect_mode) {
+            expect_mode = false;
+            owed = if (std.mem.eql(u8, part, "2")) 3 else if (std.mem.eql(u8, part, "5")) 1 else return null;
+            color_values = 0;
+            ends_with_color = false;
+        } else if (owed > 0) {
+            starts[color_values] = body_start + part_start;
+            color_values += 1;
+            owed -= 1;
+            ends_with_color = owed == 0;
+        } else {
+            expect_mode = std.mem.eql(u8, part, "38") or std.mem.eql(u8, part, "48");
+            ends_with_color = false;
+        }
+        part_start = index + 1;
+    }
+    if (!ends_with_color) return null;
+    return color_values;
+}
+
+var active_theme: Theme = fx_dark;
+
+pub fn current() Theme {
+    return active_theme;
+}
+
+pub fn activate(theme: Theme) void {
+    active_theme = theme;
+}
+
+pub const ThemeChoice = union(enum) {
+    pin_light,
+    pin_dark,
+    custom: []const u8,
+};
+
+pub fn classifyValue(value: []const u8) ?ThemeChoice {
+    if (value.len == 0) return null;
+    if (std.ascii.eqlIgnoreCase(value, "light")) return .pin_light;
+    if (std.ascii.eqlIgnoreCase(value, "dark")) return .pin_dark;
+    return .{ .custom = value };
+}
+
+var source_name_buf: [64]u8 = undefined;
+var source_name_len: usize = 0;
+var source_name_set: bool = false;
+var variant_pinned: bool = false;
+
+pub fn setSource(name: ?[]const u8, pinned: bool) void {
+    source_name_set = false;
+    source_name_len = 0;
+    if (name) |value| {
+        if (value.len <= source_name_buf.len) {
+            @memcpy(source_name_buf[0..value.len], value);
+            source_name_len = value.len;
+            source_name_set = true;
+        } else {
+            debug_trace.logf("theme", "theme_source_name_too_long len={d}", .{value.len});
+        }
+    }
+    variant_pinned = pinned;
+}
+
+pub fn sourceName() ?[]const u8 {
+    if (!source_name_set) return null;
+    return source_name_buf[0..source_name_len];
+}
+
+pub fn variantPinned() bool {
+    return variant_pinned;
+}
+
+pub const HexColor = struct { rgb: Rgb, alpha: u8 };
+
+pub fn parseHexColor(bytes: []const u8) ?HexColor {
+    if (bytes.len < 2 or bytes[0] != '#') return null;
+    const hex = bytes[1..];
+    const n = std.fmt.charToDigit;
+    switch (hex.len) {
+        3 => {
+            const r = n(hex[0], 16) catch return null;
+            const g = n(hex[1], 16) catch return null;
+            const b = n(hex[2], 16) catch return null;
+            return .{ .rgb = .{ .r = r * 17, .g = g * 17, .b = b * 17 }, .alpha = 0xff };
+        },
+        6, 8 => {
+            var channels: [4]u8 = .{ 0, 0, 0, 0xff };
+            const count = hex.len / 2;
+            for (0..count) |i| {
+                const hi = n(hex[i * 2], 16) catch return null;
+                const lo = n(hex[i * 2 + 1], 16) catch return null;
+                channels[i] = hi * 16 + lo;
+            }
+            return .{ .rgb = .{ .r = channels[0], .g = channels[1], .b = channels[2] }, .alpha = channels[3] };
+        },
+        else => return null,
+    }
+}
+
+pub fn blendOver(fg: Rgb, alpha: u8, bg: Rgb) Rgb {
+    if (alpha == 0xff) return fg;
+    const a: u32 = alpha;
+    const inv: u32 = 0xff - a;
+    return .{
+        .r = @intCast((@as(u32, fg.r) * a + @as(u32, bg.r) * inv + 127) / 255),
+        .g = @intCast((@as(u32, fg.g) * a + @as(u32, bg.g) * inv + 127) / 255),
+        .b = @intCast((@as(u32, fg.b) * a + @as(u32, bg.b) * inv + 127) / 255),
+    };
+}
+
+const cube_levels = [6]u8{ 0, 95, 135, 175, 215, 255 };
+
+fn cubeLevelIndex(v: u8) u8 {
+    var best: u8 = 0;
+    var best_dist: u32 = std.math.maxInt(u32);
+    for (cube_levels, 0..) |level, i| {
+        const d = if (level > v) level - v else v - level;
+        if (d < best_dist) {
+            best_dist = d;
+            best = @intCast(i);
+        }
+    }
+    return best;
+}
+
+fn colorDistance(r1: u8, g1: u8, b1: u8, r2: u8, g2: u8, b2: u8) u32 {
+    const dr = @as(i32, r1) - r2;
+    const dg = @as(i32, g1) - g2;
+    const db = @as(i32, b1) - b2;
+    return @intCast(dr * dr + dg * dg + db * db);
+}
+
+pub fn rgbToAnsi256(r: u8, g: u8, b: u8) u8 {
+    const ri = cubeLevelIndex(r);
+    const gi = cubeLevelIndex(g);
+    const bi = cubeLevelIndex(b);
+    const cube_dist = colorDistance(r, g, b, cube_levels[ri], cube_levels[gi], cube_levels[bi]);
+
+    const avg: u32 = (@as(u32, r) + g + b) / 3;
+    const gray_idx: u32 = if (avg < 8) 0 else @min((avg - 8) / 10, 23);
+    const gray_level: u8 = @intCast(8 + gray_idx * 10);
+    const gray_dist = colorDistance(r, g, b, gray_level, gray_level, gray_level);
+
+    if (gray_dist < cube_dist) return @intCast(232 + gray_idx);
+    return 16 + 36 * ri + 6 * gi + bi;
+}
+
+const SlotSpec = struct {
+    fg: ?Rgb = null,
+    bg: ?Rgb = null,
+    bold: bool = false,
+    italic: bool = false,
+};
+
+fn writeColorParam(writer: *std.Io.Writer, prefix: []const u8, rgb: Rgb, truecolor: bool) !void {
+    if (truecolor) {
+        try writer.print("{s};2;{d};{d};{d}", .{ prefix, rgb.r, rgb.g, rgb.b });
+    } else {
+        try writer.print("{s};5;{d}", .{ prefix, rgbToAnsi256(rgb.r, rgb.g, rgb.b) });
+    }
+}
+
+pub fn sgrHasParam(open: []const u8, param: []const u8) bool {
+    var rest = open;
+    while (std.mem.find(u8, rest, "\x1b[")) |start| {
+        const after = rest[start + 2 ..];
+        const end = std.mem.findScalar(u8, after, 'm') orelse return false;
+        var it = std.mem.splitScalar(u8, after[0..end], ';');
+        var skip: usize = 0;
+        while (it.next()) |part| {
+            if (skip > 0) {
+                skip -= 1;
+                continue;
+            }
+            if (std.mem.eql(u8, part, "38") or std.mem.eql(u8, part, "48") or std.mem.eql(u8, part, "58")) {
+                if (std.mem.eql(u8, part, param)) return true;
+                const mode = it.next() orelse break;
+                if (std.mem.eql(u8, mode, "2")) {
+                    skip = 3;
+                } else if (std.mem.eql(u8, mode, "5")) {
+                    skip = 1;
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, part, param)) return true;
+        }
+        rest = after[end + 1 ..];
+    }
+    return false;
+}
+
+pub fn closingFor(open: []const u8) []const u8 {
+    const has_bg = sgrHasParam(open, "48");
+    const has_bold = sgrHasParam(open, "1");
+    const has_italic = sgrHasParam(open, "3");
+    if (has_bg) {
+        if (has_bold and has_italic) return "\x1b[39m\x1b[49m\x1b[22m\x1b[23m";
+        if (has_bold) return "\x1b[39m\x1b[49m\x1b[22m";
+        if (has_italic) return "\x1b[39m\x1b[49m\x1b[23m";
+        return "\x1b[39m\x1b[49m";
+    }
+    if (has_bold and has_italic) return "\x1b[39m\x1b[22m\x1b[23m";
+    if (has_bold) return "\x1b[39m\x1b[22m";
+    if (has_italic) return "\x1b[39m\x1b[23m";
+    return "\x1b[39m";
+}
+
+fn slotEscapeChecked(alloc: std.mem.Allocator, spec: SlotSpec, truecolor: bool) ParseError![]u8 {
+    return slotEscape(alloc, spec, truecolor) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.WriteFailed => error.OutOfMemory,
+    };
+}
+
+fn slotEscape(alloc: std.mem.Allocator, spec: SlotSpec, truecolor: bool) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const writer = &out.writer;
+    try writer.writeAll("\x1b[");
+    if (spec.bold) try writer.writeAll("1;");
+    if (spec.italic) try writer.writeAll("3;");
+    if (spec.fg) |fg| try writeColorParam(writer, "38", fg, truecolor);
+    if (spec.bg) |bg| {
+        if (spec.fg != null or spec.bold or spec.italic) try writer.writeByte(';');
+        try writeColorParam(writer, "48", bg, truecolor);
+    }
+    try writer.writeByte('m');
+    return out.toOwnedSlice();
+}
+
+pub const max_theme_bytes: usize = 1024 * 1024;
+
+pub const ParseError = error{ InvalidTheme, OutOfMemory };
+pub const ParseOptions = struct { truecolor: bool = true };
+
+pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, options: ParseOptions) ParseError!Theme {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch return error.InvalidTheme;
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.InvalidTheme,
+    };
+    var theme = if (looksLikeVsCode(root)) try parseVsCode(alloc, root, options) else try parseNative(alloc, root, options);
+    try giveSlotsDistinctEscapes(alloc, &theme);
+    return theme;
+}
+
+fn looksLikeVsCode(root: std.json.ObjectMap) bool {
+    if (root.get("tokenColors")) |token_colors| {
+        if (token_colors == .array) return true;
+    }
+    if (root.get("colors")) |colors| {
+        if (colors == .object) {
+            var it = colors.object.iterator();
+            while (it.next()) |entry| {
+                if (std.mem.findScalar(u8, entry.key_ptr.*, '.') != null) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn jsonString(value: std.json.Value) ?[]const u8 {
+    return switch (value) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn assignSlotEscape(theme: *Theme, json_key: []const u8, escape: []const u8) void {
+    const info = @typeInfo(Theme).@"struct";
+    inline for (info.field_names, info.field_types) |field_name, field_type| {
+        if (field_type == []const u8 and !std.mem.eql(u8, field_name, "name")) {
+            const stripped = comptime blk: {
+                if (std.mem.endsWith(u8, field_name, "_style")) break :blk field_name[0 .. field_name.len - "_style".len];
+                if (std.mem.endsWith(u8, field_name, "_open")) break :blk field_name[0 .. field_name.len - "_open".len];
+                break :blk field_name;
+            };
+            if (std.mem.eql(u8, json_key, stripped)) {
+                @field(theme, field_name) = escape;
+                return;
+            }
+        }
+    }
+}
+
+fn parseSlotSpec(value: std.json.Value) ParseError!SlotSpec {
+    return switch (value) {
+        .string => |s| blk: {
+            const parsed = parseHexColor(s) orelse return error.InvalidTheme;
+            if (parsed.alpha != 0xff) return error.InvalidTheme;
+            break :blk SlotSpec{ .fg = parsed.rgb };
+        },
+        .object => |object| blk: {
+            var spec: SlotSpec = .{};
+            if (object.get("fg")) |fg| {
+                const parsed = parseHexColor(jsonString(fg) orelse return error.InvalidTheme) orelse return error.InvalidTheme;
+                if (parsed.alpha != 0xff) return error.InvalidTheme;
+                spec.fg = parsed.rgb;
+            }
+            if (object.get("bg")) |bg| {
+                const parsed = parseHexColor(jsonString(bg) orelse return error.InvalidTheme) orelse return error.InvalidTheme;
+                if (parsed.alpha != 0xff) return error.InvalidTheme;
+                spec.bg = parsed.rgb;
+            }
+            if (object.get("bold")) |bold| {
+                if (bold != .bool) return error.InvalidTheme;
+                spec.bold = bold.bool;
+            }
+            if (object.get("italic")) |italic| {
+                if (italic != .bool) return error.InvalidTheme;
+                spec.italic = italic.bool;
+            }
+            if (spec.fg == null and spec.bg == null) return error.InvalidTheme;
+            break :blk spec;
+        },
+        else => error.InvalidTheme,
+    };
+}
+
+fn applySlot(theme: *Theme, alloc: std.mem.Allocator, json_key: []const u8, spec: SlotSpec, options: ParseOptions) ParseError!void {
+    if (std.mem.eql(u8, json_key, "diff_added_marker") or std.mem.eql(u8, json_key, "diff_removed_marker")) {
+        const fg = spec.fg orelse return error.InvalidTheme;
+        if (spec.bg != null or spec.bold or spec.italic) return error.InvalidTheme;
+        const truecolor = try slotEscapeChecked(alloc, .{ .fg = fg }, true);
+        const fallback = try slotEscapeChecked(alloc, .{ .fg = fg }, false);
+        if (json_key[5] == 'a') {
+            theme.diff_added_marker_truecolor = truecolor;
+            theme.diff_added_marker_fallback = fallback;
+        } else {
+            theme.diff_removed_marker_truecolor = truecolor;
+            theme.diff_removed_marker_fallback = fallback;
+        }
+        return;
+    }
+    assignSlotEscape(theme, json_key, try slotEscapeChecked(alloc, spec, options.truecolor));
+}
+
+fn parseNative(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: ParseOptions) ParseError!Theme {
+    var light = false;
+    if (root.get("type")) |type_value| {
+        const type_string = jsonString(type_value) orelse return error.InvalidTheme;
+        if (std.ascii.eqlIgnoreCase(type_string, "light")) {
+            light = true;
+        } else if (!std.ascii.eqlIgnoreCase(type_string, "dark")) {
+            return error.InvalidTheme;
+        }
+    }
+    var theme = builtin(light);
+    if (root.get("name")) |name_value| {
+        const name = jsonString(name_value) orelse return error.InvalidTheme;
+        if (name.len == 0) return error.InvalidTheme;
+        theme.name = try alloc.dupe(u8, name);
+    }
+    if (root.get("colors")) |colors_value| {
+        if (colors_value != .object) return error.InvalidTheme;
+        var it = colors_value.object.iterator();
+        while (it.next()) |entry| {
+            const spec = try parseSlotSpec(entry.value_ptr.*);
+            try applySlot(&theme, alloc, entry.key_ptr.*, spec, options);
+        }
+    }
+    if (root.get("syntax")) |syntax_value| {
+        switch (syntax_value) {
+            .object => |syntax_object| try applySyntax(&theme, alloc, syntax_object, options),
+            .bool => |enabled| theme.syntax.enabled = enabled,
+            else => return error.InvalidTheme,
+        }
+    }
+    return theme;
+}
+
+fn applySyntax(theme: *Theme, alloc: std.mem.Allocator, syntax: std.json.ObjectMap, options: ParseOptions) ParseError!void {
+    var it = syntax.iterator();
+    while (it.next()) |entry| {
+        const spec = try parseSlotSpec(entry.value_ptr.*);
+        const resolved = try slotEscapeChecked(alloc, spec, options.truecolor);
+        if (std.mem.eql(u8, entry.key_ptr.*, "keyword")) {
+            theme.syntax.keyword_style = resolved;
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "string")) {
+            theme.syntax.string_style = resolved;
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "number")) {
+            theme.syntax.number_style = resolved;
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "comment")) {
+            theme.syntax.comment_style = resolved;
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "function")) {
+            theme.syntax.function_style = resolved;
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "variable")) {
+            theme.syntax.variable_style = resolved;
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "operator")) {
+            theme.syntax.operator_style = resolved;
+        }
+    }
+}
+
+const VsCodeSlot = struct {
+    key: []const u8,
+    sources: []const []const u8,
+    bg_sources: []const []const u8 = &.{},
+    bold: bool = false,
+};
+
+const vscode_slot_map = [_]VsCodeSlot{
+    .{ .key = "divider", .sources = &.{ "editorLineNumber.foreground", "panel.border" } },
+    .{ .key = "hint", .sources = &.{ "editor.foreground", "foreground" } },
+    .{ .key = "statusline", .sources = &.{ "statusBar.foreground", "editor.foreground", "foreground" } },
+    .{ .key = "tag", .sources = &.{ "editor.foreground", "foreground" }, .bold = true },
+    .{ .key = "subtitle", .sources = &.{ "editor.foreground", "foreground" }, .bold = true },
+    .{ .key = "system_notice_label", .sources = &.{ "editor.foreground", "foreground" }, .bold = true },
+    .{ .key = "system_notice_text", .sources = &.{ "editor.foreground", "foreground" } },
+    .{ .key = "dim", .sources = &.{ "editorLineNumber.foreground", "editor.foreground", "foreground" } },
+    .{ .key = "link", .sources = &.{"textLink.foreground"} },
+    .{ .key = "warning", .sources = &.{ "editorWarning.foreground", "terminal.ansiYellow" } },
+    .{ .key = "green", .sources = &.{"terminal.ansiGreen"} },
+    .{ .key = "red", .sources = &.{"terminal.ansiRed"} },
+    .{ .key = "diff_added", .sources = &.{ "editorGutter.addedBackground", "terminal.ansiGreen" } },
+    .{ .key = "diff_removed", .sources = &.{ "editorGutter.deletedBackground", "terminal.ansiRed" } },
+    .{ .key = "diff_added_marker", .sources = &.{ "editorGutter.addedBackground", "terminal.ansiGreen" } },
+    .{ .key = "diff_removed_marker", .sources = &.{ "editorGutter.deletedBackground", "terminal.ansiRed" } },
+    .{ .key = "approval_button_active", .sources = &.{ "button.foreground", "editor.background" }, .bg_sources = &.{ "button.background", "editor.foreground" }, .bold = true },
+    .{ .key = "approval_button_inactive", .sources = &.{ "editor.foreground", "foreground" }, .bg_sources = &.{"editor.lineHighlightBackground"} },
+    .{ .key = "selected_completion", .sources = &.{ "editor.foreground", "foreground" }, .bold = true },
+    .{ .key = "permission_auto", .sources = &.{ "editor.foreground", "foreground" } },
+    .{ .key = "user_card_marker", .sources = &.{ "editor.foreground", "foreground" } },
+    .{ .key = "user_card_accent", .sources = &.{ "editor.foreground", "foreground" } },
+    .{ .key = "inline_code", .sources = &.{ "terminal.ansiCyan", "editor.foreground", "foreground" } },
+    .{ .key = "task_completed", .sources = &.{ "terminal.ansiGreen", "editor.foreground", "foreground" } },
+    .{ .key = "tool_stdout", .sources = &.{ "terminal.foreground", "editor.foreground", "foreground" } },
+    .{ .key = "tool_stderr", .sources = &.{ "editorWarning.foreground", "terminal.foreground", "editor.foreground" } },
+};
+
+const vscode_syntax_scopes = [_]struct { slot: []const u8, scope: []const u8 }{
+    .{ .slot = "keyword", .scope = "keyword" },
+    .{ .slot = "string", .scope = "string" },
+    .{ .slot = "number", .scope = "constant.numeric" },
+    .{ .slot = "comment", .scope = "comment" },
+    .{ .slot = "function", .scope = "entity.name.function" },
+    .{ .slot = "variable", .scope = "variable" },
+    .{ .slot = "operator", .scope = "keyword.operator" },
+};
+
+fn vscodeColor(colors: ?std.json.ObjectMap, sources: []const []const u8, bg: Rgb) ?Rgb {
+    const map = colors orelse return null;
+    for (sources) |key| {
+        if (map.get(key)) |value| {
+            if (jsonString(value)) |s| {
+                if (parseHexColor(s)) |parsed| return blendOver(parsed.rgb, parsed.alpha, bg);
+            }
+        }
+    }
+    return null;
+}
+
+const ScopeMatch = struct { rgb: Rgb, bold: bool, italic: bool };
+
+fn tokenColorMatch(token_colors: []const std.json.Value, want: []const u8, bg: Rgb) ?ScopeMatch {
+    var best_score: u8 = 0;
+    var best: ?ScopeMatch = null;
+    for (token_colors) |entry| {
+        if (entry != .object) continue;
+        const settings = switch (entry.object.get("settings") orelse continue) {
+            .object => |object| object,
+            else => continue,
+        };
+        const foreground = blk: {
+            const value = settings.get("foreground") orelse break :blk null;
+            const s = jsonString(value) orelse break :blk null;
+            const parsed = parseHexColor(s) orelse break :blk null;
+            break :blk blendOver(parsed.rgb, parsed.alpha, bg);
+        } orelse continue;
+
+        var score: u8 = 0;
+        switch (entry.object.get("scope") orelse continue) {
+            .string => |s| score = scopeAlternativesScore(s, want),
+            .array => |items| {
+                for (items.items) |item| {
+                    const s = jsonString(item) orelse continue;
+                    score = @max(score, scopeAlternativesScore(s, want));
+                }
+            },
+            else => continue,
+        }
+        if (score == 0 or score < best_score) continue;
+
+        var bold = false;
+        var italic = false;
+        if (settings.get("fontStyle")) |font_style| {
+            if (jsonString(font_style)) |s| {
+                bold = std.mem.find(u8, s, "bold") != null;
+                italic = std.mem.find(u8, s, "italic") != null;
+            }
+        }
+        best_score = score;
+        best = .{ .rgb = foreground, .bold = bold, .italic = italic };
+    }
+    return best;
+}
+
+fn scopeAlternativesScore(scopes: []const u8, want: []const u8) u8 {
+    var best: u8 = 0;
+    var it = std.mem.splitScalar(u8, scopes, ',');
+    while (it.next()) |part| {
+        const alt = std.mem.trim(u8, part, " \t");
+        if (std.mem.findScalar(u8, alt, ' ') != null) continue;
+        if (std.mem.eql(u8, alt, want)) {
+            best = @max(best, 2);
+        } else if (std.mem.startsWith(u8, alt, want) and alt.len > want.len and alt[want.len] == '.') {
+            best = @max(best, 1);
+        }
+    }
+    return best;
+}
+
+fn parseVsCode(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: ParseOptions) ParseError!Theme {
+    const colors: ?std.json.ObjectMap = switch (root.get("colors") orelse .null) {
+        .object => |object| object,
+        else => null,
+    };
+
+    const declared_bg = vscodeColor(colors, &.{"editor.background"}, .{ .r = 0, .g = 0, .b = 0 });
+    var light = false;
+    if (root.get("type")) |type_value| {
+        const type_string = jsonString(type_value) orelse return error.InvalidTheme;
+        if (std.ascii.eqlIgnoreCase(type_string, "light") or std.ascii.eqlIgnoreCase(type_string, "hc-light")) {
+            light = true;
+        } else if (std.ascii.eqlIgnoreCase(type_string, "dark") or std.ascii.eqlIgnoreCase(type_string, "hc")) {
+            light = false;
+        } else {
+            return error.InvalidTheme;
+        }
+    } else if (declared_bg) |bg| {
+        const luminance = (@as(u32, bg.r) * 299 + @as(u32, bg.g) * 587 + @as(u32, bg.b) * 114) / 1000;
+        light = luminance >= 128;
+    }
+
+    const blend_bg = declared_bg orelse if (light) Rgb{ .r = 0xff, .g = 0xff, .b = 0xff } else Rgb{ .r = 0, .g = 0, .b = 0 };
+
+    var theme = builtin(light);
+    if (root.get("name")) |name_value| {
+        if (jsonString(name_value)) |name| {
+            if (name.len > 0) theme.name = try alloc.dupe(u8, name);
+        }
+    }
+
+    for (vscode_slot_map) |mapping| {
+        const fg = vscodeColor(colors, mapping.sources, blend_bg);
+        const bg = vscodeColor(colors, mapping.bg_sources, blend_bg);
+        if (fg == null and bg == null) continue;
+        const spec: SlotSpec = .{ .fg = fg, .bg = bg, .bold = mapping.bold };
+        try applySlot(&theme, alloc, mapping.key, spec, options);
+    }
+
+    if (root.get("tokenColors")) |token_colors| {
+        if (token_colors == .array) {
+            inline for (vscode_syntax_scopes) |target| {
+                if (tokenColorMatch(token_colors.array.items, target.scope, blend_bg)) |match| {
+                    const resolved = try slotEscapeChecked(alloc, .{ .fg = match.rgb, .bold = match.bold, .italic = match.italic }, options.truecolor);
+                    @field(theme.syntax, target.slot ++ "_style") = resolved;
+                }
+            }
+        }
+    }
+    return theme;
+}
+
+pub const LoadError = error{ InvalidName, ThemeNotFound, InvalidTheme, OutOfMemory };
+
+pub fn siblingName(alloc: std.mem.Allocator, name: []const u8, want_light: bool) !?[]const u8 {
+    const suffixes = [_][]const u8{ "-dark", "-light", "_dark", "_light" };
+    for (suffixes) |suffix| {
+        if (name.len <= suffix.len) continue;
+        const tail = name[name.len - suffix.len ..];
+        if (!std.ascii.eqlIgnoreCase(tail, suffix)) continue;
+        const is_light_suffix = std.mem.find(u8, suffix, "light") != null;
+        if (is_light_suffix == want_light) return null;
+        const base = name[0 .. name.len - suffix.len];
+        const replacement: []const u8 = if (std.ascii.isUpper(tail[1]))
+            (if (want_light) "Light" else "Dark")
+        else
+            (if (want_light) "light" else "dark");
+        return try alloc.print("{s}{s}{s}", .{ base, suffix[0..1], replacement });
+    }
+    return null;
+}
+
+pub const ModClash = struct {
+    name: []u8,
+    mods: [][]u8,
+
+    pub fn deinit(self: *ModClash, alloc: std.mem.Allocator) void {
+        alloc.free(self.name);
+        for (self.mods) |m| alloc.free(m);
+        alloc.free(self.mods);
+        self.* = .{ .name = &.{}, .mods = &.{} };
+    }
+};
+
+pub const PinnedSource = if (build_options.libfx) struct {
+    pub fn deinit(_: *@This(), _: std.mem.Allocator) void {}
+
+    pub fn resolveNamed(
+        _: *@This(),
+        alloc: std.mem.Allocator,
+        name: []const u8,
+        terminal_light: bool,
+        options: ParseOptions,
+    ) LoadError!?Theme {
+        return resolveNamedStateless(alloc, name, terminal_light, options);
+    }
+} else struct {
+    kind: enum { uninitialized, none, user, mod } = .uninitialized,
+    pin: ?mods_mod.Pin = null,
+    themes_dir: ?[]u8 = null,
+    io: std.Io = undefined,
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        if (self.pin) |*p| p.release(alloc, self.io);
+        if (self.themes_dir) |dir| alloc.free(dir);
+        self.* = .{};
+    }
+
+    pub fn resolveNamed(
+        self: *@This(),
+        alloc: std.mem.Allocator,
+        name: []const u8,
+        terminal_light: bool,
+        options: ParseOptions,
+    ) LoadError!?Theme {
+        const home = io_mod.homeDir();
+        const user_dir = if (home) |h| try profile_paths.rootPath(alloc, h, &.{"themes"}) else null;
+        defer if (user_dir) |d| alloc.free(d);
+        const mods_dir = if (home) |h| try profile_paths.modsDir(alloc, h) else null;
+        defer if (mods_dir) |d| alloc.free(d);
+        return self.resolveNamedIn(alloc, user_dir, mods_dir, name, terminal_light, options);
+    }
+
+    pub fn resolveNamedIn(
+        self: *@This(),
+        alloc: std.mem.Allocator,
+        user_themes_dir: ?[]const u8,
+        mods_dir: ?[]const u8,
+        name: []const u8,
+        terminal_light: bool,
+        options: ParseOptions,
+    ) LoadError!?Theme {
+        if (!validThemeName(name)) {
+            debug_trace.logf("theme", "custom_theme_load_failed name={s} err=InvalidName", .{name});
+            return null;
+        }
+        switch (self.kind) {
+            .none => return null,
+            .user, .mod => {
+                const dir = self.themes_dir orelse return null;
+                return resolveNamedFromDir(alloc, dir, name, terminal_light, options);
+            },
+            .uninitialized => {},
+        }
+
+        if (user_themes_dir) |dir| {
+            if (try hasThemeFileInDir(alloc, dir, name)) {
+                self.kind = .user;
+                self.themes_dir = try alloc.dupe(u8, dir);
+                return resolveNamedFromDir(alloc, dir, name, terminal_light, options);
+            }
+        }
+
+        if (mods_dir) |m_dir| {
+            if (try self.bindModSource(alloc, m_dir, name)) {
+                const dir = self.themes_dir orelse return null;
+                return resolveNamedFromDir(alloc, dir, name, terminal_light, options);
+            }
+        }
+
+        self.kind = .none;
+        debug_trace.logf("theme", "custom_theme_load_failed name={s} err=ThemeNotFound", .{name});
+        return null;
+    }
+
+    fn bindModSource(self: *@This(), alloc: std.mem.Allocator, mods_dir: []const u8, name: []const u8) !bool {
+        const set = mods_mod.loadModPins(alloc, mods_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                debug_trace.logf("theme", "mod_pins_load_failed name={s} err={s}", .{ name, @errorName(err) });
+                return false;
+            },
+        };
+        var transferred_idx: ?usize = null;
+        defer {
+            for (set.pins, 0..) |*p, idx| {
+                if (transferred_idx == idx) {
+                    continue;
+                }
+                p.release(alloc, set.io);
+            }
+            if (set.pins.len > 0) alloc.free(set.pins);
+            for (set.problems) |problem| alloc.free(problem);
+            if (set.problems.len > 0) alloc.free(set.problems);
+            if (set.resolved_root) |r| alloc.free(r);
+        }
+
+        for (set.problems) |problem| {
+            debug_trace.logf("theme", "mod_pin_skipped problem={s}", .{problem});
+        }
+
+        var matches: std.ArrayList(usize) = .empty;
+        defer matches.deinit(alloc);
+        for (set.pins, 0..) |p, idx| {
+            const themes_dir = try std.Io.Dir.path.join(alloc, &.{ p.path, "themes" });
+            defer alloc.free(themes_dir);
+            if (try hasThemeFileInDir(alloc, themes_dir, name)) {
+                try matches.append(alloc, idx);
+            }
+        }
+
+        if (matches.items.len == 0) return false;
+        if (matches.items.len >= 2) {
+            var mod_list: std.ArrayList(u8) = .empty;
+            defer mod_list.deinit(alloc);
+            for (matches.items, 0..) |idx, pos| {
+                if (pos > 0) try mod_list.appendSlice(alloc, ",");
+                try mod_list.appendSlice(alloc, set.pins[idx].name);
+            }
+            debug_trace.logf("theme", "custom_theme_mod_clash name={s} mods={s}", .{ name, mod_list.items });
+            return false;
+        }
+
+        const match_idx = matches.items[0];
+        const chosen_themes_dir = try std.Io.Dir.path.join(alloc, &.{ set.pins[match_idx].path, "themes" });
+        errdefer alloc.free(chosen_themes_dir);
+
+        self.pin = set.pins[match_idx];
+        self.io = set.io;
+        self.themes_dir = chosen_themes_dir;
+        self.kind = .mod;
+        transferred_idx = match_idx;
+        return true;
+    }
+};
+
+fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8) !bool {
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return false,
+    };
+    defer dir.close(io_mod.getIo());
+    const file_name = try alloc.print("{s}.json", .{name});
+    defer alloc.free(file_name);
+    _ = dir.statFile(io_mod.getIo(), file_name, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return true,
+    };
+    return true;
+}
+
+test "FXC-2627: a FIFO theme file counts as present without blocking, and a missing one does not" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "pipe.json" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const found = try hasThemeFileInDir(alloc, root, "pipe");
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expect(found);
+    try std.testing.expect(!try hasThemeFileInDir(alloc, root, "missing"));
+}
+
+fn resolveNamedFromDir(
+    alloc: std.mem.Allocator,
+    dir_path: []const u8,
+    name: []const u8,
+    terminal_light: bool,
+    options: ParseOptions,
+) LoadError!?Theme {
+    const theme = loadNamedFromDir(alloc, dir_path, name, options) catch |err| {
+        debug_trace.logf("theme", "custom_theme_load_failed name={s} err={s}", .{ name, @errorName(err) });
+        return null;
+    };
+    if (theme.light == terminal_light) return theme;
+    if (siblingName(alloc, name, terminal_light) catch null) |sibling| {
+        defer alloc.free(sibling);
+        if (loadNamedFromDir(alloc, dir_path, sibling, options)) |swapped| {
+            if (swapped.light == terminal_light) {
+                debug_trace.logf("theme", "theme_variant_swapped from={s} to={s}", .{ name, sibling });
+                return swapped;
+            }
+            debug_trace.logf("theme", "theme_sibling_variant_mismatch name={s}", .{sibling});
+        } else |err| {
+            debug_trace.logf("theme", "theme_sibling_load_failed name={s} err={s}", .{ sibling, @errorName(err) });
+        }
+    }
+    debug_trace.logf("theme", "theme_variant_fallback name={s} terminal_light={s}", .{ name, if (terminal_light) "true" else "false" });
+    return null;
+}
+
+pub fn resolveNamed(alloc: std.mem.Allocator, name: []const u8, terminal_light: bool, options: ParseOptions) LoadError!?Theme {
+    var source: PinnedSource = .{};
+    defer source.deinit(alloc);
+    return source.resolveNamed(alloc, name, terminal_light, options);
+}
+
+fn resolveNamedStateless(alloc: std.mem.Allocator, name: []const u8, terminal_light: bool, options: ParseOptions) LoadError!?Theme {
+    const home = io_mod.homeDir() orelse {
+        debug_trace.logf("theme", "custom_theme_load_failed name={s} err=ThemeNotFound", .{name});
+        return null;
+    };
+    const dir_path = try profile_paths.rootPath(alloc, home, &.{"themes"});
+    defer alloc.free(dir_path);
+    return resolveNamedFromDir(alloc, dir_path, name, terminal_light, options);
+}
+
+pub fn validThemeName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    for (name) |byte| {
+        const ok = std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or byte == '.';
+        if (!ok) return false;
+    }
+    return !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
+}
+
+pub fn loadNamed(alloc: std.mem.Allocator, name: []const u8, options: ParseOptions) LoadError!Theme {
+    if (!validThemeName(name)) return error.InvalidName;
+    const home = io_mod.homeDir() orelse return error.ThemeNotFound;
+    const dir_path = try profile_paths.rootPath(alloc, home, &.{"themes"});
+    defer alloc.free(dir_path);
+    return loadNamedFromDir(alloc, dir_path, name, options);
+}
+
+fn loadNamedFromDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8, options: ParseOptions) LoadError!Theme {
+    if (!validThemeName(name)) return error.InvalidName;
+
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{}) catch return error.ThemeNotFound;
+    defer dir.close(io_mod.getIo());
+
+    const file_name = try alloc.print("{s}.json", .{name});
+    defer alloc.free(file_name);
+    var file = io_mod.openExistingRegularFile(dir, file_name, .read_only) catch return error.ThemeNotFound;
+    defer file.close(io_mod.getIo());
+    const stat = file.stat(io_mod.getIo()) catch return error.ThemeNotFound;
+    if (stat.size > max_theme_bytes) return error.InvalidTheme;
+    const bytes = io_mod.readFileToEnd(alloc, &file, max_theme_bytes) catch return error.ThemeNotFound;
+    defer alloc.free(bytes);
+
+    return parse(alloc, bytes, options);
+}
+
+pub fn findModClashes(alloc: std.mem.Allocator, home: ?[]const u8) ![]ModClash {
+    if (comptime build_options.libfx) return &.{};
+    const mods_dir = if (home) |h| try profile_paths.modsDir(alloc, h) else return &.{};
+    defer alloc.free(mods_dir);
+    const user_dir = if (home) |h| try profile_paths.rootPath(alloc, h, &.{"themes"}) else null;
+    defer if (user_dir) |d| alloc.free(d);
+    return findModClashesIn(alloc, user_dir, mods_dir);
+}
+
+pub fn findModClashesIn(alloc: std.mem.Allocator, user_dir: ?[]const u8, mods_dir: []const u8) ![]ModClash {
+    if (comptime build_options.libfx) return &.{};
+
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        user_dir: ?[]const u8,
+    };
+    const Body = struct {
+        fn run(ctx: Ctx, pinned: *const mods_mod.ModPins) anyerror![]ModClash {
+            for (pinned.problems) |problem| {
+                debug_trace.logf("theme", "mod_pin_skipped op=findModClashes problem={s}", .{problem});
+            }
+            var scratch_state = std.heap.ArenaAllocator.init(ctx.alloc);
+            defer scratch_state.deinit();
+            const scratch = scratch_state.allocator();
+
+            var mod_roots = try pinned.roots(scratch, .themes);
+            defer mod_roots.deinit(scratch);
+
+            const Seen = struct {
+                name: []const u8,
+                mods: std.ArrayList([]const u8),
+            };
+            var seen: std.ArrayList(Seen) = .empty;
+            for (mod_roots.items) |mod_root| {
+                var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), mod_root.path, .{ .iterate = true }) catch continue;
+                defer dir.close(io_mod.getIo());
+                var it = dir.iterate();
+                while (it.next(io_mod.getIo()) catch null) |item| {
+                    if (item.kind != .file) continue;
+                    if (!std.mem.endsWith(u8, item.name, ".json")) continue;
+                    const stem = item.name[0 .. item.name.len - ".json".len];
+                    if (!validThemeName(stem)) continue;
+                    if (ctx.user_dir) |u_dir| {
+                        if (try hasThemeFileInDir(scratch, u_dir, stem)) continue;
+                    }
+                    var slot: ?*Seen = null;
+                    for (seen.items) |*s| {
+                        if (std.mem.eql(u8, s.name, stem)) {
+                            slot = s;
+                            break;
+                        }
+                    }
+                    if (slot) |s| {
+                        try s.mods.append(scratch, mod_root.mod_name);
+                    } else {
+                        var list_mods: std.ArrayList([]const u8) = .empty;
+                        try list_mods.append(scratch, mod_root.mod_name);
+                        try seen.append(scratch, .{
+                            .name = try scratch.dupe(u8, stem),
+                            .mods = list_mods,
+                        });
+                    }
+                }
+            }
+
+            var out: std.ArrayList(ModClash) = .empty;
+            errdefer {
+                for (out.items) |*c| c.deinit(ctx.alloc);
+                out.deinit(ctx.alloc);
+            }
+            for (seen.items) |s| {
+                if (s.mods.items.len < 2) continue;
+                const name_copy = try ctx.alloc.dupe(u8, s.name);
+                errdefer ctx.alloc.free(name_copy);
+                const mods_copy = try ctx.alloc.alloc([]u8, s.mods.items.len);
+                var filled: usize = 0;
+                errdefer {
+                    for (mods_copy[0..filled]) |m| ctx.alloc.free(m);
+                    ctx.alloc.free(mods_copy);
+                }
+                for (s.mods.items, mods_copy) |m, *dst| {
+                    dst.* = try ctx.alloc.dupe(u8, m);
+                    filled += 1;
+                }
+                try out.append(ctx.alloc, .{ .name = name_copy, .mods = mods_copy });
+            }
+            sort_utils.sort(ModClash, out.items, {}, struct {
+                fn lessThan(_: void, a: ModClash, b: ModClash) bool {
+                    return std.mem.lessThan(u8, a.name, b.name);
+                }
+            }.lessThan);
+            return try out.toOwnedSlice(ctx.alloc);
+        }
+    };
+    return mods_mod.withPinnedMods(alloc, mods_dir, Ctx{
+        .alloc = alloc,
+        .user_dir = user_dir,
+    }, []ModClash, Body.run) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            debug_trace.logf("theme", "mod_pins_load_failed op=findModClashes err={s}", .{@errorName(err)});
+            return &.{};
+        },
+    };
+}
+
+test "builtin selects the variant matching the light flag" {
+    try std.testing.expectEqualStrings("fx-dark", builtin(false).name);
+    try std.testing.expectEqualStrings("fx-light", builtin(true).name);
+    try std.testing.expect(!builtin(false).light);
+    try std.testing.expect(builtin(true).light);
+}
+
+test "every theme slot is populated" {
+    const info = @typeInfo(Theme).@"struct";
+    inline for (info.field_names, info.field_types) |field_name, field_type| {
+        if (field_type == []const u8) {
+            try std.testing.expect(@field(fx_dark, field_name).len > 0);
+            try std.testing.expect(@field(fx_light, field_name).len > 0);
+        } else if (field_type == SyntaxPalette) {
+            const syntax_info = @typeInfo(SyntaxPalette).@"struct";
+            inline for (syntax_info.field_names, syntax_info.field_types) |syntax_name, syntax_type| {
+                if (syntax_type != []const u8) continue;
+                try std.testing.expect(@field(fx_dark.syntax, syntax_name).len > 0);
+                try std.testing.expect(@field(fx_light.syntax, syntax_name).len > 0);
+            }
+        }
+    }
+}
+
+test "builtin themes pin the historical fx palette bytes" {
+    try std.testing.expectEqualStrings("\x1b[38;5;240m", fx_dark.divider_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;255m", fx_dark.hint_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;245m", fx_dark.statusline_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;255m", fx_dark.user_card_marker_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;252m", fx_dark.user_card_accent_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;255m", fx_dark.inline_code_open);
+    try std.testing.expectEqualStrings("\x1b[38;5;252m", fx_dark.task_completed_open);
+    try std.testing.expectEqualStrings("\x1b[38;5;245m", fx_dark.tool_stdout_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;252m", fx_dark.tool_stderr_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;252m", fx_dark.syntax.keyword_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;245m", fx_dark.syntax.comment_style);
+
+    try std.testing.expectEqualStrings("\x1b[38;5;250m", fx_light.divider_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;235m", fx_light.hint_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;241m", fx_light.statusline_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;235m", fx_light.user_card_marker_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;238m", fx_light.user_card_accent_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;235m", fx_light.inline_code_open);
+    try std.testing.expectEqualStrings("\x1b[38;5;238m", fx_light.task_completed_open);
+    try std.testing.expectEqualStrings("\x1b[38;5;245m", fx_light.tool_stdout_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;252m", fx_light.tool_stderr_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;238m", fx_light.syntax.keyword_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;243m", fx_light.syntax.comment_style);
+
+    try std.testing.expectEqualStrings("\x1b[38;2;48;164;108m", fx_dark.diff_added_marker_truecolor);
+    try std.testing.expectEqualStrings("\x1b[38;2;229;72;77m", fx_dark.diff_removed_marker_truecolor);
+    try std.testing.expectEqualStrings("\x1b[38;5;71m", fx_dark.diff_added_marker_fallback);
+    try std.testing.expectEqualStrings("\x1b[38;5;167m", fx_dark.diff_removed_marker_fallback);
+    try std.testing.expectEqualStrings(fx_dark.diff_added_marker_truecolor, fx_light.diff_added_marker_truecolor);
+    try std.testing.expectEqualStrings(fx_dark.diff_removed_marker_truecolor, fx_light.diff_removed_marker_truecolor);
+    try std.testing.expectEqualStrings(fx_dark.diff_added_marker_fallback, fx_light.diff_added_marker_fallback);
+    try std.testing.expectEqualStrings(fx_dark.diff_removed_marker_fallback, fx_light.diff_removed_marker_fallback);
+}
+
+test "activate switches the current theme seen by core producers" {
+    const previous = current();
+    defer activate(previous);
+    activate(fx_light);
+    try std.testing.expectEqualStrings("fx-light", current().name);
+    activate(fx_dark);
+    try std.testing.expectEqualStrings("fx-dark", current().name);
+}
+
+test "parseHexColor accepts the hex forms VS Code themes use" {
+    const short = parseHexColor("#fff").?;
+    try std.testing.expectEqual(@as(u8, 0xff), short.rgb.r);
+    try std.testing.expectEqual(@as(u8, 0xff), short.alpha);
+
+    const full = parseHexColor("#82D2CE").?;
+    try std.testing.expectEqual(@as(u8, 0x82), full.rgb.r);
+    try std.testing.expectEqual(@as(u8, 0xd2), full.rgb.g);
+    try std.testing.expectEqual(@as(u8, 0xce), full.rgb.b);
+
+    const alpha = parseHexColor("#F0F0F026").?;
+    try std.testing.expectEqual(@as(u8, 0x26), alpha.alpha);
+
+    try std.testing.expect(parseHexColor("fff") == null);
+    try std.testing.expect(parseHexColor("#ff") == null);
+    try std.testing.expect(parseHexColor("#fffff") == null);
+    try std.testing.expect(parseHexColor("#gggggg") == null);
+    try std.testing.expect(parseHexColor("") == null);
+}
+
+test "blendOver composites translucent colors onto a background" {
+    const bg = Rgb{ .r = 0x18, .g = 0x18, .b = 0x18 };
+    const solid = blendOver(.{ .r = 0xf0, .g = 0xf0, .b = 0xf0 }, 0xff, bg);
+    try std.testing.expectEqual(@as(u8, 0xf0), solid.r);
+
+    const faint = blendOver(.{ .r = 0xf0, .g = 0xf0, .b = 0xf0 }, 0x26, bg);
+    try std.testing.expect(faint.r > bg.r and faint.r < 0x40);
+    try std.testing.expectEqual(faint.r, faint.g);
+    try std.testing.expectEqual(faint.g, faint.b);
+}
+
+test "rgbToAnsi256 lands on the expected palette indexes" {
+    try std.testing.expectEqual(@as(u8, 16), rgbToAnsi256(0, 0, 0));
+    try std.testing.expectEqual(@as(u8, 231), rgbToAnsi256(255, 255, 255));
+    try std.testing.expectEqual(@as(u8, 196), rgbToAnsi256(255, 0, 0));
+    try std.testing.expectEqual(@as(u8, 46), rgbToAnsi256(0, 255, 0));
+    try std.testing.expectEqual(@as(u8, 21), rgbToAnsi256(0, 0, 255));
+    try std.testing.expectEqual(@as(u8, 244), rgbToAnsi256(0x80, 0x80, 0x80));
+}
+
+test "parse resolves a native theme overlay on the matching builtin" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const doc =
+        \\{
+        \\  "name": "test-native",
+        \\  "colors": {
+        \\    "divider": "#ff0000",
+        \\    "approval_button_active": { "fg": "#191c22", "bg": "#81a1c1", "bold": true },
+        \\    "diff_added_marker": "#30a46c"
+        \\  },
+        \\  "syntax": { "keyword": "#82d2ce", "comment": { "fg": "#6a9955", "italic": true } }
+        \\}
+    ;
+    const theme = try parse(alloc, doc, .{ .truecolor = true });
+    try std.testing.expectEqualStrings("test-native", theme.name);
+    try std.testing.expect(!theme.light);
+    try std.testing.expectEqualStrings("\x1b[38;2;255;0;0m", theme.divider_style);
+    try std.testing.expectEqualStrings("\x1b[1;38;2;25;28;34;48;2;129;161;193m", theme.approval_button_active_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;48;164;108m", theme.diff_added_marker_truecolor);
+    try std.testing.expectEqualStrings(fx_dark.diff_removed_marker_truecolor, theme.diff_removed_marker_truecolor);
+    try std.testing.expectEqualStrings("\x1b[38;2;130;210;206m", theme.syntax.keyword_style);
+    try std.testing.expectEqualStrings("\x1b[3;38;2;106;153;85m", theme.syntax.comment_style);
+    try std.testing.expectEqualStrings(fx_dark.hint_style, theme.hint_style);
+    try std.testing.expectEqualStrings(fx_dark.syntax.string_style, theme.syntax.string_style);
+}
+
+test "parse honors a native syntax boolean switch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const disabled = try parse(alloc, "{ \"name\": \"no-syntax\", \"syntax\": false }", .{ .truecolor = true });
+    try std.testing.expect(!disabled.syntax.enabled);
+    try std.testing.expectEqualStrings(fx_dark.syntax.keyword_style, disabled.syntax.keyword_style);
+
+    const enabled = try parse(alloc, "{ \"name\": \"yes-syntax\", \"syntax\": true }", .{ .truecolor = true });
+    try std.testing.expect(enabled.syntax.enabled);
+
+    const object = try parse(alloc, "{ \"name\": \"obj-syntax\", \"syntax\": { \"keyword\": \"#ff0000\" } }", .{ .truecolor = true });
+    try std.testing.expect(object.syntax.enabled);
+
+    try std.testing.expectError(error.InvalidTheme, parse(alloc, "{ \"syntax\": 3 }", .{ .truecolor = true }));
+}
+
+test "parse quantizes native themes for 256-color terminals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const theme = try parse(alloc, "{ \"colors\": { \"divider\": \"#ff0000\", \"diff_added_marker\": \"#30a46c\" } }", .{ .truecolor = false });
+    try std.testing.expectEqualStrings("\x1b[38;5;196m", theme.divider_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;48;164;108m", theme.diff_added_marker_truecolor);
+    const fallback_n = rgbToAnsi256(0x30, 0xa4, 0x6c);
+    try std.testing.expectEqualStrings(try alloc.print("\x1b[38;5;{d}m", .{fallback_n}), theme.diff_added_marker_fallback);
+}
+
+test "parse resolves a VS Code theme through the adapter" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const doc =
+        \\{
+        \\  "name": "Test Dark",
+        \\  "colors": {
+        \\    "editor.background": "#181818",
+        \\    "editor.foreground": "#F0F0F0",
+        \\    "statusBar.foreground": "#F0F0F099",
+        \\    "editorLineNumber.foreground": "#F0F0F05C",
+        \\    "editorWarning.foreground": "#F1B467",
+        \\    "terminal.ansiGreen": "#3FA266",
+        \\    "terminal.ansiRed": "#FC6B83",
+        \\    "button.background": "#81A1C1",
+        \\    "button.foreground": "#191c22"
+        \\  },
+        \\  "tokenColors": [
+        \\    { "scope": "keyword.operator", "settings": { "foreground": "#111111" } },
+        \\    { "scope": "keyword", "settings": { "foreground": "#82D2CE" } },
+        \\    { "scope": ["string", "markup"], "settings": { "foreground": "#A8CC7C" } },
+        \\    { "scope": "comment markup.link", "settings": { "foreground": "#000000" } },
+        \\    { "scope": "comment", "settings": { "foreground": "#6A9955", "fontStyle": "italic" } }
+        \\  ]
+        \\}
+    ;
+    const theme = try parse(alloc, doc, .{ .truecolor = true });
+    try std.testing.expectEqualStrings("Test Dark", theme.name);
+    try std.testing.expect(!theme.light);
+    try std.testing.expectEqualStrings("\x1b[38;2;240;240;240m", theme.hint_style);
+    const status_expected = blendOver(.{ .r = 0xf0, .g = 0xf0, .b = 0xf0 }, 0x99, .{ .r = 0x18, .g = 0x18, .b = 0x18 });
+    try std.testing.expectEqualStrings(try alloc.print("\x1b[38;2;{d};{d};{d}m", .{ status_expected.r, status_expected.g, status_expected.b }), theme.statusline_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;241;180;103m", theme.warning_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;63;162;102m", theme.green_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;252;107;131m", theme.red_style);
+    try std.testing.expectEqualStrings("\x1b[1;38;2;25;28;34;48;2;129;161;193m", theme.approval_button_active_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;130;210;206m", theme.syntax.keyword_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;168;204;124m", theme.syntax.string_style);
+    try std.testing.expectEqualStrings("\x1b[3;38;2;106;153;85m", theme.syntax.comment_style);
+    try std.testing.expectEqualStrings(fx_dark.syntax.number_style, theme.syntax.number_style);
+}
+
+test "parse honors an explicit VS Code type field over background luminance" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const theme = try parse(alloc, "{ \"type\": \"light\", \"colors\": { \"editor.background\": \"#181818\" } }", .{ .truecolor = true });
+    try std.testing.expect(theme.light);
+    try std.testing.expectEqualStrings(fx_light.dim_style[0..4], theme.dim_style[0..4]);
+}
+
+test "parse rejects malformed themes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try std.testing.expectError(error.InvalidTheme, parse(alloc, "not json", .{}));
+    try std.testing.expectError(error.InvalidTheme, parse(alloc, "[]", .{}));
+    try std.testing.expectError(error.InvalidTheme, parse(alloc, "{ \"type\": \"solarized\" }", .{}));
+    try std.testing.expectError(error.InvalidTheme, parse(alloc, "{ \"colors\": { \"divider\": \"red\" } }", .{}));
+    try std.testing.expectError(error.InvalidTheme, parse(alloc, "{ \"colors\": { \"divider\": { \"bold\": true } } }", .{}));
+}
+
+test "loadNamed validates the theme name before touching disk" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try std.testing.expectError(error.InvalidName, loadNamed(alloc, "", .{}));
+    try std.testing.expectError(error.InvalidName, loadNamed(alloc, "../escape", .{}));
+    try std.testing.expectError(error.InvalidName, loadNamed(alloc, "a/b", .{}));
+    try std.testing.expectError(error.InvalidName, loadNamed(alloc, "..", .{}));
+    try std.testing.expectError(error.ThemeNotFound, loadNamed(alloc, "fx-theme-that-does-not-exist-9z9z", .{}));
+}
+
+test "siblingName maps variant suffixes for terminal-mode swaps" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    try std.testing.expectEqualStrings("cursor-light", (try siblingName(alloc, "cursor-dark", true)).?);
+    try std.testing.expectEqualStrings("cursor-dark", (try siblingName(alloc, "cursor-light", false)).?);
+    try std.testing.expectEqualStrings("GitHub_Dark", (try siblingName(alloc, "GitHub_Light", false)).?);
+    try std.testing.expect((try siblingName(alloc, "cursor-dark", false)) == null);
+    try std.testing.expect((try siblingName(alloc, "monokai", true)) == null);
+    try std.testing.expect((try siblingName(alloc, "-dark", true)) == null);
+}
+
+test "sgrHasParam parses the parameter list exactly" {
+    try std.testing.expect(sgrHasParam("\x1b[38;5;245m", "38"));
+    try std.testing.expect(sgrHasParam("\x1b[1;38;2;1;2;3m", "38"));
+    try std.testing.expect(sgrHasParam("\x1b[1;38;2;1;2;3m", "1"));
+    try std.testing.expect(sgrHasParam("\x1b[3;48;5;240m", "48"));
+    try std.testing.expect(sgrHasParam("\x1b[3;48;5;240m", "3"));
+    try std.testing.expect(!sgrHasParam("\x1b[3;38;2;1;2;3m", "1"));
+    try std.testing.expect(!sgrHasParam("\x1b[38;2;1;2;3m", "3"));
+    try std.testing.expect(!sgrHasParam("\x1b[38;5;245m", "3"));
+    try std.testing.expect(!sgrHasParam("\x1b[38;5;245m", "8"));
+    try std.testing.expect(!sgrHasParam("\x1b[38;5;245m", "48"));
+    try std.testing.expect(!sgrHasParam("\x1b[39m", "38"));
+    try std.testing.expect(sgrHasParam("\x1b[4;58;5;1m", "58"));
+    try std.testing.expect(!sgrHasParam("\x1b[58;5;1m", "1"));
+    try std.testing.expect(!sgrHasParam("\x1b[58;2;3;22;0m", "22"));
+    try std.testing.expect(sgrHasParam("\x1b[m", ""));
+    try std.testing.expect(sgrHasParam("\x1b[;1m", ""));
+    try std.testing.expect(!sgrHasParam("\x1b[0m", ""));
+    try std.testing.expect(!sgrHasParam("\x1b]8;;\x1b\\", ""));
+    try std.testing.expect(!sgrHasParam("\x1b[2K", "2"));
+    try std.testing.expect(!sgrHasParam("plain", "38"));
+    try std.testing.expect(!sgrHasParam("\x1b[38;5;245", "38"));
+}
+
+test "closingFor resets exactly what the open set" {
+    try std.testing.expectEqualStrings("\x1b[39m", closingFor(fx_dark.hint_style));
+    try std.testing.expectEqualStrings("\x1b[39m", closingFor(fx_dark.inline_code_open));
+    try std.testing.expectEqualStrings("\x1b[39m\x1b[22m", closingFor(fx_dark.tag_style));
+    try std.testing.expectEqualStrings("\x1b[39m\x1b[23m", closingFor("\x1b[3;38;2;1;2;3m"));
+    try std.testing.expectEqualStrings("\x1b[39m\x1b[22m\x1b[23m", closingFor("\x1b[1;3;38;2;1;2;3m"));
+    try std.testing.expectEqualStrings("\x1b[39m\x1b[49m\x1b[22m", closingFor(fx_dark.approval_button_active_style));
+    try std.testing.expectEqualStrings("\x1b[39m\x1b[49m", closingFor(fx_dark.approval_button_inactive_style));
+}
+
+test "classifyValue maps configured theme values" {
+    try std.testing.expect(classifyValue("") == null);
+    try std.testing.expect(classifyValue("light").? == .pin_light);
+    try std.testing.expect(classifyValue("Dark").? == .pin_dark);
+    try std.testing.expectEqualStrings("cursor-dark", classifyValue("cursor-dark").?.custom);
+}
+
+test "theme source copies the configured name and pin for live re-resolution" {
+    defer setSource(null, false);
+    try std.testing.expect(sourceName() == null);
+    try std.testing.expect(!variantPinned());
+
+    const donated = try std.testing.allocator.dupe(u8, "cursor-dark");
+    setSource(donated, false);
+    std.testing.allocator.free(donated);
+    try std.testing.expectEqualStrings("cursor-dark", sourceName().?);
+    try std.testing.expect(!variantPinned());
+
+    setSource(null, true);
+    try std.testing.expect(sourceName() == null);
+    try std.testing.expect(variantPinned());
+
+    const too_long = text_utils.repeat("x", 65);
+    setSource(too_long, false);
+    try std.testing.expect(sourceName() == null);
+}
+
+test "parse maps the link color and split syntax scopes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const vscode_doc =
+        \\{
+        \\  "type": "dark",
+        \\  "colors": { "textLink.foreground": "#58A6FF" },
+        \\  "tokenColors": [
+        \\    { "scope": "keyword", "settings": { "foreground": "#82D2CE" } },
+        \\    { "scope": "entity.name.function", "settings": { "foreground": "#D2A8FF" } },
+        \\    { "scope": "variable.other", "settings": { "foreground": "#FFA657" } },
+        \\    { "scope": "keyword.operator", "settings": { "foreground": "#FF7B72" } }
+        \\  ]
+        \\}
+    ;
+    const vscode = try parse(alloc, vscode_doc, .{ .truecolor = true });
+    try std.testing.expectEqualStrings("\x1b[38;2;88;166;255m", vscode.link_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;210;168;255m", vscode.syntax.function_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;255;166;87m", vscode.syntax.variable_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;255;123;114m", vscode.syntax.operator_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;130;210;206m", vscode.syntax.keyword_style);
+
+    const native = try parse(alloc, "{ \"colors\": { \"link\": \"#58A6FF\" }, \"syntax\": { \"function\": \"#D2A8FF\", \"variable\": \"#FFA657\", \"operator\": \"#FF7B72\" } }", .{ .truecolor = true });
+    try std.testing.expectEqualStrings("\x1b[38;2;88;166;255m", native.link_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;210;168;255m", native.syntax.function_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;255;166;87m", native.syntax.variable_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;255;123;114m", native.syntax.operator_style);
+
+    const no_link = try parse(alloc, "{ \"type\": \"dark\", \"colors\": {} }", .{ .truecolor = true });
+    try std.testing.expectEqualStrings(fx_dark.link_style, no_link.link_style);
+}
+
+test "repeated escapes get zero padded forms of the same color" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { escape: []const u8, repeat: usize, want: ?[]const u8 }{
+        .{ .escape = "\x1b[38;2;20;20;20m", .repeat = 1, .want = "\x1b[38;2;20;20;020m" },
+        .{ .escape = "\x1b[38;2;20;20;20m", .repeat = 2, .want = "\x1b[38;2;20;020;20m" },
+        .{ .escape = "\x1b[38;2;20;20;20m", .repeat = 3, .want = "\x1b[38;2;020;20;20m" },
+        .{ .escape = "\x1b[38;2;20;20;20m", .repeat = 4, .want = "\x1b[38;2;20;20;0020m" },
+        .{ .escape = "\x1b[1;38;5;23m", .repeat = 2, .want = "\x1b[1;38;5;0023m" },
+        .{ .escape = "\x1b[38;5;1;48;5;4m", .repeat = 1, .want = "\x1b[38;5;1;48;5;04m" },
+        .{ .escape = "\x1b[38;2;1;2;3;48;2;4;5;6m", .repeat = 1, .want = null },
+        .{ .escape = "\x1b[38;5;235;1m", .repeat = 1, .want = null },
+        .{ .escape = "\x1b[48;5;255m\x1b[38;5;235m\x1b[1m", .repeat = 1, .want = null },
+        .{ .escape = "\x1b[1;38;5;23m", .repeat = 3, .want = null },
+        .{ .escape = "\x1b[38;2;20;20;20m", .repeat = 10, .want = null },
+        .{ .escape = "\x1b[1;3;38;2;255;255;255m", .repeat = 1, .want = "\x1b[1;3;38;2;255;255;0255m" },
+        .{ .escape = "\x1b[1;3;38;2;255;255;255m", .repeat = 4, .want = null },
+    };
+    for (cases) |case| {
+        const got = try zeroPaddedEscape(alloc, case.escape, case.repeat);
+        defer if (got) |value| alloc.free(value);
+        if (case.want) |want| {
+            try std.testing.expectEqualStrings(want, got.?);
+            try std.testing.expectEqualStrings(closingFor(case.escape), closingFor(got.?));
+            try std.testing.expectEqual(sgrHasParam(case.escape, "1"), sgrHasParam(got.?, "1"));
+        } else {
+            try std.testing.expect(got == null);
+        }
+    }
+}
+
+test "a truecolor escape has nine distinct padded forms within two extra bytes" {
+    const alloc = std.testing.allocator;
+    var seen: [10][]u8 = undefined;
+    var count: usize = 0;
+    defer for (seen[0..count]) |value| alloc.free(value);
+    for (1..10) |repeat| {
+        const padded = (try zeroPaddedEscape(alloc, "\x1b[38;2;240;240;240m", repeat)).?;
+        seen[count] = padded;
+        count += 1;
+        try std.testing.expect(padded.len <= "\x1b[38;2;240;240;240m".len + 2);
+        for (seen[0 .. count - 1]) |earlier| try std.testing.expect(!std.mem.eql(u8, earlier, padded));
+    }
+    try std.testing.expect(try zeroPaddedEscape(alloc, "\x1b[38;2;240;240;240m", 10) == null);
+}
+
+test "every foreground slot of a loaded theme stays restorable" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const docs = [_][]const u8{
+        "{ \"type\": \"dark\", \"colors\": { \"editor.foreground\": \"#D0D0D0\" } }",
+        "{ \"name\": \"probe-mono\", \"colors\": { \"hint\": \"#D0D0D0\", \"statusline\": \"#D0D0D0\", \"system_notice_text\": \"#D0D0D0\", " ++
+            "\"dim\": \"#D0D0D0\", \"warning\": \"#D0D0D0\", \"green\": \"#D0D0D0\", \"red\": \"#D0D0D0\", \"permission_auto\": \"#D0D0D0\", " ++
+            "\"user_card_marker\": \"#D0D0D0\", \"user_card_accent\": \"#D0D0D0\", \"inline_code\": \"#D0D0D0\", \"task_completed\": \"#D0D0D0\", " ++
+            "\"tool_stdout\": \"#D0D0D0\", \"tool_stderr\": \"#D0D0D0\", \"link\": \"#D0D0D0\" } }",
+    };
+    for (docs) |doc| {
+        for ([_]bool{ false, true }) |truecolor| {
+            const theme = try parse(alloc, doc, .{ .truecolor = truecolor });
+            for (0..style_slot_count) |index| {
+                const slot = styleSlot(theme, index);
+                if (sgrHasParam(slot, "48")) continue;
+                try std.testing.expect(slot.len <= max_restorable_open_bytes);
+            }
+        }
+    }
+}
+
+test "a loaded theme gives every slot it sets its own escape" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const theme = try parse(alloc,
+        \\{ "type": "light", "name": "probe-light",
+        \\  "colors": { "hint": "#141414", "system_notice_text": "#141414", "red": "#BE1744", "diff_removed": "#BE1744" },
+        \\  "syntax": { "variable": "#141414", "operator": "#141414" } }
+    , .{ .truecolor = true });
+    try std.testing.expectEqualStrings("\x1b[38;2;20;20;20m", theme.hint_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;190;23;68m", theme.red_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;190;23;068m", theme.diff_removed_style);
+    for (0..style_slot_count) |index| {
+        const slot = styleSlot(theme, index);
+        if (std.mem.eql(u8, slot, styleSlot(fx_light, index))) continue;
+        for (0..index) |earlier| try std.testing.expect(!std.mem.eql(u8, styleSlot(theme, earlier), slot));
+    }
+    try std.testing.expectEqualStrings(fx_light.warning_style, theme.warning_style);
+    try std.testing.expectEqualStrings(fx_light.green_style, theme.green_style);
+}
+
+test "a set slot that quantizes onto inherited slots takes one padded form" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const theme = try parse(alloc, "{ \"name\": \"probe-256\", \"colors\": { \"hint\": \"#D0D0D0\", \"dim\": \"#D0D0D0\" } }", .{ .truecolor = false });
+    try std.testing.expectEqualStrings("\x1b[38;5;0252m", theme.hint_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;00252m", theme.dim_style);
+    try std.testing.expectEqualStrings(fx_dark.warning_style, theme.warning_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;252m", theme.warning_style);
+}
+
+test "builtin themes pin the new slot bytes" {
+    try std.testing.expectEqualStrings("\x1b[38;5;75m", fx_dark.link_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;25m", fx_light.link_style);
+    for ([_][]const u8{ fx_dark.syntax.function_style, fx_dark.syntax.variable_style, fx_dark.syntax.operator_style }) |style| {
+        try std.testing.expectEqualStrings(fx_dark.syntax.keyword_style, style);
+    }
+    for ([_][]const u8{ fx_light.syntax.function_style, fx_light.syntax.variable_style, fx_light.syntax.operator_style }) |style| {
+        try std.testing.expectEqualStrings(fx_light.syntax.keyword_style, style);
+    }
+}
+
+test "themes resolve user over mods, drop mod clashes, keep sibling in same source, and hold pin across mod updates" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "user-themes");
+    try tmp.dir.createDirPath(io, "mods");
+
+    const writeDoc = struct {
+        fn run(dir: std.Io.Dir, rel: []const u8, content: []const u8) !void {
+            if (std.Io.Dir.path.dirname(rel)) |parent| try dir.createDirPath(io_mod.getIo(), parent);
+            try dir.writeFile(io_mod.getIo(), .{ .sub_path = rel, .data = content });
+        }
+    }.run;
+
+    try writeDoc(tmp.dir, "user-themes/shared-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#101010\"}}");
+    try writeDoc(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
+    try writeDoc(tmp.dir, "src-alpha/themes/shared-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#202020\"}}");
+    try writeDoc(tmp.dir, "src-alpha/themes/shared-light.json", "{\"type\":\"light\",\"colors\":{\"hint\":\"#303030\"}}");
+    try writeDoc(tmp.dir, "src-alpha/themes/pair-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#112233\"}}");
+    try writeDoc(tmp.dir, "src-alpha/themes/pair-light.json", "{\"type\":\"light\",\"colors\":{\"hint\":\"#445566\"}}");
+    try writeDoc(tmp.dir, "src-alpha/themes/clash.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#AAAAAA\"}}");
+
+    try writeDoc(tmp.dir, "src-beta/mod.json", "{\"name\":\"beta\",\"version\":\"1.0.0\"}");
+    try writeDoc(tmp.dir, "src-beta/themes/clash.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#BBBBBB\"}}");
+    try writeDoc(tmp.dir, "src-alpha/themes/solo-light.json", "{\"type\":\"light\",\"colors\":{\"hint\":\"#778899\"}}");
+    try writeDoc(tmp.dir, "src-beta/themes/solo-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#667788\"}}");
+
+    const root_abs = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const user_themes_dir = try std.Io.Dir.path.join(arena, &.{ root_abs, "user-themes" });
+    const mods_dir = try std.Io.Dir.path.join(arena, &.{ root_abs, "mods" });
+    try std.testing.expect((try mods_mod.add(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
+    try std.testing.expect((try mods_mod.add(arena, mods_dir, "beta", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-beta"))) == .ok);
+
+    {
+        var src: PinnedSource = .{};
+        defer src.deinit(arena);
+        const dark = (try src.resolveNamedIn(arena, user_themes_dir, mods_dir, "shared-dark", false, .{ .truecolor = true })).?;
+        try std.testing.expectEqualStrings("\x1b[38;2;16;16;16m", dark.hint_style);
+        try std.testing.expect((try src.resolveNamedIn(arena, user_themes_dir, mods_dir, "shared-dark", true, .{ .truecolor = true })) == null);
+    }
+
+    {
+        var src: PinnedSource = .{};
+        defer src.deinit(alloc);
+        try std.testing.expect((try src.resolveNamedIn(alloc, user_themes_dir, mods_dir, "clash", false, .{ .truecolor = true })) == null);
+        const clashes = try findModClashesIn(alloc, user_themes_dir, mods_dir);
+        defer {
+            for (clashes) |*c| c.deinit(alloc);
+            alloc.free(clashes);
+        }
+        try std.testing.expectEqual(@as(usize, 1), clashes.len);
+        try std.testing.expectEqualStrings("clash", clashes[0].name);
+        try std.testing.expectEqualStrings("alpha", clashes[0].mods[0]);
+        try std.testing.expectEqualStrings("beta", clashes[0].mods[1]);
+    }
+
+    {
+        var src: PinnedSource = .{};
+        defer src.deinit(arena);
+        try std.testing.expect((try src.resolveNamedIn(arena, user_themes_dir, mods_dir, "solo-dark", true, .{ .truecolor = true })) == null);
+    }
+
+    var old_link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var mods_d = try std.Io.Dir.openDirAbsolute(io, mods_dir, .{});
+    defer mods_d.close(io);
+    const old_rel_len = try mods_d.readLink(io, "alpha", &old_link_buf);
+    const old_rel = try arena.dupe(u8, old_link_buf[0..old_rel_len]);
+
+    var pinned_src: PinnedSource = .{};
+    const v1_dark = (try pinned_src.resolveNamedIn(arena, user_themes_dir, mods_dir, "pair-dark", false, .{ .truecolor = true })).?;
+    try std.testing.expectEqualStrings("\x1b[38;2;17;34;51m", v1_dark.hint_style);
+
+    try writeDoc(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
+    try writeDoc(tmp.dir, "src-alpha/themes/pair-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#AABBCC\"}}");
+    try writeDoc(tmp.dir, "src-alpha/themes/pair-light.json", "{\"type\":\"light\",\"colors\":{\"hint\":\"#DDEEFF\"}}");
+    try std.testing.expect((try mods_mod.update(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
+
+    var old_dir = try mods_d.openDir(io, old_rel, .{});
+    old_dir.close(io);
+
+    const v1_light = (try pinned_src.resolveNamedIn(arena, user_themes_dir, mods_dir, "pair-dark", true, .{ .truecolor = true })).?;
+    try std.testing.expectEqualStrings("\x1b[38;2;68;85;102m", v1_light.hint_style);
+
+    pinned_src.deinit(arena);
+    try std.testing.expect((try mods_mod.collect(mods_dir, "alpha")) == .ok);
+    try std.testing.expectError(error.FileNotFound, mods_d.openDir(io, old_rel, .{}));
+}

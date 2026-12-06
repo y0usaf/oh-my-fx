@@ -1,0 +1,2857 @@
+const std = @import("std");
+const schema = @import("schema.zig");
+const storage = @import("storage.zig");
+const lock_wait = @import("lock_wait.zig");
+const fold = @import("fold.zig");
+const log_mod = @import("log.zig");
+const session_mod = @import("session.zig");
+const catalog_mod = @import("catalog.zig");
+const diag = @import("diag.zig");
+
+pub const Role = schema.Role;
+pub const Host = schema.Host;
+pub const Reason = schema.Reason;
+pub const Outcome = schema.Outcome;
+pub const SetKey = schema.SetKey;
+pub const Kind = schema.Kind;
+pub const Body = schema.Body;
+pub const Event = fold.Event;
+pub const Piece = fold.Piece;
+pub const State = fold.State;
+pub const Child = fold.Child;
+pub const Diagnostic = diag.Event;
+pub const DiagnosticKind = diag.Kind;
+pub const Diagnostics = diag.Sink;
+pub const Page = session_mod.Page;
+pub const Entry = session_mod.Entry;
+pub const Cursor = session_mod.Cursor;
+pub const From = session_mod.From;
+pub const Direction = session_mod.Direction;
+pub const ForkPoint = session_mod.ForkPoint;
+pub const Verified = session_mod.Verified;
+pub const VerifyOptions = session_mod.VerifyOptions;
+pub const Stop = session_mod.Stop;
+pub const LockStatus = session_mod.LockStatus;
+pub const Summary = catalog_mod.Summary;
+pub const ListPage = catalog_mod.Page;
+pub const ListCursor = catalog_mod.Cursor;
+pub const Filter = catalog_mod.Filter;
+pub const Rebuilt = catalog_mod.Rebuilt;
+pub const BlobHash = [schema.blob_hash_len]u8;
+pub const max_blob_bytes = session_mod.max_blob_bytes;
+pub const new_id_len = schema.new_id_len;
+pub const newId = schema.newId;
+pub const validId = schema.validId;
+pub const max_value_bytes: usize = log_mod.max_line_bytes - 64 * 1024;
+const max_text_bytes = 4096;
+
+pub const IoFault = storage.IoFault;
+pub const OpenError = error{ InvalidArgument, NotFound, Busy, ChildSession, Corrupt, UnsupportedVersion, InvalidForkPoint, Exists, OutOfMemory } || storage.IoFault;
+pub const AppendError = error{ InvalidArgument, InvalidTransition, SessionClosed, TooLarge, OutOfMemory } || storage.IoFault;
+pub const CloseError = error{OutOfMemory} || storage.IoFault;
+pub const ReadError = error{ InvalidArgument, NotFound, OutOfMemory } || storage.IoFault;
+pub const SessionReadError = error{ InvalidArgument, SessionClosed, OutOfMemory } || storage.IoFault;
+pub const BlobError = error{ InvalidArgument, NotFound, Corrupt, OutOfMemory } || storage.IoFault;
+pub const ListError = error{ Busy, OutOfMemory } || storage.IoFault;
+pub const DeleteError = error{ InvalidArgument, NotFound, Busy, OutOfMemory } || storage.IoFault;
+pub const DiscardError = error{InvalidArgument} || storage.IoFault;
+pub const VerifyError = error{ InvalidArgument, NotFound, OutOfMemory } || storage.IoFault;
+pub const RebuildError = error{ Busy, OutOfMemory } || storage.IoFault;
+
+pub const Backend = enum { posix };
+
+pub const InitOptions = struct {
+    root: []const u8,
+    backend: Backend = .posix,
+    diagnostics: ?Diagnostics = null,
+    lock_wait_ms: u64 = 2000,
+    snapshot_every_bytes: u64 = session_mod.default_snapshot_every_bytes,
+    index_compact_bytes: u64 = 1 << 20,
+};
+
+pub const NewOptions = struct {
+    workspace: []const u8,
+    host: Host,
+    role: Role = .root,
+    parent: ?[]const u8 = null,
+    id: ?[]const u8 = null,
+};
+
+pub const ResumeTarget = union(enum) {
+    id: []const u8,
+    last,
+    last_opened: Host,
+};
+
+pub const ResumeOptions = struct {
+    target: ResumeTarget,
+    workspace: []const u8,
+    host: Host,
+    parent: ?[]const u8 = null,
+    lock_wait_ms: ?u64 = null,
+};
+
+pub const ForkOptions = struct {
+    source: []const u8,
+    at: ForkPoint,
+    workspace: []const u8,
+    host: Host,
+    children: []const ChildCopy = &.{},
+};
+
+pub const ChildCopy = session_mod.ChildCopy;
+
+pub const ImportOptions = struct {
+    id: []const u8,
+    workspace: []const u8,
+    host: Host,
+    role: Role = .root,
+    parent: ?[]const u8 = null,
+    created_ms: u64,
+};
+
+pub const Peeked = struct {
+    role: Role,
+    parent: ?[]u8 = null,
+    workspace: []u8,
+    state: State,
+
+    pub fn deinit(p: *Peeked, gpa: std.mem.Allocator) void {
+        if (p.parent) |value| gpa.free(value);
+        gpa.free(p.workspace);
+        p.state.deinit(gpa);
+        p.* = undefined;
+    }
+};
+
+pub const Manager = struct {
+    gpa: std.mem.Allocator,
+    root_path: []u8,
+    env: session_mod.Env,
+    root_mutex: std.Io.Mutex = .init,
+    root_open: bool = false,
+    index_lock: catalog_mod.IndexLock = .{},
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, options: InitOptions) error{ InvalidArgument, OutOfMemory }!*Manager {
+        if (options.root.len == 0 or !std.unicode.utf8ValidateSlice(options.root)) return error.InvalidArgument;
+        const m = try gpa.create(Manager);
+        errdefer gpa.destroy(m);
+        m.* = .{
+            .gpa = gpa,
+            .root_path = try gpa.dupe(u8, options.root),
+            .env = .{
+                .gpa = gpa,
+                .s = .{ .io = io },
+                .root = undefined,
+                .options = .{
+                    .lock_wait_ms = options.lock_wait_ms,
+                    .snapshot_every_bytes = options.snapshot_every_bytes,
+                    .index_compact_bytes = options.index_compact_bytes,
+                },
+                .diagnostics = options.diagnostics,
+            },
+        };
+        return m;
+    }
+
+    pub fn deinit(m: *Manager) void {
+        m.index_lock.close(m.env.s);
+        if (m.root_open) m.env.s.closeDir(m.env.root);
+        m.gpa.free(m.root_path);
+        m.gpa.destroy(m);
+    }
+
+    pub fn setTracing(
+        m: *Manager,
+        observer: if (storage.hooks) session_mod.Observer else void,
+        planted: if (storage.hooks) hooks.trace.Planted else void,
+    ) void {
+        if (storage.hooks) {
+            m.env.observer = observer;
+            m.env.planted = planted;
+        }
+    }
+
+    pub fn setFault(m: *Manager, fault: if (storage.hooks) *storage.Fault else void) void {
+        if (storage.hooks) m.env.s.fault = fault;
+    }
+
+    fn ready(m: *Manager) storage.IoFault!void {
+        const io = m.env.s.io;
+        m.root_mutex.lockUncancelable(io);
+        defer m.root_mutex.unlock(io);
+        if (m.root_open) return;
+        m.env.root = m.env.s.openRoot(m.root_path) catch |io_err| return storage.ioFault(io_err);
+        m.root_open = true;
+    }
+
+    fn readyToRead(m: *Manager) storage.IoFault!bool {
+        {
+            const io = m.env.s.io;
+            m.root_mutex.lockUncancelable(io);
+            defer m.root_mutex.unlock(io);
+            if (m.root_open) return true;
+        }
+        const present = m.env.s.rootExists(m.root_path) catch |io_err| return storage.ioFault(io_err);
+        if (!present) return false;
+        try ready(m);
+        return true;
+    }
+
+    fn catalog(m: *Manager) catalog_mod.Catalog {
+        return .{ .env = &m.env, .lock = &m.index_lock };
+    }
+
+    fn nowMs(m: *Manager) u64 {
+        return std.math.cast(u64, std.Io.Timestamp.now(m.env.s.io, .real).toMilliseconds()) orelse 0;
+    }
+
+    fn indexStale(m: *Manager, id: []const u8) void {
+        diag.report(m.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
+    }
+
+    pub fn openNew(m: *Manager, options: NewOptions) OpenError!Session {
+        try checkText(options.workspace);
+        try checkRoleParent(options.role, options.parent);
+        if (options.id) |id| {
+            if (options.role != .child) return error.InvalidArgument;
+            try checkId(id);
+        }
+        const inner = try session_mod.openNew(&m.env, .{
+            .workspace = options.workspace,
+            .host = options.host,
+            .role = options.role,
+            .parent = options.parent,
+            .id = options.id,
+        });
+        return .{ .manager = m, .inner = inner };
+    }
+
+    pub fn openResume(m: *Manager, options: ResumeOptions) OpenError!Session {
+        try checkText(options.workspace);
+        if (options.parent) |p| try checkId(p);
+        switch (options.target) {
+            .id => |id| try checkId(id),
+            .last, .last_opened => {},
+        }
+        if (!try readyToRead(m)) return error.NotFound;
+        var resolved: ?[]u8 = null;
+        defer if (resolved) |r| m.gpa.free(r);
+        const id: []const u8 = switch (options.target) {
+            .id => |id| id,
+            .last, .last_opened => blk: {
+                const target: catalog_mod.Target = switch (options.target) {
+                    .last => .last,
+                    .last_opened => |host| .{ .last_opened = host },
+                    .id => unreachable,
+                };
+                resolved = (try m.resolve(options.workspace, target)) orelse return error.NotFound;
+                break :blk resolved.?;
+            },
+        };
+        const inner = session_mod.openResume(&m.env, .{
+            .id = id,
+            .workspace = options.workspace,
+            .host = options.host,
+            .parent = options.parent,
+            .lock_wait_ms = options.lock_wait_ms,
+        }) catch |err| return switch (err) {
+            error.NotFound, error.Busy, error.ChildSession, error.Corrupt, error.UnsupportedVersion, error.OutOfMemory => |e| e,
+            else => |io_err| storage.ioFault(io_err),
+        };
+        const session: Session = .{ .manager = m, .inner = inner, .resumed_by = options.host };
+        session.updateIndex();
+        return session;
+    }
+
+    fn resolve(m: *Manager, workspace: []const u8, target: catalog_mod.Target) OpenError!?[]u8 {
+        return m.catalog().resolve(m.gpa, workspace, target) catch |err| switch (err) {
+            error.Busy => error.Busy,
+            error.OutOfMemory => error.OutOfMemory,
+            else => |io_err| storage.ioFault(io_err),
+        };
+    }
+
+    pub fn openFork(m: *Manager, options: ForkOptions) OpenError!Session {
+        try checkId(options.source);
+        try checkText(options.workspace);
+        for (options.children) |child| {
+            try checkId(child.id);
+            try checkText(child.work_id);
+        }
+        try ready(m);
+        const forked = session_mod.openForkWithChildren(&m.env, .{
+            .source = options.source,
+            .at = options.at,
+            .workspace = options.workspace,
+            .host = options.host,
+        }, options.children) catch |err| return switch (err) {
+            error.NotFound, error.Busy, error.ChildSession, error.Corrupt, error.UnsupportedVersion, error.InvalidForkPoint, error.OutOfMemory => |e| e,
+            else => |io_err| storage.ioFault(io_err),
+        };
+        defer m.gpa.free(forked.copies);
+        for (forked.copies) |copy| (Session{ .manager = m, .inner = copy }).release();
+        const session: Session = .{ .manager = m, .inner = forked.session };
+        session.updateIndex();
+        return session;
+    }
+
+    pub fn stateAt(m: *Manager, source: []const u8, at: ForkPoint) OpenError!State {
+        try checkId(source);
+        if (!try readyToRead(m)) return error.NotFound;
+        return session_mod.stateAt(&m.env, source, at) catch |err| switch (err) {
+            error.NotFound, error.Busy, error.ChildSession, error.Corrupt, error.UnsupportedVersion, error.InvalidForkPoint, error.OutOfMemory => |e| e,
+            else => |io_err| storage.ioFault(io_err),
+        };
+    }
+
+    pub fn openImport(m: *Manager, options: ImportOptions) OpenError!Session {
+        try checkId(options.id);
+        try checkText(options.workspace);
+        try checkRoleParent(options.role, options.parent);
+        try ready(m);
+        if (m.env.s.stat(m.env.root, options.id)) |_| return error.Exists else |err| switch (err) {
+            error.NotFound => {},
+            else => |io_err| return storage.ioFault(io_err),
+        }
+        const deleted = m.catalog().isDeleted(m.gpa, options.id) catch |err| return switch (err) {
+            error.Busy => error.Busy,
+            error.OutOfMemory => error.OutOfMemory,
+            else => |io_err| storage.ioFault(io_err),
+        };
+        if (deleted) return error.Exists;
+        const inner = try session_mod.openNew(&m.env, .{
+            .workspace = options.workspace,
+            .host = options.host,
+            .role = options.role,
+            .parent = options.parent,
+            .id = options.id,
+            .created_ms = options.created_ms,
+            .import = true,
+        });
+        return .{ .manager = m, .inner = inner, .import = true };
+    }
+
+    pub fn discardImport(m: *Manager, id: []const u8) DiscardError!void {
+        try checkId(id);
+        if (!try readyToRead(m)) return;
+        try session_mod.discardStaging(&m.env, id);
+    }
+
+    pub fn read(m: *Manager, gpa: std.mem.Allocator, id: []const u8, from: From, direction: Direction, limit: usize) ReadError!Page {
+        try checkId(id);
+        if (limit == 0) return error.InvalidArgument;
+        if (!try readyToRead(m)) return error.NotFound;
+        return session_mod.readPage(&m.env, gpa, id, from, direction, limit);
+    }
+
+    pub fn peek(m: *Manager, gpa: std.mem.Allocator, id: []const u8) OpenError!Peeked {
+        try checkId(id);
+        if (!try readyToRead(m)) return error.NotFound;
+        var summary = try session_mod.readSummary(&m.env, id);
+        defer summary.deinit(m.gpa);
+        var state = try summary.state.clone(gpa);
+        errdefer state.deinit(gpa);
+        state.created_ms = summary.created_ms;
+        state.updated_ms = summary.updated_ms;
+        const workspace = try gpa.dupe(u8, summary.identity.workspace);
+        errdefer gpa.free(workspace);
+        return .{
+            .role = summary.identity.role,
+            .parent = if (summary.identity.parent) |parent| try gpa.dupe(u8, parent) else null,
+            .workspace = workspace,
+            .state = state,
+        };
+    }
+
+    pub fn lastOpened(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
+        try checkText(workspace);
+        if (!try readyToRead(m)) return null;
+        const id = (try m.resolve(workspace, .{ .last_opened = host })) orelse return null;
+        defer m.gpa.free(id);
+        return try gpa.dupe(u8, id);
+    }
+
+    pub fn isBusy(m: *Manager, id: []const u8) OpenError!bool {
+        try checkId(id);
+        if (!try readyToRead(m)) return error.NotFound;
+        return session_mod.isBusy(&m.env, id);
+    }
+
+    pub fn lockStatus(m: *Manager, id: []const u8) OpenError!LockStatus {
+        try checkId(id);
+        if (!try readyToRead(m)) return error.NotFound;
+        return session_mod.lockStatus(&m.env, id);
+    }
+
+    pub fn getBlob(m: *Manager, gpa: std.mem.Allocator, id: []const u8, hash: []const u8) BlobError![]u8 {
+        try checkId(id);
+        if (!schema.validBlobHash(hash)) return error.InvalidArgument;
+        if (!try readyToRead(m)) return error.NotFound;
+        return session_mod.readBlob(&m.env, gpa, id, hash);
+    }
+
+    pub fn blobPath(m: *Manager, gpa: std.mem.Allocator, id: []const u8, hash: []const u8) BlobError![]u8 {
+        try checkId(id);
+        if (!schema.validBlobHash(hash)) return error.InvalidArgument;
+        if (!try readyToRead(m)) return error.NotFound;
+        try session_mod.blobExists(&m.env, id, hash);
+        return std.Io.Dir.path.join(gpa, &.{ m.root_path, id, "blobs", hash });
+    }
+
+    pub fn list(m: *Manager, gpa: std.mem.Allocator, filter: Filter, cursor: ?ListCursor, limit: usize) ListError!ListPage {
+        if (!try readyToRead(m)) return .{ .arena = .init(gpa), .items = &.{}, .next = null };
+        return m.catalog().list(gpa, filter, cursor, @max(limit, 1));
+    }
+
+    pub fn delete(m: *Manager, id: []const u8) DeleteError!void {
+        try checkId(id);
+        if (!try readyToRead(m)) return error.NotFound;
+        return m.deleteDepth(id, 0);
+    }
+
+    fn deleteDepth(m: *Manager, id: []const u8, depth: usize) DeleteError!void {
+        const children = try session_mod.childrenOf(&m.env, id);
+        defer {
+            for (children) |c| m.gpa.free(c);
+            m.gpa.free(children);
+        }
+        if (depth < 8) for (children) |child| {
+            m.deleteDepth(child, depth + 1) catch |err| switch (err) {
+                error.NotFound => {},
+                else => return err,
+            };
+        };
+        try session_mod.trashSession(&m.env, id);
+        m.catalog().del(id, m.nowMs()) catch m.indexStale(id);
+        try session_mod.purgeTrashed(&m.env, id);
+    }
+
+    pub fn verify(m: *Manager, id: []const u8) VerifyError!Verified {
+        return m.verifyWith(id, .{});
+    }
+
+    pub fn verifyWith(m: *Manager, id: []const u8, options: VerifyOptions) VerifyError!Verified {
+        try checkId(id);
+        if (!try readyToRead(m)) return error.NotFound;
+        return session_mod.verifySession(&m.env, id, options) catch |err| switch (err) {
+            error.NotFound, error.OutOfMemory => |e| e,
+            error.Busy, error.ChildSession, error.Corrupt, error.UnsupportedVersion => error.Io,
+            else => |io_err| storage.ioFault(io_err),
+        };
+    }
+
+    pub fn rebuild(m: *Manager) RebuildError!Rebuilt {
+        try ready(m);
+        return m.catalog().rebuild(m.gpa);
+    }
+};
+
+pub const Session = struct {
+    manager: *Manager,
+    inner: *session_mod.Session,
+    import: bool = false,
+    resumed_by: ?Host = null,
+
+    pub fn id(s: Session) []const u8 {
+        return s.inner.id();
+    }
+
+    pub fn append(s: Session, events: []const Event) AppendError!u64 {
+        if (s.import and s.inner.awaitsPublish()) return error.InvalidArgument;
+        return s.appendChecked(events, null);
+    }
+
+    pub fn appendAt(s: Session, events: []const Event, ts_ms: u64) AppendError!u64 {
+        if (!s.import or !s.inner.awaitsPublish()) return error.InvalidArgument;
+        return s.appendChecked(events, ts_ms);
+    }
+
+    pub fn publishImport(s: Session) AppendError!void {
+        if (!s.import) return error.InvalidArgument;
+        try s.manager.ready();
+        try s.inner.publishImport();
+        s.updateIndex();
+    }
+
+    fn appendChecked(s: Session, events: []const Event, ts_ms: ?u64) AppendError!u64 {
+        try checkEvents(s.manager.gpa, events, ts_ms != null);
+        if (!s.inner.staysHeld(events)) try s.manager.ready();
+        const result = try s.inner.appendReport(events, ts_ms);
+        if (result.published or result.listing_changed or result.turn_started or result.turn_ended) s.updateIndex();
+        return result.last_seq;
+    }
+
+    pub fn putBlob(s: Session, bytes: []const u8) AppendError!BlobHash {
+        return s.inner.putBlob(bytes);
+    }
+
+    pub fn putBlobFile(s: Session, file: std.Io.File, len: u64) AppendError!BlobHash {
+        return s.inner.putBlobFile(file, len);
+    }
+
+    pub fn read(s: Session, gpa: std.mem.Allocator, from: From, direction: Direction, limit: usize) SessionReadError!Page {
+        if (limit == 0) return error.InvalidArgument;
+        return s.inner.readPage(gpa, from, direction, limit);
+    }
+
+    pub fn onDisk(s: Session) bool {
+        return s.inner.onDisk();
+    }
+
+    pub fn state(s: Session, gpa: std.mem.Allocator) error{OutOfMemory}!State {
+        return s.inner.stateCopy(gpa);
+    }
+
+    pub fn ranOnlyIn(s: Session, gpa: std.mem.Allocator, workspace: []const u8) error{OutOfMemory}!bool {
+        if (!std.mem.eql(u8, s.inner.identity.workspace, workspace)) return false;
+        var copy = try s.state(gpa);
+        defer copy.deinit(gpa);
+        return copy.workspace == null;
+    }
+
+    pub fn close(s: Session) CloseError!void {
+        const was_live = s.inner.closeReport() catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => |io_err| storage.ioFault(io_err),
+        };
+        if (was_live) s.updateIndex();
+    }
+
+    pub fn release(s: Session) void {
+        s.close() catch {};
+        s.inner.destroy();
+    }
+
+    fn updateIndex(s: Session) void {
+        const m = s.manager;
+        var arena = std.heap.ArenaAllocator.init(m.gpa);
+        defer arena.deinit();
+        const snapshot = s.inner.indexSnapshot(arena.allocator()) catch return m.indexStale(s.id());
+        var summary = s.indexSummary(arena.allocator(), &snapshot.state) catch return m.indexStale(s.id());
+        if (snapshot.worked) summary.opened_ms[@backingInt(s.resumed_by orelse summary.host)] = summary.updated_ms;
+        summary.log = snapshot.log;
+        m.catalog().put(summary) catch m.indexStale(s.id());
+    }
+
+    fn indexSummary(s: Session, arena: std.mem.Allocator, st: *const State) error{OutOfMemory}!Summary {
+        const identity = &s.inner.identity;
+        const workspace = try session_mod.currentWorkspace(st, identity.workspace, arena);
+        const created_ms = if (st.created_ms != 0) st.created_ms else s.manager.nowMs();
+        return .{
+            .id = identity.id,
+            .role = identity.role,
+            .host = identity.host,
+            .workspace = workspace,
+            .title = st.title,
+            .language = st.language,
+            .parent = identity.parent,
+            .created_ms = created_ms,
+            .updated_ms = if (st.updated_ms != 0) st.updated_ms else created_ms,
+            .turns = st.committed + st.interrupted,
+        };
+    }
+};
+
+pub const hooks = if (storage.hooks) struct {
+    pub const Fault = storage.Fault;
+    pub const flipBit = @import("storage_fault.zig").flipBit;
+    pub const Dir = storage.Dir;
+    pub const Recorder = diag.Recorder;
+    pub const trace = @import("trace.zig");
+    pub const session = session_mod;
+    pub const log = log_mod;
+    pub const schema = @import("schema.zig");
+} else struct {};
+
+fn checkText(text: []const u8) error{InvalidArgument}!void {
+    if (text.len == 0 or text.len > max_text_bytes) return error.InvalidArgument;
+    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidArgument;
+}
+
+fn checkId(id: []const u8) error{InvalidArgument}!void {
+    if (!schema.validId(id)) return error.InvalidArgument;
+}
+
+fn checkRoleParent(role: Role, parent: ?[]const u8) error{InvalidArgument}!void {
+    switch (role) {
+        .root => if (parent != null) return error.InvalidArgument,
+        .child => try checkId(parent orelse return error.InvalidArgument),
+    }
+}
+
+fn checkJson(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
+    if (raw.len > max_value_bytes) return error.TooLarge;
+    if (raw.len == 0 or schema.isJsonSpace(raw[0]) or schema.isJsonSpace(raw[raw.len - 1])) return error.InvalidArgument;
+    if (!(std.json.validate(gpa, raw) catch return error.OutOfMemory)) return error.InvalidArgument;
+}
+
+fn checkJsonString(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
+    try checkJson(gpa, raw);
+    if (raw.len < 2 or raw[0] != '"') return error.InvalidArgument;
+}
+
+fn checkLanguage(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
+    try checkJsonString(gpa, raw);
+    const parsed = std.json.parseFromSlice([]const u8, gpa, raw, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidArgument,
+    };
+    defer parsed.deinit();
+    if (parsed.value.len == 0 or parsed.value.len > max_language_bytes) return error.InvalidArgument;
+}
+
+test "checkLanguage reports running out of memory, never a bad language" {
+    const testing_allocator = @import("testing_allocator.zig");
+    try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, checkLanguage, .{"\"\\u0065n\""});
+}
+
+const max_language_bytes = 24;
+
+fn checkEvents(gpa: std.mem.Allocator, events: []const Event, import: bool) AppendError!void {
+    if (events.len == 0) return error.InvalidArgument;
+    for (events) |event| switch (event) {
+        .turn_started, .turn_committed => {},
+        .item => |piece| {
+            if (!schema.validItemType(piece.type)) return error.InvalidArgument;
+            try checkJson(gpa, piece.data);
+            for (piece.blobs) |hash| if (!schema.validBlobHash(hash)) return error.InvalidArgument;
+        },
+        .compacted => |data| try checkJson(gpa, data),
+        .turn_interrupted => |reason| switch (reason) {
+            .cancel, .failed => {},
+            .closed, .crash => if (!import) return error.InvalidArgument,
+        },
+        .set => |s| {
+            switch (s.key) {
+                .title, .workspace, .client_prompt => try checkJsonString(gpa, s.value),
+                .language => try checkLanguage(gpa, s.value),
+                .prefs, .permissions, .usage, .tool_identities, .moved_files, .compaction_records, .v1_source => try checkJson(gpa, s.value),
+            }
+            for (s.blobs) |hash| if (!schema.validBlobHash(hash)) return error.InvalidArgument;
+        },
+        .child_spawned => |c| {
+            try checkId(c.child);
+            try checkWorkId(c.work_id);
+            if (c.data) |data| try checkChildData(gpa, data);
+        },
+        .child_finished => |c| {
+            try checkId(c.child);
+            try checkWorkId(c.work_id);
+            if (c.outcome == .lost and !import) return error.InvalidArgument;
+            if (c.data) |data| try checkChildData(gpa, data);
+        },
+        .input_accepted => |a| {
+            if (a.id == 0 or a.text.len == 0) return error.InvalidArgument;
+            if (a.text.len > max_value_bytes) return error.TooLarge;
+            if (!std.unicode.utf8ValidateSlice(a.text)) return error.InvalidArgument;
+            for (a.blobs) |hash| if (!schema.validBlobHash(hash)) return error.InvalidArgument;
+            if (a.images.len > max_accepted_images) return error.TooLarge;
+            for (a.images) |img| {
+                if (img.id == 0) return error.InvalidArgument;
+                if (img.path.len == 0 or img.path.len > max_image_ref_bytes) return error.InvalidArgument;
+                if (img.media_type.len == 0 or img.media_type.len > max_image_media_type_bytes) return error.InvalidArgument;
+                if (img.snapshot_path.len == 0 or img.snapshot_path.len > max_image_ref_bytes) return error.InvalidArgument;
+                if (!std.unicode.utf8ValidateSlice(img.path) or
+                    !std.unicode.utf8ValidateSlice(img.media_type) or
+                    !std.unicode.utf8ValidateSlice(img.snapshot_path)) return error.InvalidArgument;
+                if (!schema.validBlobHash(img.snapshot_sha256)) return error.InvalidArgument;
+            }
+        },
+        .input_delivered, .input_withdrawn => |r| {
+            if (r.id == 0) return error.InvalidArgument;
+        },
+    };
+}
+
+const max_accepted_images = 64;
+const max_image_ref_bytes = std.Io.Dir.max_path_bytes;
+const max_image_media_type_bytes = 128;
+
+fn checkChildData(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
+    if (raw.len > max_child_data_bytes) return error.TooLarge;
+    try checkJson(gpa, raw);
+}
+
+pub const max_child_data_bytes = 4096;
+
+fn checkWorkId(work_id: []const u8) error{InvalidArgument}!void {
+    if (work_id.len == 0 or work_id.len > 255) return error.InvalidArgument;
+    if (!std.unicode.utf8ValidateSlice(work_id)) return error.InvalidArgument;
+}
+
+test {
+    _ = @import("storage.zig");
+    _ = @import("schema.zig");
+    _ = @import("log.zig");
+    _ = @import("fold.zig");
+    _ = @import("session.zig");
+    _ = @import("catalog.zig");
+    _ = @import("lock_wait.zig");
+    _ = @import("testing_corpus.zig");
+    if (storage.hooks) {
+        _ = @import("storage_fault.zig");
+        _ = @import("trace.zig");
+    }
+}
+
+const boundary_tests = struct {
+    const build_options = @import("build_options");
+
+    const Violation = struct {
+        import: []const u8,
+    };
+
+    fn firstViolation(source: []const u8) ?Violation {
+        const marker = "@import(\"";
+        var at: usize = 0;
+        while (std.mem.findPos(u8, source, at, marker)) |start| {
+            const name_start = start + marker.len;
+            const name_end = std.mem.findScalarPos(u8, source, name_start, '"') orelse
+                return .{ .import = source[name_start..] };
+            const name = source[name_start..name_end];
+            if (!allowed(name)) return .{ .import = name };
+            at = name_end;
+        }
+        return null;
+    }
+
+    fn allowed(name: []const u8) bool {
+        const packages = [_][]const u8{ "std", "builtin", "build_options" };
+        for (packages) |package| {
+            if (std.mem.eql(u8, name, package)) return true;
+        }
+        return std.mem.endsWith(u8, name, ".zig") and
+            std.mem.findScalar(u8, name, '/') == null and
+            std.mem.findScalar(u8, name, '\\') == null;
+    }
+
+    test "boundary scanner accepts std and siblings" {
+        try std.testing.expectEqual(@as(?Violation, null), firstViolation(
+            \\const std = @import("std");
+            \\const log = @import("log.zig");
+            \\const options = @import("build_options");
+        ));
+    }
+
+    test "boundary scanner rejects parent paths and foreign packages" {
+        const up = firstViolation("const x = @import(\"../fx/src/main.zig\");").?;
+        try std.testing.expectEqualStrings("../fx/src/main.zig", up.import);
+        const foreign = firstViolation("const z = @import(\"zero\");").?;
+        try std.testing.expectEqualStrings("zero", foreign.import);
+        const unterminated = firstViolation("@import(\"std").?;
+        try std.testing.expectEqualStrings("std", unterminated.import);
+    }
+
+    test "every file under src stays inside the boundary" {
+        const io = std.testing.io;
+        const gpa = std.testing.allocator;
+        var dir = try std.Io.Dir.cwd().openDir(io, build_options.src_dir, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        var files: usize = 0;
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
+            const source = try dir.readFileAlloc(io, entry.name, gpa, .limited(4 << 20));
+            defer gpa.free(source);
+            if (firstViolation(source)) |violation| {
+                std.debug.print("{s} imports \"{s}\"\n", .{ entry.name, violation.import });
+                return error.BoundaryViolation;
+            }
+            files += 1;
+        }
+        try std.testing.expect(files >= 2);
+    }
+};
+
+test {
+    _ = boundary_tests;
+}
+
+const api_tests = struct {
+    const api = @import("api.zig");
+
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const Recorder = struct {
+        kinds: std.ArrayList(api.DiagnosticKind) = .empty,
+        mutex: std.Io.Mutex = .init,
+
+        fn sink(r: *Recorder) api.Diagnostics {
+            return .{ .context = r, .emit = emit };
+        }
+
+        fn emit(context: ?*anyopaque, event: api.Diagnostic) void {
+            const r: *Recorder = @ptrCast(@alignCast(context.?));
+            r.mutex.lockUncancelable(io);
+            defer r.mutex.unlock(io);
+            r.kinds.append(gpa, event.kind) catch {};
+        }
+
+        fn count(r: *Recorder, kind: api.DiagnosticKind) usize {
+            var n: usize = 0;
+            for (r.kinds.items) |k| {
+                if (k == kind) n += 1;
+            }
+            return n;
+        }
+    };
+
+    const Fixture = struct {
+        tmp: testing.TmpDir,
+        root: []u8,
+        recorder: Recorder = .{},
+        manager: *api.Manager,
+
+        fn init(f: *Fixture) !void {
+            return f.initWith(1 << 20);
+        }
+
+        fn initWith(f: *Fixture, index_compact_bytes: u64) !void {
+            f.tmp = testing.tmpDir(.{ .iterate = true });
+            const base = try f.tmp.dir.realPathFileAlloc(io, ".", gpa);
+            defer gpa.free(base);
+            f.root = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+            f.recorder = .{};
+            f.manager = try api.Manager.init(gpa, io, .{
+                .root = f.root,
+                .diagnostics = f.recorder.sink(),
+                .lock_wait_ms = 50,
+                .index_compact_bytes = index_compact_bytes,
+            });
+        }
+
+        fn deinit(f: *Fixture) void {
+            f.manager.deinit();
+            f.recorder.kinds.deinit(gpa);
+            gpa.free(f.root);
+            f.tmp.cleanup();
+        }
+
+        fn dir(f: *Fixture) !std.Io.Dir {
+            return std.Io.Dir.cwd().openDir(io, f.root, .{});
+        }
+    };
+
+    const piece: api.Event = .{ .item = .{ .type = "assistant", .data = "{\"text\":\"hi\"}" } };
+
+    fn nextMillisecond() !void {
+        const start = std.Io.Timestamp.now(io, .real).toMilliseconds();
+        while (std.Io.Timestamp.now(io, .real).toMilliseconds() == start) try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    fn listIds(m: *api.Manager, filter: api.Filter) ![][]const u8 {
+        var page = try m.list(gpa, filter, null, 100);
+        defer page.deinit();
+        const ids = try gpa.alloc([]const u8, page.items.len);
+        for (page.items, ids) |item, *id| id.* = try gpa.dupe(u8, item.id);
+        return ids;
+    }
+
+    fn expectListedExactly(items: anytype, expected: []const []const u8) !void {
+        try testing.expectEqual(expected.len, items.len);
+        for (expected, 0..) |id, i| try testing.expectEqualStrings(id, items[i].id);
+    }
+
+    fn expectListedSet(items: anytype, expected: []const []const u8) !void {
+        try testing.expectEqual(expected.len, items.len);
+        for (expected) |id| {
+            var seen: usize = 0;
+            for (items) |item| if (std.mem.eql(u8, item.id, id)) {
+                seen += 1;
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
+    }
+
+    fn expectIdSet(ids: []const []const u8, expected: []const []const u8) !void {
+        try testing.expectEqual(expected.len, ids.len);
+        for (expected) |id| {
+            var seen: usize = 0;
+            for (ids) |listed| if (std.mem.eql(u8, listed, id)) {
+                seen += 1;
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
+    }
+
+    fn freeIds(ids: [][]const u8) void {
+        for (ids) |id| gpa.free(id);
+        gpa.free(ids);
+    }
+
+    test "init touches nothing on disk" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try testing.expectError(error.FileNotFound, f.dir());
+        const s = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{.{ .set = .{ .key = .title, .value = "\"draft\"" } }});
+        s.release();
+        try testing.expectError(error.FileNotFound, f.dir());
+        const t = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
+        defer t.release();
+        _ = try t.append(&.{ .turn_started, piece, .turn_committed });
+        var root = try f.dir();
+        root.close(io);
+    }
+
+    test "reads before any session create nothing on disk" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var page = try f.manager.list(gpa, .all, null, 10);
+        try testing.expectEqual(@as(usize, 0), page.items.len);
+        page.deinit();
+        try testing.expectError(error.NotFound, f.manager.read(gpa, "AAAAAAAAAAAA", .start, .forward, 10));
+        try testing.expectError(error.NotFound, f.manager.getBlob(gpa, "AAAAAAAAAAAA", &@as([64]u8, @splat('0'))));
+        try testing.expectError(error.NotFound, f.manager.openResume(.{ .target = .last, .workspace = "/w", .host = .acp }));
+        try testing.expectError(error.NotFound, f.manager.verify("AAAAAAAAAAAA"));
+        try testing.expectError(error.NotFound, f.manager.delete("AAAAAAAAAAAA"));
+        try testing.expectError(error.FileNotFound, f.dir());
+        const s = try f.manager.openNew(.{ .workspace = "/w", .host = .acp });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+        var listed = try f.manager.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
+    }
+
+    test "a read-only session folder fails with AccessDenied, not Io (D29)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const s = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+        var root = try f.dir();
+        defer root.close(io);
+        var folder = try root.openDir(io, id, .{});
+        defer folder.close(io);
+        try folder.setFilePermissions(io, "log.jsonl", .fromMode(0o400), .{});
+        defer folder.setFilePermissions(io, "log.jsonl", .fromMode(0o600), .{}) catch {};
+        try testing.expectError(error.AccessDenied, f.manager.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app }));
+    }
+
+    test "a session's whole life through the API" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{.{ .set = .{ .key = .title, .value = "\"first\"" } }});
+        _ = try s.append(&.{ .turn_started, piece });
+        const hash = try s.putBlob("big tool output");
+        const refs = [_][]const u8{&hash};
+        _ = try s.append(&.{ .{ .item = .{ .type = "tool_result", .data = "{\"tool\":1}", .blobs = &refs } }, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+
+        {
+            var page = try m.list(gpa, .{ .workspace = "/w" }, null, 10);
+            defer page.deinit();
+            try testing.expectEqual(@as(usize, 1), page.items.len);
+            try testing.expectEqualStrings(s.id(), page.items[0].id);
+            try testing.expectEqualStrings("\"first\"", page.items[0].title.?);
+        }
+        s.release();
+        {
+            var page = try m.list(gpa, .all, null, 10);
+            defer page.deinit();
+            try testing.expectEqual(@as(usize, 1), page.items.len);
+            try testing.expectEqualStrings(id, page.items[0].id);
+            try testing.expectEqual(@as(u64, 1), page.items[0].turns);
+        }
+
+        var back = try m.read(gpa, id, .end, .backward, 2);
+        defer back.deinit();
+        try testing.expectEqual(api.Kind.closed, back.entries[0].kind.?);
+        try testing.expectEqual(api.Kind.turn_committed, back.entries[1].kind.?);
+        const bytes = try m.getBlob(gpa, id, &hash);
+        defer gpa.free(bytes);
+        try testing.expectEqualStrings("big tool output", bytes);
+
+        const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .ask });
+        var state = try r.state(gpa);
+        defer state.deinit(gpa);
+        try testing.expectEqual(@as(u64, 1), state.committed);
+        try testing.expect(state.clean_exit);
+        r.release();
+        const verified = try m.verify(id);
+        try testing.expectEqual(@as(?u64, null), verified.damaged_at);
+        try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
+    }
+
+    test "sessions tied on their update time resolve as the list sorts them (D11)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        for ([_][]const u8{ "1786460757753-tie-f", "1786460757753-tie-c", "1786460757753-tie-e", "1786460757753-tie-a", "1786460757753-tie-d", "1786460757753-tie-b" }) |id| {
+            const s = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            _ = try s.appendAt(&.{ .turn_started, .turn_committed }, 2000);
+            try s.publishImport();
+            s.release();
+        }
+        const ids = try listIds(m, .all);
+        defer freeIds(ids);
+        try testing.expectEqual(@as(usize, 6), ids.len);
+        try testing.expectEqualStrings("1786460757753-tie-a", ids[0]);
+        var cursor: ?ListCursor = null;
+        var paged: usize = 0;
+        while (true) {
+            var page = try m.list(gpa, .all, cursor, 2);
+            defer page.deinit();
+            for (page.items) |item| {
+                try testing.expectEqualStrings(ids[paged], item.id);
+                paged += 1;
+            }
+            cursor = page.next orelse break;
+        }
+        try testing.expectEqual(ids.len, paged);
+        const last = try m.openResume(.{ .target = .last, .workspace = "/w", .host = .ask });
+        defer last.release();
+        try testing.expectEqualStrings(ids[0], last.id());
+    }
+
+    test "-c and --resume last stay distinct (D11)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const a = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try a.append(&.{ .turn_started, .turn_committed });
+        const a_id = try gpa.dupe(u8, a.id());
+        defer gpa.free(a_id);
+        a.release();
+        try nextMillisecond();
+        const b = try m.openNew(.{ .workspace = "/w", .host = .ask });
+        _ = try b.append(&.{ .turn_started, .turn_committed });
+        const b_id = try gpa.dupe(u8, b.id());
+        defer gpa.free(b_id);
+        b.release();
+        const other = try m.openNew(.{ .workspace = "/elsewhere", .host = .app });
+        _ = try other.append(&.{ .turn_started, .turn_committed });
+        other.release();
+
+        (try m.openResume(.{ .target = .{ .id = a_id }, .workspace = "/w", .host = .app })).release();
+        (try m.openResume(.{ .target = .{ .id = b_id }, .workspace = "/w", .host = .ask })).release();
+        (try m.openResume(.{ .target = .{ .id = b_id }, .workspace = "/w", .host = .acp })).release();
+
+        {
+            const last = try m.openResume(.{ .target = .last, .workspace = "/w", .host = .ask });
+            defer last.release();
+            try testing.expectEqualStrings(b_id, last.id());
+        }
+        {
+            const c = try m.openResume(.{ .target = .{ .last_opened = .app }, .workspace = "/w", .host = .app });
+            defer c.release();
+            try testing.expectEqualStrings(a_id, c.id());
+        }
+        try testing.expectError(error.NotFound, m.openResume(.{ .target = .{ .last_opened = .sdk }, .workspace = "/w", .host = .sdk }));
+        try testing.expectError(error.NotFound, m.openResume(.{ .target = .last, .workspace = "/nowhere", .host = .app }));
+    }
+
+    test "opening another host's newer session without a turn leaves -c on the session the app worked in (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const app = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try app.append(&.{ .turn_started, piece, .turn_committed });
+        const app_id = try gpa.dupe(u8, app.id());
+        defer gpa.free(app_id);
+        app.release();
+        try nextMillisecond();
+        const ask = try m.openNew(.{ .workspace = "/w", .host = .ask });
+        _ = try ask.append(&.{ .turn_started, piece, .turn_committed });
+        const ask_id = try gpa.dupe(u8, ask.id());
+        defer gpa.free(ask_id);
+        ask.release();
+
+        (try m.openResume(.{ .target = .{ .id = ask_id }, .workspace = "/w", .host = .app })).release();
+        const kept = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(kept);
+        try testing.expectEqualStrings(app_id, kept);
+
+        {
+            const r = try m.openResume(.{ .target = .{ .id = ask_id }, .workspace = "/w", .host = .app });
+            defer r.release();
+            _ = try r.append(&.{ .turn_started, piece, .turn_committed });
+        }
+        const moved = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(moved);
+        try testing.expectEqualStrings(ask_id, moved);
+    }
+
+    fn indexLines(f: *Fixture) !usize {
+        var dir = try f.dir();
+        defer dir.close(io);
+        const bytes = try dir.readFileAlloc(io, "index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        return std.mem.count(u8, bytes, "\n");
+    }
+
+    test "-c follows a later turn in a window that dies before the close, while another window worked in between (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const a = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try a.append(&.{ .turn_started, piece, .turn_committed });
+        const a_id = try gpa.dupe(u8, a.id());
+        defer gpa.free(a_id);
+        try nextMillisecond();
+        const b = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try b.append(&.{ .turn_started, piece, .turn_committed });
+        b.release();
+        try nextMillisecond();
+        _ = try a.append(&.{ .turn_started, piece });
+        a.inner.abandon();
+        const continued = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(continued);
+        try testing.expectEqualStrings(a_id, continued);
+    }
+
+    test "a long turn writes the index at its start and its end, and at nothing else (D104, D107, R3.7)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        for (0..3) |_| {
+            const before = try indexLines(&f);
+            _ = try s.append(&.{ .turn_started, piece });
+            for (0..50) |_| _ = try s.append(&.{piece});
+            _ = try s.append(&.{.turn_committed});
+            try testing.expectEqual(before + 2, try indexLines(&f));
+        }
+    }
+
+    test "an import handle that works after its publish credits its host, though the import itself does not (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = "1786460757753-worked";
+        const s = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+        defer s.release();
+        _ = try s.appendAt(&.{ .turn_started, piece, .turn_committed }, 2000);
+        try s.publishImport();
+        try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const continued = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(continued);
+        try testing.expectEqualStrings(id, continued);
+    }
+
+    test "closing an import with an open turn credits no host, and a host's own close of its turn does (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const imported = "1786460757753-open-turn";
+        const s = try m.openImport(.{ .id = imported, .workspace = "/w", .host = .app, .created_ms = 1000 });
+        _ = try s.appendAt(&.{ .turn_started, piece }, 2000);
+        try s.publishImport();
+        s.release();
+        try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
+        var peeked = try m.peek(gpa, imported);
+        defer peeked.deinit(gpa);
+        try testing.expectEqual(@as(?u64, null), peeked.state.open_turn);
+
+        const own = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try own.append(&.{ .turn_started, piece });
+        const own_id = try gpa.dupe(u8, own.id());
+        defer gpa.free(own_id);
+        own.release();
+        const continued = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(continued);
+        try testing.expectEqualStrings(own_id, continued);
+    }
+
+    test "-c finds a session the app worked in when fx dies before the close (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .ask });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+
+        const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
+        _ = try r.append(&.{ .turn_started, piece });
+        r.inner.abandon();
+        const continued = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(continued);
+        try testing.expectEqualStrings(id, continued);
+    }
+
+    test "a resume from another workspace lists the session there at once, and keeps -c (D42)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .acp });
+        _ = try s.append(&.{ .turn_started, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+
+        const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/x", .host = .app });
+        try expectListedIn(m, "/x", id);
+        try expectListedIn(m, "/w", null);
+        r.release();
+        try expectListedIn(m, "/x", id);
+        const acp = try m.openResume(.{ .target = .{ .last_opened = .acp }, .workspace = "/x", .host = .acp });
+        try testing.expectEqualStrings(id, acp.id());
+        acp.release();
+        try testing.expectError(error.NotFound, m.openResume(.{ .target = .{ .last_opened = .app }, .workspace = "/x", .host = .app }));
+        {
+            const worked = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/x", .host = .app });
+            defer worked.release();
+            _ = try worked.append(&.{ .turn_started, .turn_committed });
+        }
+        const c = try m.openResume(.{ .target = .{ .last_opened = .app }, .workspace = "/x", .host = .app });
+        try testing.expectEqualStrings(id, c.id());
+        c.release();
+    }
+
+    test "a session ran only in its workspace until it is resumed from another" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, .turn_committed });
+        try testing.expect(try s.ranOnlyIn(gpa, "/w"));
+        try testing.expect(!try s.ranOnlyIn(gpa, "/x"));
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+        const same = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
+        try testing.expect(try same.ranOnlyIn(gpa, "/w"));
+        same.release();
+        const moved = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/x", .host = .app });
+        try testing.expect(!try moved.ranOnlyIn(gpa, "/x"));
+        try testing.expect(!try moved.ranOnlyIn(gpa, "/w"));
+        moved.release();
+        const back = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
+        try testing.expect(!try back.ranOnlyIn(gpa, "/w"));
+        back.release();
+    }
+
+    test "lastOpened names the app's session from the index, and isBusy sees its writer" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+
+        const found = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(found);
+        try testing.expectEqualStrings(id, found);
+        try testing.expect(try m.lastOpened(gpa, "/elsewhere", .app) == null);
+        try testing.expect(try m.lastOpened(gpa, "/w", .sdk) == null);
+
+        try testing.expect(!try m.isBusy(id));
+        const open = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
+        try testing.expect(try m.isBusy(id));
+        open.release();
+        try testing.expect(!try m.isBusy(id));
+    }
+
+    fn expectListedIn(m: *api.Manager, workspace: []const u8, want: ?[]const u8) !void {
+        var page = try m.list(gpa, .{ .workspace = workspace }, null, 10);
+        defer page.deinit();
+        if (want) |expected| {
+            try testing.expectEqual(@as(usize, 1), page.items.len);
+            try testing.expectEqualStrings(expected, page.items[0].id);
+        } else {
+            try testing.expectEqual(@as(usize, 0), page.items.len);
+        }
+    }
+
+    test "fork, children, delete: listing and ids" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const p = try m.openNew(.{ .workspace = "/w", .host = .app });
+        var released = false;
+        defer if (!released) p.release();
+        _ = try p.append(&.{ .turn_started, piece, .turn_committed });
+        const p_id = try gpa.dupe(u8, p.id());
+        defer gpa.free(p_id);
+        const c = try m.openNew(.{ .workspace = "/w", .host = .child, .role = .child, .parent = p_id });
+        _ = try p.append(&.{ .turn_started, .{ .child_spawned = .{ .child = c.id(), .work_id = "w" } } });
+        _ = try c.append(&.{ .turn_started, .turn_committed });
+        _ = try p.append(&.{ .{ .child_finished = .{ .child = c.id(), .work_id = "w", .outcome = .ok } }, .turn_committed });
+        const c_id = try gpa.dupe(u8, c.id());
+        defer gpa.free(c_id);
+        c.release();
+
+        const fork = try m.openFork(.{ .source = p_id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, fork.id());
+        defer gpa.free(fork_id);
+        fork.release();
+
+        const ids = try listIds(m, .all);
+        defer freeIds(ids);
+        try expectIdSet(ids, &.{ p_id, fork_id });
+        for (ids) |id| try testing.expect(!std.mem.eql(u8, id, c_id));
+
+        try testing.expectError(error.Busy, m.delete(p_id));
+        p.release();
+        released = true;
+        try m.delete(p_id);
+        try testing.expectError(error.NotFound, m.read(gpa, c_id, .start, .forward, 1));
+        const after = try listIds(m, .all);
+        defer freeIds(after);
+        try testing.expectEqual(@as(usize, 1), after.len);
+        try testing.expectEqualStrings(fork_id, after[0]);
+        try testing.expectError(error.Exists, m.openImport(.{ .id = p_id, .workspace = "/w", .host = .app, .created_ms = 1 }));
+        try testing.expectError(error.NotFound, m.delete(p_id));
+    }
+
+    test "a child opens under the id its parent recorded, until its first turn creates the log (D34)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const p = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer p.release();
+        const child_id = "1786460757753-child";
+        _ = try p.append(&.{ .turn_started, .{ .child_spawned = .{ .child = child_id, .work_id = "w1" } } });
+
+        const lost = try m.openNew(.{ .workspace = "/w", .host = .child, .role = .child, .parent = p.id(), .id = child_id });
+        try testing.expectEqualStrings(child_id, lost.id());
+        lost.release();
+        try testing.expectError(error.NotFound, m.read(gpa, child_id, .start, .forward, 1));
+
+        const c = try m.openNew(.{ .workspace = "/w", .host = .child, .role = .child, .parent = p.id(), .id = child_id });
+        _ = try c.append(&.{ .turn_started, piece, .turn_committed });
+        c.release();
+        var page = try m.read(gpa, child_id, .start, .forward, 1);
+        defer page.deinit();
+        try testing.expectEqual(api.Kind.session_created, page.entries[0].kind.?);
+        try testing.expectError(error.ChildSession, m.openResume(.{ .target = .{ .id = child_id }, .workspace = "/w", .host = .child }));
+        const again = try m.openResume(.{ .target = .{ .id = child_id }, .workspace = "/w", .host = .child, .parent = p.id() });
+        again.release();
+    }
+
+    test "only a child takes an id, it must be valid, and a taken id never replaces a session (D34)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        try testing.expectError(error.InvalidArgument, m.openNew(.{ .workspace = "/w", .host = .app, .id = "1786460757753-root" }));
+        const p = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer p.release();
+        _ = try p.append(&.{ .turn_started, piece, .turn_committed });
+        try testing.expectError(error.InvalidArgument, m.openNew(.{ .workspace = "/w", .host = .child, .role = .child, .parent = p.id(), .id = "../escape" }));
+
+        const first = try m.openNew(.{ .workspace = "/w", .host = .child, .role = .child, .parent = p.id(), .id = "1786460757753-taken" });
+        _ = try first.append(&.{ .turn_started, piece, .turn_committed });
+        first.release();
+        var before = try m.read(gpa, "1786460757753-taken", .start, .forward, 100);
+        defer before.deinit();
+
+        const second = try m.openNew(.{ .workspace = "/w", .host = .child, .role = .child, .parent = p.id(), .id = "1786460757753-taken" });
+        defer second.release();
+        try testing.expectError(error.Io, second.append(&.{ .turn_started, piece, .turn_committed }));
+        var after = try m.read(gpa, "1786460757753-taken", .start, .forward, 100);
+        defer after.deinit();
+        try testing.expectEqual(before.entries.len, after.entries.len);
+        for (before.entries, after.entries) |b, a| {
+            try testing.expectEqual(b.seq, a.seq);
+            try testing.expectEqual(b.kind, a.kind);
+            try testing.expectEqual(b.ts_ms, a.ts_ms);
+        }
+    }
+
+    test "peek reads a session without its lock and repairs nothing (D37)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        try testing.expectError(error.NotFound, m.peek(gpa, "1786460757753-none"));
+        try testing.expectError(error.InvalidArgument, m.peek(gpa, "../escape"));
+
+        const p = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try p.append(&.{ .turn_started, piece, .turn_committed, .{ .set = .{ .key = .title, .value = "\"T\"" } } });
+        const p_id = try gpa.dupe(u8, p.id());
+        defer gpa.free(p_id);
+        {
+            var peeked = try m.peek(gpa, p_id);
+            defer peeked.deinit(gpa);
+            try testing.expectEqual(api.Role.root, peeked.role);
+            try testing.expectEqualStrings("/w", peeked.workspace);
+            try testing.expectEqual(@as(u64, 1), peeked.state.last_turn);
+            try testing.expectEqualStrings("\"T\"", peeked.state.title.?);
+            try testing.expect(peeked.state.created_ms > 0);
+        }
+        const c = try m.openNew(.{ .workspace = "/w", .host = .child, .role = .child, .parent = p_id, .id = "1786460757753-peek-kid" });
+        _ = try p.append(&.{.{ .child_spawned = .{ .child = c.id(), .work_id = "w" } }});
+        _ = try c.append(&.{ .turn_started, .turn_committed });
+        c.release();
+        p.release();
+
+        {
+            var peeked = try m.peek(gpa, "1786460757753-peek-kid");
+            defer peeked.deinit(gpa);
+            try testing.expectEqual(api.Role.child, peeked.role);
+            try testing.expectEqualStrings(p_id, peeked.parent.?);
+        }
+
+        var root = try f.dir();
+        defer root.close(io);
+        const log_path = try std.Io.Dir.path.join(gpa, &.{ p_id, "log.jsonl" });
+        defer gpa.free(log_path);
+        var torn_len: u64 = 0;
+        {
+            var log = try root.openFile(io, log_path, .{ .mode = .read_write });
+            defer log.close(io);
+            try log.writePositionalAll(io, "{\"v\":1,\"seq", try log.length(io));
+            torn_len = try log.length(io);
+        }
+        var peeked = try m.peek(gpa, p_id);
+        defer peeked.deinit(gpa);
+        try testing.expectEqual(@as(u64, 1), peeked.state.last_turn);
+        const after = try root.statFile(io, log_path, .{});
+        try testing.expectEqual(torn_len, after.size);
+    }
+
+    test "import keeps the v1 id and the original times" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openImport(.{ .id = "1786460757753-v1", .workspace = "/w", .host = .app, .created_ms = 1000 });
+        try testing.expectError(error.InvalidArgument, s.append(&.{.turn_started}));
+        _ = try s.appendAt(&.{ .turn_started, piece, .turn_committed }, 2000);
+        _ = try s.appendAt(&.{ .turn_started, .{ .turn_interrupted = .crash } }, 3000);
+        try testing.expectError(error.NotFound, m.env.s.stat(m.env.root, "1786460757753-v1"));
+        try s.publishImport();
+        s.release();
+        var page = try m.read(gpa, "1786460757753-v1", .start, .forward, 10);
+        defer page.deinit();
+        try testing.expectEqual(@as(u64, 1000), page.entries[0].ts_ms);
+        try testing.expectEqual(@as(u64, 2000), page.entries[1].ts_ms);
+        try testing.expectEqual(@as(u64, 3000), page.entries[5].ts_ms);
+        try testing.expectError(error.Exists, m.openImport(.{ .id = "1786460757753-v1", .workspace = "/w", .host = .app, .created_ms = 1 }));
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings("1786460757753-v1", listed.items[0].id);
+        try testing.expectEqual(@as(u64, 1000), listed.items[0].created_ms);
+        try testing.expectEqual(@as(u64, 3000), listed.items[0].updated_ms);
+    }
+
+    test "an import stages its blobs, publishes once, and leaves nothing visible when abandoned (D59)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = "1786460757753-staged";
+        {
+            const s = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            _ = try s.putBlob("a side file from the abandoned try");
+            _ = try s.appendAt(&.{ .turn_started, piece, .turn_committed }, 2000);
+            s.release();
+        }
+        try testing.expectError(error.NotFound, m.env.s.stat(m.env.root, id));
+        {
+            const s = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            const hash = try s.putBlob("a v1 side file");
+            const refs = [_][]const u8{&hash};
+            _ = try s.appendAt(&.{ .turn_started, piece, .{ .item = .{ .type = "tool_result", .data = "{\"tool\":1}", .blobs = &refs } }, .turn_committed }, 2000);
+            const missing = [_][]const u8{&schema.blobHash("never stored")};
+            try testing.expectError(error.InvalidTransition, s.appendAt(&.{ .turn_started, .{ .item = .{ .type = "tool_result", .data = "{}", .blobs = &missing } } }, 3000));
+            try testing.expectError(error.NotFound, m.env.s.stat(m.env.root, id));
+            try s.publishImport();
+            _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+            const body = try m.getBlob(gpa, id, &hash);
+            defer gpa.free(body);
+            try testing.expectEqualStrings("a v1 side file", body);
+        }
+        var page = try m.read(gpa, id, .start, .forward, 20);
+        defer page.deinit();
+        var headers: usize = 0;
+        var turns: usize = 0;
+        for (page.entries) |entry| if (entry.body) |body| switch (body) {
+            .session_created => headers += 1,
+            .turn_committed => turns += 1,
+            else => {},
+        };
+        try testing.expectEqual(@as(usize, 1), headers);
+        try testing.expectEqual(@as(usize, 2), turns);
+        const resumed = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
+        defer resumed.release();
+    }
+
+    test "discardImport removes an abandoned import's staging and nothing published (D59, D61)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        try m.discardImport("1786460757753-none");
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, f.root, .{}));
+        try testing.expectError(error.InvalidArgument, m.discardImport("../x"));
+
+        const id = "1786460757753-gone";
+        {
+            const s = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            _ = try s.putBlob("staged before a crash");
+            s.release();
+        }
+        const tmp = try m.env.s.openDir(m.env.root, ".tmp");
+        defer m.env.s.closeDir(tmp);
+        _ = try m.env.s.stat(tmp, id);
+        try m.discardImport(id);
+        try testing.expectError(error.NotFound, m.env.s.stat(tmp, id));
+        try m.discardImport(id);
+
+        const child = "1786460757753-orphan";
+        {
+            const s = try m.openImport(.{ .id = child, .workspace = "/w", .host = .app, .role = .child, .parent = "1786460757753-root", .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, piece, .turn_committed }, 2000);
+            try s.publishImport();
+        }
+        try m.discardImport(child);
+        var page = try m.read(gpa, child, .start, .forward, 10);
+        defer page.deinit();
+        try testing.expect(page.entries.len >= 4);
+    }
+
+    test "v1_source is a JSON setting kept by the fold and snapshots (D60)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = "1786460757753-source";
+        const value = "{\"fingerprint\":\"ab\"}";
+        {
+            const s = try m.openImport(.{ .id = id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
+            defer s.release();
+            try testing.expectError(error.InvalidArgument, s.appendAt(&.{.{ .set = .{ .key = .v1_source, .value = "not json" } }}, 1500));
+            _ = try s.appendAt(&.{ .turn_started, piece, .turn_committed, .{ .set = .{ .key = .v1_source, .value = value } } }, 2000);
+            try s.publishImport();
+        }
+        var peeked = try m.peek(gpa, id);
+        defer peeked.deinit(gpa);
+        try testing.expectEqualStrings(value, peeked.state.v1_source.?);
+        const resumed = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .ask });
+        defer resumed.release();
+        var st = try resumed.state(gpa);
+        defer st.deinit(gpa);
+        try testing.expectEqualStrings(value, st.v1_source.?);
+    }
+
+    fn newestTs(m: *api.Manager, id: []const u8) !u64 {
+        var page = try m.read(gpa, id, .end, .backward, 1);
+        defer page.deinit();
+        return page.entries[0].ts_ms;
+    }
+
+    test "state carries the created and updated times, and the list agrees (D20)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        {
+            var st = try s.state(gpa);
+            defer st.deinit(gpa);
+            try testing.expectEqual(@as(u64, 0), st.created_ms);
+            try testing.expectEqual(@as(u64, 0), st.updated_ms);
+        }
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var first = try s.state(gpa);
+        defer first.deinit(gpa);
+        try testing.expect(first.created_ms > 0);
+        try testing.expectEqual(try newestTs(m, id), first.updated_ms);
+        s.release();
+
+        const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
+        var st = try r.state(gpa);
+        defer st.deinit(gpa);
+        try testing.expectEqual(first.created_ms, st.created_ms);
+        try testing.expectEqual(first.updated_ms, st.updated_ms);
+        r.release();
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
+        try testing.expectEqual(first.created_ms, listed.items[0].created_ms);
+        try testing.expectEqual(first.updated_ms, listed.items[0].updated_ms);
+
+        const fk = try m.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
+        defer fk.release();
+        var forked = try fk.state(gpa);
+        defer forked.deinit(gpa);
+        try testing.expect(forked.created_ms >= st.updated_ms);
+        try testing.expectEqual(forked.created_ms, forked.updated_ms);
+    }
+
+    test "a turn's end writes the index at once, and an open handle leaves it right (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try nextMillisecond();
+        _ = try s.append(&.{piece});
+        try nextMillisecond();
+        _ = try s.append(&.{.turn_committed});
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(s.id(), listed.items[0].id);
+        try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
+        try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
+    }
+
+    test "a cancelled turn writes the index at once, with its time and count (D104, D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try nextMillisecond();
+        const before = try newestTs(m, s.id());
+        _ = try s.append(&.{.{ .turn_interrupted = .cancel }});
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(s.id(), listed.items[0].id);
+        try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
+        try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
+        try testing.expect(listed.items[0].updated_ms > before);
+    }
+
+    test "a clean close writes the log's own stamp, and the first listing after it writes nothing (D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        const newest = try newestTs(m, id);
+        s.release();
+
+        var dir = try f.dir();
+        defer dir.close(io);
+        const before = try dir.readFileAlloc(io, "index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(before);
+        const last_put = std.mem.findLast(u8, before, "{\"op\":\"put\"").?;
+        const line = before[last_put..];
+        try testing.expect(std.mem.find(u8, line, "\"log\":0,") == null);
+        const lines_after_close = std.mem.count(u8, before, "\n");
+
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
+        try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
+        try testing.expectEqual(newest, listed.items[0].updated_ms);
+        try testing.expectEqual(lines_after_close, try indexLines(&f));
+    }
+
+    test "an entry pairs one read of the session with the log that read describes (D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try nextMillisecond();
+        _ = try s.append(&.{piece});
+        try nextMillisecond();
+        _ = try s.append(&.{.turn_committed});
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var snapshot = try s.inner.indexSnapshot(arena.allocator());
+        defer snapshot.state.deinit(arena.allocator());
+        try testing.expectEqual(@as(u64, 1), snapshot.state.committed);
+        try testing.expectEqual(try newestTs(m, s.id()), snapshot.state.updated_ms);
+        try testing.expect(snapshot.log.len > 0);
+    }
+
+    test "turns from two threads keep the entry with the log they describe (D107)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        const Run = struct {
+            fn turns(session: Session) void {
+                for (0..20) |_| _ = session.append(&.{ .turn_started, piece, .turn_committed }) catch {};
+            }
+        };
+        var threads: [2]std.Thread = undefined;
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
+        for (threads) |thread| thread.join();
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var snapshot = try s.inner.indexSnapshot(arena.allocator());
+        defer snapshot.state.deinit(arena.allocator());
+        try testing.expectEqual(@as(u64, 40), snapshot.state.committed);
+        const log_path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", s.id(), "log.jsonl" });
+        defer gpa.free(log_path);
+        const st = try f.tmp.dir.statFile(io, log_path, .{ .follow_symlinks = false });
+        try testing.expectEqual(st.size, snapshot.log.len);
+        try testing.expectEqual(@as(u64, @intCast(st.mtime.toMilliseconds())), snapshot.log.mtime_ms);
+
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var dir = try f.dir();
+        defer dir.close(io);
+        const index_bytes = try dir.readFileAlloc(io, "index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(index_bytes);
+        var lines: usize = 0;
+        var max_turns: u64 = 0;
+        const log_bytes = try f.tmp.dir.readFileAlloc(io, log_path, gpa, .limited(1 << 20));
+        defer gpa.free(log_bytes);
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, index_bytes, at, '\n')) |nl| : (at = nl + 1) {
+            const record = (try catalog_mod.decodeRecord(arena.allocator(), index_bytes[at .. nl + 1])) orelse continue;
+            const put = switch (record) {
+                .put => |summary| summary,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, put.id, id)) continue;
+            try testing.expect(put.log.len <= log_bytes.len);
+            const committed = std.mem.count(u8, log_bytes[0..put.log.len], "\"kind\":\"turn_committed\"");
+            if (committed != put.turns) {
+                std.debug.print("entry disagrees with its log: turns={d} log={d} len={d}\n", .{ put.turns, committed, put.log.len });
+                return error.TestUnexpectedResult;
+            }
+            max_turns = @max(max_turns, put.turns);
+            lines += 1;
+        }
+        try testing.expect(lines > 1);
+        try testing.expectEqual(@as(u64, 40), max_turns);
+
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
+        try testing.expectEqual(@as(u64, 40), listed.items[0].turns);
+    }
+
+    fn holdIndexLockOfTest(m: *api.Manager) !storage.File {
+        const s = m.env.s;
+        const file = s.openFile(m.env.root, "index.lock", .read_write) catch
+            try s.createFile(m.env.root, "index.lock");
+        errdefer s.closeFile(file);
+        if (!try s.tryLock(file)) return error.TestUnexpectedResult;
+        return file;
+    }
+
+    fn releaseIndexLockOfTest(m: *api.Manager, file: storage.File) void {
+        m.env.s.unlock(file);
+        m.env.s.closeFile(file);
+    }
+
+    test "a listing pays the store's lock wait once, however many entries need a write (D107, R2.3)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        m.env.options.lock_wait_ms = 100;
+
+        const first = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try first.append(&.{ .turn_started, piece, .turn_committed });
+        const kept = try gpa.dupe(u8, first.id());
+        defer gpa.free(kept);
+        first.release();
+        var gone: [3][]u8 = undefined;
+        for (&gone) |*id| {
+            const other = try m.openNew(.{ .workspace = "/w", .host = .app });
+            _ = try other.append(&.{ .turn_started, piece, .turn_committed });
+            id.* = try gpa.dupe(u8, other.id());
+            other.release();
+        }
+        defer for (gone) |id| gpa.free(id);
+
+        var dir = try f.dir();
+        defer dir.close(io);
+        const index_path = "index.jsonl";
+        const good = try dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
+        defer gpa.free(good);
+        const damaged = try std.mem.concat(gpa, u8, &.{ good, "{\"op\":\"put\",\"id\":\"unreadable\"}\n" });
+        defer gpa.free(damaged);
+        try dir.writeFile(io, .{ .sub_path = index_path, .data = damaged });
+
+        const lock = try holdIndexLockOfTest(m);
+        var held = true;
+        defer if (held) releaseIndexLockOfTest(m, lock);
+
+        const one = try timeList(m, &.{ kept, gone[0], gone[1], gone[2] }, &.{});
+        for (gone) |id| {
+            const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", id });
+            defer gpa.free(path);
+            try f.tmp.dir.deleteTree(io, path);
+        }
+        const many = try timeList(m, &.{kept}, &.{ gone[0], gone[1], gone[2] });
+        releaseIndexLockOfTest(m, lock);
+        held = false;
+
+        try testing.expect(one >= m.env.options.lock_wait_ms / 2);
+        try testing.expect(many < one + m.env.options.lock_wait_ms / 2);
+    }
+
+    fn timeList(m: *api.Manager, expected: []const []const u8, gone: []const []const u8) !u64 {
+        const started = std.Io.Timestamp.now(io, .awake);
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        const elapsed = lock_wait.elapsedMs(started, std.Io.Timestamp.now(io, .awake));
+        try expectListedSet(page.items, expected);
+        for (page.items) |item| {
+            for (gone) |id| try testing.expect(!std.mem.eql(u8, item.id, id));
+        }
+        return elapsed;
+    }
+
+    test "a converted session with no turn lists at its created time and stamps no host (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const empty = "1786460757753-empty";
+        const s = try m.openImport(.{ .id = empty, .workspace = "/w", .host = .app, .created_ms = 2000 });
+        _ = try s.appendAt(&.{.{ .set = .{ .key = .title, .value = "\"empty\"" } }}, 3000);
+        try s.publishImport();
+        var st = try s.state(gpa);
+        defer st.deinit(gpa);
+        try testing.expectEqual(@as(u64, 2000), st.updated_ms);
+        s.release();
+        for (0..2) |pass| {
+            if (pass == 1) _ = try m.rebuild();
+            var listed = try m.list(gpa, .all, null, 10);
+            defer listed.deinit();
+            try testing.expectEqual(@as(usize, 1), listed.items.len);
+            try testing.expectEqualStrings(empty, listed.items[0].id);
+            try testing.expectEqual(@as(u64, 2000), listed.items[0].updated_ms);
+            try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
+        }
+    }
+
+    test "a close that interrupts a running turn moves the time, and a fork at turn 0 keeps its created time (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, piece });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var running = try s.state(gpa);
+        defer running.deinit(gpa);
+        try nextMillisecond();
+        s.release();
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
+        try testing.expect(listed.items[0].updated_ms > running.updated_ms);
+        try testing.expectEqual(try newestTs(m, id), listed.items[0].updated_ms);
+
+        const fork = try m.openFork(.{ .source = id, .at = .{ .turn = 0 }, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, fork.id());
+        defer gpa.free(fork_id);
+        var forked = try fork.state(gpa);
+        defer forked.deinit(gpa);
+        try testing.expectEqual(forked.created_ms, forked.updated_ms);
+        fork.release();
+        try nextMillisecond();
+        (try m.openResume(.{ .target = .{ .id = fork_id }, .workspace = "/w", .host = .app })).release();
+        var peeked = try m.peek(gpa, fork_id);
+        defer peeked.deinit(gpa);
+        try testing.expectEqual(forked.created_ms, peeked.state.updated_ms);
+    }
+
+    test "opening a session and leaving it without a turn keeps its time, its place in the list, and -c (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const older = "1786460757753-older";
+        const newer = "1786460757753-newer";
+        for ([_]struct { []const u8, u64 }{ .{ older, 2000 }, .{ newer, 5000 } }) |saved| {
+            const s = try m.openImport(.{ .id = saved[0], .workspace = "/w", .host = .app, .created_ms = saved[1] - 500 });
+            _ = try s.appendAt(&.{ .turn_started, piece, .turn_committed }, saved[1]);
+            try s.publishImport();
+            s.release();
+        }
+
+        (try m.openResume(.{ .target = .{ .id = newer }, .workspace = "/w", .host = .app })).release();
+        (try m.openResume(.{ .target = .{ .id = older }, .workspace = "/w", .host = .app })).release();
+        for (0..2) |pass| {
+            if (pass == 1) _ = try m.rebuild();
+            var listed = try m.list(gpa, .all, null, 10);
+            defer listed.deinit();
+            try expectListedExactly(listed.items, &.{ newer, older });
+            try testing.expectEqual(@as(u64, 5000), listed.items[0].updated_ms);
+            try testing.expectEqual(@as(u64, 2000), listed.items[1].updated_ms);
+        }
+        try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
+
+        {
+            const r = try m.openResume(.{ .target = .{ .id = older }, .workspace = "/w", .host = .app });
+            defer r.release();
+            _ = try r.append(&.{ .turn_started, piece, .turn_committed });
+        }
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try expectListedExactly(listed.items, &.{ older, newer });
+        try testing.expect(listed.items[0].updated_ms > 5000);
+        const after_turn = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(after_turn);
+        try testing.expectEqualStrings(older, after_turn);
+    }
+
+    test "hosts end turns as cancel or failed; closed and crash stay the manager's (D21)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const s = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .turn_interrupted = .closed }}));
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .turn_interrupted = .crash }}));
+        _ = try s.append(&.{.{ .turn_interrupted = .failed }});
+        var st = try s.state(gpa);
+        defer st.deinit(gpa);
+        try testing.expectEqual(api.Reason.failed, st.last_interrupted.?.reason);
+    }
+
+    test "child data is small, exact, and never lost; outcomes include cancelled (D22)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const p = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer p.release();
+        _ = try p.append(&.{.turn_started});
+        const c = try m.openNew(.{ .workspace = "/w", .host = .child, .role = .child, .parent = p.id() });
+        defer c.release();
+
+        const big = try gpa.alloc(u8, api.max_child_data_bytes + 1);
+        defer gpa.free(big);
+        @memset(big, 'a');
+        big[0] = '"';
+        big[big.len - 1] = '"';
+        try testing.expectError(error.TooLarge, p.append(&.{.{ .child_spawned = .{ .child = c.id(), .work_id = "w1", .data = big } }}));
+        try testing.expectError(error.InvalidArgument, p.append(&.{.{ .child_spawned = .{ .child = c.id(), .work_id = "w1", .data = " {}" } }}));
+        const data = "{\"name\": \"reviewer\", \"agent\": \"general\"}";
+        _ = try p.append(&.{.{ .child_spawned = .{ .child = c.id(), .work_id = "w1", .data = data } }});
+        try testing.expectError(error.InvalidArgument, p.append(&.{.{ .child_finished = .{ .child = c.id(), .work_id = "w1", .outcome = .lost } }}));
+        try testing.expectError(error.InvalidTransition, p.append(&.{.{ .child_spawned = .{ .child = c.id(), .work_id = "w2" } }}));
+        _ = try p.append(&.{.{ .child_finished = .{ .child = c.id(), .work_id = "w1", .outcome = .cancelled } }});
+
+        var st = try p.state(gpa);
+        defer st.deinit(gpa);
+        try testing.expectEqual(@as(usize, 1), st.children.items.len);
+        const child: api.Child = st.children.items[0];
+        try testing.expectEqualStrings(c.id(), child.id);
+        try testing.expectEqualStrings(data, child.spawn_data.?);
+        try testing.expectEqual(@as(?api.Outcome, .cancelled), child.outcome);
+        try testing.expect(!child.open);
+    }
+
+    test "raw values with surrounding whitespace are refused, so readers get the exact bytes" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const s = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .set = .{ .key = .prefs, .value = "{} " } }}));
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .set = .{ .key = .title, .value = " \"t\"" } }}));
+        _ = try s.append(&.{ .turn_started, .{ .set = .{ .key = .usage, .value = "null" } } });
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .item = .{ .type = "user", .data = "\n{}" } }}));
+    }
+
+    test "a state too large for one snapshot is skipped and reported; the append and resume stand" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const big = try gpa.alloc(u8, 3 << 20);
+        defer gpa.free(big);
+        @memset(big, 'a');
+        big[0] = '"';
+        big[big.len - 1] = '"';
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, .{ .set = .{ .key = .prefs, .value = big } } });
+        _ = try s.append(&.{.{ .set = .{ .key = .usage, .value = big } }});
+        _ = try s.append(&.{ .{ .compacted = "{}" }, .turn_committed });
+        try testing.expect(f.recorder.count(.snapshot_skipped) >= 1);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+
+        const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
+        defer r.release();
+        var st = try r.state(gpa);
+        defer st.deinit(gpa);
+        try testing.expectEqual(@as(u64, 1), st.committed);
+        try testing.expectEqualStrings(big, st.prefs.?);
+        try testing.expectEqualStrings(big, st.usage.?);
+        const verified = try m.verify(id);
+        try testing.expectEqual(@as(?u64, null), verified.damaged_at);
+        try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
+    }
+
+    test "list self-heals a missing folder and rebuild restores the index, each reported once" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        var ids: [3][]u8 = undefined;
+        for (&ids) |*id| {
+            const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+            _ = try s.append(&.{ .turn_started, .turn_committed });
+            id.* = try gpa.dupe(u8, s.id());
+            s.release();
+        }
+        defer for (ids) |id| gpa.free(id);
+        var root = try f.dir();
+        defer root.close(io);
+
+        try root.deleteTree(io, ids[0]);
+        const healed = try listIds(m, .all);
+        defer freeIds(healed);
+        try testing.expectEqual(@as(usize, 2), healed.len);
+        try testing.expectEqual(@as(usize, 1), f.recorder.count(.index_healed));
+        const again = try listIds(m, .all);
+        defer freeIds(again);
+        try testing.expectEqual(@as(usize, 1), f.recorder.count(.index_healed));
+
+        try root.deleteFile(io, "index.jsonl");
+        try root.createDirPath(io, ".trash/leftover");
+        const empty = try listIds(m, .all);
+        defer freeIds(empty);
+        try testing.expectEqual(@as(usize, 0), empty.len);
+        const rebuilt = try m.rebuild();
+        try testing.expectEqual(@as(u64, 2), rebuilt.sessions);
+        try testing.expectEqual(@as(u64, 1), rebuilt.swept);
+        try testing.expectEqual(@as(usize, 1), f.recorder.count(.rebuild_swept));
+        const restored = try listIds(m, .all);
+        defer freeIds(restored);
+        try testing.expectEqual(@as(usize, 2), restored.len);
+    }
+
+    test "a torn index tail is cut before the next record, and a big index compacts" {
+        var f: Fixture = undefined;
+        try f.initWith(4096);
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+        var root = try f.dir();
+        defer root.close(io);
+        {
+            var index = try root.openFile(io, "index.jsonl", .{ .mode = .read_write });
+            defer index.close(io);
+            const len = try index.length(io);
+            try index.writePositionalAll(io, "{\"op\":\"put\",\"id\":\"tor", len);
+        }
+        for (0..40) |_| (try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app })).release();
+        const ids = try listIds(m, .all);
+        defer freeIds(ids);
+        try testing.expectEqual(@as(usize, 1), ids.len);
+        try testing.expectEqual(@as(usize, 0), f.recorder.count(.index_healed));
+        const st = try root.statFile(io, "index.jsonl", .{});
+        try testing.expect(st.size < 4096);
+    }
+
+    test "an index past its compaction size is rewritten once half its lines are stale, not on every append" {
+        var f: Fixture = undefined;
+        try f.initWith(4096);
+        defer f.deinit();
+        const m = f.manager;
+        var first: ?[]u8 = null;
+        defer if (first) |id| gpa.free(id);
+        for (0..30) |_| {
+            const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+            _ = try s.append(&.{ .turn_started, .turn_committed });
+            if (first == null) first = try gpa.dupe(u8, s.id());
+            s.release();
+        }
+        var root = try f.dir();
+        defer root.close(io);
+        var before = try root.statFile(io, "index.jsonl", .{});
+        var rewrites: usize = 0;
+        var rewritten_size: u64 = std.math.maxInt(u64);
+        var largest_since: u64 = 0;
+        for (0..60) |_| {
+            (try m.openResume(.{ .target = .{ .id = first.? }, .workspace = "/w", .host = .app })).release();
+            const st = try root.statFile(io, "index.jsonl", .{});
+            if (st.inode != before.inode) {
+                rewrites += 1;
+                rewritten_size = @min(rewritten_size, st.size);
+            } else if (rewrites > 0) largest_since = @max(largest_since, st.size);
+            before = st;
+        }
+        try testing.expect(rewrites >= 1 and rewrites <= 8);
+        try testing.expect(largest_since <= 2 * rewritten_size + 1024);
+        const ids = try listIds(m, .all);
+        defer freeIds(ids);
+        try testing.expectEqual(@as(usize, 30), ids.len);
+    }
+
+    test "inputs are checked at the boundary" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        try testing.expectError(error.InvalidArgument, m.openNew(.{ .workspace = "", .host = .app }));
+        try testing.expectError(error.InvalidArgument, m.openNew(.{ .workspace = "/w", .host = .child, .role = .child }));
+        try testing.expectError(error.InvalidArgument, m.openResume(.{ .target = .{ .id = "../etc" }, .workspace = "/w", .host = .app }));
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .item = .{ .type = "assistant", .data = "{not json" } }}));
+        for ([_][]const u8{ "", "Steering", "tool-call", &@as([33]u8, @splat('x')) }) |bad_type| {
+            try testing.expectError(error.InvalidArgument, s.append(&.{.{ .item = .{ .type = bad_type, .data = "{}" } }}));
+        }
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .set = .{ .key = .title, .value = "42" } }}));
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .turn_interrupted = .crash }}));
+        try testing.expectError(error.InvalidArgument, s.append(&.{}));
+        try testing.expectError(error.InvalidArgument, m.getBlob(gpa, s.id(), "nothex"));
+        var page = try m.read(gpa, s.id(), .start, .forward, 10);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 2), page.entries.len);
+    }
+
+    test "item types: stored on the line, returned by read, never interpreted" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        const types = [_][]const u8{ "user", "assistant", "tool_call", "tool_result", "steering", "a_name_fx_adds_later" };
+        _ = try s.append(&.{.turn_started});
+        for (types) |t| _ = try s.append(&.{.{ .item = .{ .type = t, .data = "{}" } }});
+        _ = try s.append(&.{.turn_committed});
+        s.release();
+
+        var page = try m.read(gpa, id, .start, .forward, 100);
+        defer page.deinit();
+        var seen: usize = 0;
+        for (page.entries) |entry| {
+            const body = entry.body orelse continue;
+            if (body != .item) continue;
+            try testing.expectEqualStrings(types[seen], body.item.type);
+            seen += 1;
+        }
+        try testing.expectEqual(types.len, seen);
+
+        var dir = try f.dir();
+        defer dir.close(io);
+        var path: [300]u8 = undefined;
+        const bytes = try dir.readFileAlloc(io, try std.mem.print(&path, "{s}/log.jsonl", .{id}), gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\"kind\":\"item\",\"turn\":1,\"type\":\"steering\""));
+    }
+
+    test "the conversation language is listed, follows changes, survives rebuild and resume" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        _ = try s.append(&.{.{ .set = .{ .key = .language, .value = "\"es\"" } }});
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        try expectListedLanguage(m, "\"es\"");
+
+        _ = try s.append(&.{.{ .set = .{ .key = .language, .value = "\"und-Latn\"" } }});
+        try expectListedLanguage(m, "\"und-Latn\"");
+
+        for ([_][]const u8{ "42", "\"\"", "\"" ++ &@as([25]u8, @splat('x')) ++ "\"" }) |bad| {
+            try testing.expectError(error.InvalidArgument, s.append(&.{.{ .set = .{ .key = .language, .value = bad } }}));
+        }
+        s.release();
+        try expectListedLanguage(m, "\"und-Latn\"");
+
+        _ = try m.rebuild();
+        try expectListedLanguage(m, "\"und-Latn\"");
+
+        const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
+        defer r.release();
+        var st = try r.state(gpa);
+        defer st.deinit(gpa);
+        try testing.expectEqualStrings("\"und-Latn\"", st.language.?);
+    }
+
+    fn expectListedLanguage(m: *api.Manager, want: []const u8) !void {
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(want, page.items[0].language.?);
+    }
+
+    test "Session.read pages the open session exactly like read by id" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        var empty = try s.read(gpa, .end, .backward, 10);
+        try testing.expectEqual(@as(usize, 0), empty.entries.len);
+        empty.deinit();
+        try testing.expectError(error.InvalidArgument, s.read(gpa, .end, .backward, 0));
+
+        for (0..12) |_| _ = try s.append(&.{ .turn_started, piece, piece, .turn_committed });
+        for ([_]api.Direction{ .backward, .forward }) |direction| {
+            var from_open: api.From = if (direction == .backward) .end else .start;
+            var from_id = from_open;
+            var pages: usize = 0;
+            while (true) : (pages += 1) {
+                var a = try s.read(gpa, from_open, direction, 7);
+                defer a.deinit();
+                var b = try m.read(gpa, s.id(), from_id, direction, 7);
+                defer b.deinit();
+                try testing.expectEqual(b.entries.len, a.entries.len);
+                for (a.entries, b.entries) |x, y| {
+                    try testing.expectEqual(y.seq, x.seq);
+                    try testing.expectEqual(y.offset, x.offset);
+                }
+                try testing.expectEqual(b.next == null, a.next == null);
+                from_open = .{ .at = a.next orelse break };
+                from_id = .{ .at = b.next.? };
+            }
+            try testing.expect(pages > 1);
+        }
+    }
+
+    test "Session.read while another thread appends, and after close" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const Writer = struct {
+            fn run(session: api.Session) void {
+                for (0..200) |_| _ = session.append(&.{ .turn_started, piece, .turn_committed }) catch return;
+            }
+        };
+        const writer = try std.Thread.spawn(.{}, Writer.run, .{s});
+        for (0..200) |_| {
+            var page = try s.read(gpa, .end, .backward, 20);
+            defer page.deinit();
+            for (page.entries[1..], page.entries[0 .. page.entries.len - 1]) |older, newer| {
+                try testing.expectEqual(newer.seq - 1, older.seq);
+            }
+        }
+        writer.join();
+        try s.close();
+        try testing.expectError(error.SessionClosed, s.read(gpa, .end, .backward, 10));
+        s.release();
+    }
+
+    test "the index entry reads the workspace from its own state copy while another thread moves it" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const Mover = struct {
+            fn run(session: api.Session, value: []const u8) void {
+                for (0..200) |_| _ = session.append(&.{.{ .set = .{ .key = .workspace, .value = value } }}) catch return;
+            }
+        };
+        const other = try std.Thread.spawn(.{}, Mover.run, .{ s, "\"/b\"" });
+        Mover.run(s, "\"/a\"");
+        other.join();
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        const workspace = listed.items[0].workspace;
+        try testing.expect(std.mem.eql(u8, workspace, "/a") or std.mem.eql(u8, workspace, "/b"));
+    }
+
+    test "a resume sets its own wait for a held session, and none is Busy at once (D38)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const held = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try held.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, held.id());
+        defer gpa.free(id);
+        var released = false;
+        defer if (!released) held.release();
+
+        const Timed = struct {
+            fn busyAfterMs(manager: *api.Manager, session_id: []const u8, wait: ?u64) !i64 {
+                const started = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+                try testing.expectError(error.Busy, manager.openResume(.{ .target = .{ .id = session_id }, .workspace = "/w", .host = .app, .lock_wait_ms = wait }));
+                return std.Io.Timestamp.now(io, .awake).toMilliseconds() - started;
+            }
+        };
+        try testing.expect(try Timed.busyAfterMs(m, id, 400) >= 400);
+        try testing.expect(try Timed.busyAfterMs(m, id, 0) < 400);
+        try testing.expect(try Timed.busyAfterMs(m, id, null) < 400);
+
+        held.release();
+        released = true;
+        const reopened = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app, .lock_wait_ms = 0 });
+        reopened.release();
+    }
+
+    const SlowSleeps = struct {
+        var vtable: std.Io.VTable = undefined;
+        var awake_ns: i96 = 0;
+        var factor: i96 = 1;
+        var sleeps: u64 = 0;
+        const max_sleeps: u64 = 100_000;
+
+        fn wrap(sleep_factor: i96) std.Io {
+            vtable = io.vtable.*;
+            vtable.now = now;
+            vtable.sleep = fakeSleep;
+            factor = sleep_factor;
+            restart();
+            return .{ .userdata = io.userdata, .vtable = &vtable };
+        }
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock == .awake) return .fromNanoseconds(awake_ns);
+            return io.vtable.now(userdata, clock);
+        }
+
+        fn fakeSleep(_: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            switch (timeout) {
+                .duration => |duration| {
+                    sleeps += 1;
+                    if (sleeps > max_sleeps) return error.Canceled;
+                    awake_ns += duration.raw.nanoseconds * factor;
+                },
+                .none, .deadline => return error.Canceled,
+            }
+        }
+
+        fn restart() void {
+            awake_ns = 0;
+            sleeps = 0;
+        }
+
+        fn elapsedMs() i96 {
+            return @divTrunc(awake_ns, std.time.ns_per_ms);
+        }
+    };
+
+    fn expectWaitEndsAtBudget(budget_ms: i96, longest_sleep_ms: i96) !void {
+        const waited_ms = SlowSleeps.elapsedMs();
+        if (waited_ms < budget_ms or waited_ms > budget_ms + longest_sleep_ms) {
+            std.debug.print("waited {d} ms on the monotonic clock for a budget of {d} ms\n", .{ waited_ms, budget_ms });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    test "a resume behind another writer is Busy once its wait is spent on the monotonic clock, though each sleep lasts three times as long (D38)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const held = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
+        defer held.release();
+        _ = try held.append(&.{ .turn_started, piece, .turn_committed });
+
+        const contender = try api.Manager.init(gpa, SlowSleeps.wrap(3), .{ .root = f.root, .lock_wait_ms = 2000 });
+        defer contender.deinit();
+        try testing.expectError(error.Busy, contender.openResume(.{ .target = .{ .id = held.id() }, .workspace = "/w", .host = .app }));
+        try expectWaitEndsAtBudget(2000, 30);
+    }
+
+    test "an index write behind another process's index lock gives up once its wait is spent on the monotonic clock, though each sleep lasts three times as long (D38)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var recorder: Recorder = .{};
+        defer recorder.kinds.deinit(gpa);
+        const writer = try api.Manager.init(gpa, SlowSleeps.wrap(3), .{ .root = f.root, .lock_wait_ms = 2000, .diagnostics = recorder.sink() });
+        defer writer.deinit();
+        const s = try writer.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+
+        var root = try f.dir();
+        defer root.close(io);
+        const other_process = try root.openFile(io, "index.lock", .{ .mode = .read_write });
+        defer other_process.close(io);
+        try testing.expect(try other_process.tryLock(io, .exclusive));
+        defer other_process.unlock(io);
+
+        SlowSleeps.restart();
+        try s.close();
+        try testing.expectEqual(@as(usize, 1), recorder.count(.index_stale));
+        try expectWaitEndsAtBudget(2000, 15);
+    }
+
+    test "a resume behind another writer still gives up when the monotonic clock never moves (D38)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const held = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
+        defer held.release();
+        _ = try held.append(&.{ .turn_started, piece, .turn_committed });
+
+        const contender = try api.Manager.init(gpa, SlowSleeps.wrap(0), .{ .root = f.root, .lock_wait_ms = 2000 });
+        defer contender.deinit();
+        try testing.expectError(error.Busy, contender.openResume(.{ .target = .{ .id = held.id() }, .workspace = "/w", .host = .app }));
+        try testing.expectEqual(@as(u64, 200), SlowSleeps.sleeps);
+    }
+
+    test "a lost or damaged blob damages its session: verify counts it and a recover fork stops before it (D39)" {
+        for ([_]bool{ false, true }) |overwrite| {
+            var f: Fixture = undefined;
+            try f.init();
+            defer f.deinit();
+            const m = f.manager;
+            const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+            _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+            _ = try s.append(&.{.turn_started});
+            const hash = try s.putBlob("the body of a long answer");
+            const refs = [_][]const u8{&hash};
+            _ = try s.append(&.{ .{ .item = .{ .type = "assistant", .data = "{}", .blobs = &refs } }, .turn_committed });
+            _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+            const id = try gpa.dupe(u8, s.id());
+            defer gpa.free(id);
+            s.release();
+            try testing.expectEqual(@as(u64, 0), (try m.verify(id)).bad_blobs);
+
+            var root = try f.dir();
+            defer root.close(io);
+            const path = try gpa.print("{s}/blobs/{s}", .{ id, &hash });
+            defer gpa.free(path);
+            if (overwrite) {
+                try testing.expectError(error.AccessDenied, root.writeFile(io, .{ .sub_path = path, .data = "x" }));
+                try root.deleteFile(io, path);
+                try root.writeFile(io, .{ .sub_path = path, .data = "the body of a long ANSWER" });
+            } else {
+                try root.deleteFile(io, path);
+            }
+
+            const verified = try m.verify(id);
+            try testing.expectEqual(@as(u64, 1), verified.bad_blobs);
+            try testing.expectEqual(@as(?u64, null), verified.damaged_at);
+            try testing.expectError(if (overwrite) error.Corrupt else error.NotFound, m.getBlob(gpa, id, &hash));
+
+            const copy = try m.openFork(.{ .source = id, .at = .last_good, .workspace = "/w", .host = .app });
+            var st = try copy.state(gpa);
+            defer st.deinit(gpa);
+            try testing.expectEqual(@as(u64, 1), st.last_turn);
+            copy.release();
+            try testing.expectError(error.InvalidForkPoint, m.openFork(.{ .source = id, .at = .{ .turn = 3 }, .workspace = "/w", .host = .app }));
+            const early = try m.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
+            early.release();
+        }
+    }
+
+    test "a setting lists blobs outside a turn under the item's rule, and fork, verify and recover follow it (D47)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        const absent = [_][]const u8{&@as([64]u8, @splat('a'))};
+        try testing.expectError(error.InvalidTransition, s.append(&.{.{ .set = .{ .key = .moved_files, .value = "{}", .blobs = &absent } }}));
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const malformed = [_][]const u8{"../x"};
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .set = .{ .key = .moved_files, .value = "{}", .blobs = &malformed } }}));
+        try testing.expectError(error.InvalidTransition, s.append(&.{.{ .set = .{ .key = .moved_files, .value = "{}", .blobs = &absent } }}));
+        const hash = try s.putBlob("a body from the side folder");
+        const refs = [_][]const u8{&hash};
+        const value = try gpa.print("{{\"map\":\"{s}\"}}", .{&hash});
+        defer gpa.free(value);
+        _ = try s.append(&.{.{ .set = .{ .key = .moved_files, .value = value, .blobs = &refs } }});
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+
+        const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
+        var st = try r.state(gpa);
+        defer st.deinit(gpa);
+        try testing.expectEqualStrings(value, st.moved_files.?);
+        r.release();
+        try testing.expectEqual(@as(u64, 0), (try m.verify(id)).bad_blobs);
+        const fork = try m.openFork(.{ .source = id, .at = .{ .turn = 2 }, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, fork.id());
+        defer gpa.free(fork_id);
+        fork.release();
+        const body = try m.getBlob(gpa, fork_id, &hash);
+        defer gpa.free(body);
+        try testing.expectEqualStrings("a body from the side folder", body);
+
+        var root = try f.dir();
+        defer root.close(io);
+        const path = try gpa.print("{s}/blobs/{s}", .{ id, &hash });
+        defer gpa.free(path);
+        try root.deleteFile(io, path);
+        try testing.expectEqual(@as(u64, 1), (try m.verify(id)).bad_blobs);
+        const copy = try m.openFork(.{ .source = id, .at = .last_good, .workspace = "/w", .host = .app });
+        var copied = try copy.state(gpa);
+        defer copied.deinit(gpa);
+        try testing.expectEqual(@as(u64, 1), copied.last_turn);
+        try testing.expectEqual(@as(?[]u8, null), copied.moved_files);
+        copy.release();
+    }
+
+    test "verify checks each blob once, only stats it in exists mode, and ends where a stop asks" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const hash = try s.putBlob("a body from the side folder");
+        const refs = [_][]const u8{&hash};
+        const value = try gpa.print("{{\"map\":\"{s}\"}}", .{&hash});
+        defer gpa.free(value);
+        _ = try s.append(&.{.{ .set = .{ .key = .moved_files, .value = value, .blobs = &refs } }});
+        _ = try s.append(&.{.{ .set = .{ .key = .moved_files, .value = value, .blobs = &refs } }});
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+
+        var root = try f.dir();
+        defer root.close(io);
+        const path = try gpa.print("{s}/blobs/{s}", .{ id, &hash });
+        defer gpa.free(path);
+        try root.deleteFile(io, path);
+        try root.writeFile(io, .{ .sub_path = path, .data = "A body from the side folder" });
+        try testing.expectEqual(@as(u64, 1), (try m.verify(id)).bad_blobs);
+        try testing.expectEqual(@as(u64, 0), (try m.verifyWith(id, .{ .blobs = .exists })).bad_blobs);
+        try root.deleteFile(io, path);
+        try testing.expectEqual(@as(u64, 1), (try m.verifyWith(id, .{ .blobs = .exists })).bad_blobs);
+
+        const Always = struct {
+            fn requested(_: *anyopaque) bool {
+                return true;
+            }
+        };
+        var context: u8 = 0;
+        const stopped = try m.verifyWith(id, .{ .stop = .{ .context = &context, .requested = Always.requested } });
+        try testing.expectEqual(@as(?u64, 0), stopped.stopped_at);
+        try testing.expectEqual(@as(u64, 0), stopped.lines);
+        const whole = try m.verify(id);
+        try testing.expectEqual(@as(?u64, null), whole.stopped_at);
+
+        const AfterLast = struct {
+            lines: u64,
+            asked: u64 = 0,
+            fn requested(raw: *anyopaque) bool {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.asked += 1;
+                return self.asked > self.lines;
+            }
+        };
+        var after: AfterLast = .{ .lines = whole.lines };
+        const late = try m.verifyWith(id, .{ .stop = .{ .context = &after, .requested = AfterLast.requested } });
+        try testing.expectEqual(@as(?u64, null), late.stopped_at);
+        try testing.expectEqual(whole.lines, late.lines);
+        var before: AfterLast = .{ .lines = whole.lines - 1 };
+        const cut = try m.verifyWith(id, .{ .stop = .{ .context = &before, .requested = AfterLast.requested } });
+        try testing.expect(cut.stopped_at != null);
+        try testing.expectEqual(whole.lines - 1, cut.lines);
+    }
+
+    test "compactor records are a setting that lists blobs inside a turn, and the newest wins on resume and in a fork (D50)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, piece });
+        const record = try s.putBlob("T1 shell: ls\nResult:\nfirst\n");
+        const first_map = try s.putBlob("{\"compacted-T1.txt\":\"r\"}");
+        const first = try gpa.print("{{\"map\":\"{s}\"}}", .{&first_map});
+        defer gpa.free(first);
+        _ = try s.append(&.{.{ .set = .{ .key = .compaction_records, .value = first, .blobs = &.{ &record, &first_map } } }});
+        _ = try s.append(&.{ piece, .turn_committed });
+        _ = try s.append(&.{.turn_started});
+        const second_map = try s.putBlob("{\"compacted-T1.txt\":\"r\",\"compacted-M1.txt\":\"m\"}");
+        const second = try gpa.print("{{\"map\":\"{s}\"}}", .{&second_map});
+        defer gpa.free(second);
+        _ = try s.append(&.{.{ .set = .{ .key = .compaction_records, .value = second, .blobs = &.{&second_map} } }});
+        _ = try s.append(&.{ piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+
+        const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
+        var st = try r.state(gpa);
+        defer st.deinit(gpa);
+        try testing.expectEqualStrings(second, st.compaction_records.?);
+        r.release();
+        try testing.expectEqual(@as(u64, 0), (try m.verify(id)).bad_blobs);
+
+        const fork = try m.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, fork.id());
+        defer gpa.free(fork_id);
+        var forked = try fork.state(gpa);
+        defer forked.deinit(gpa);
+        try testing.expectEqualStrings(first, forked.compaction_records.?);
+        fork.release();
+        const body = try m.getBlob(gpa, fork_id, &record);
+        defer gpa.free(body);
+        try testing.expectEqualStrings("T1 shell: ls\nResult:\nfirst\n", body);
+    }
+
+    test "a blob is read-only and its path opens to its bytes, in the session and in a fork (D49)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{.turn_started});
+        const hash = try s.putBlob("%PDF-1.7 a download");
+        const refs = [_][]const u8{&hash};
+        _ = try s.append(&.{ .{ .item = .{ .type = "tool", .data = "{}", .blobs = &refs } }, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+
+        const path = try m.blobPath(gpa, id, &hash);
+        defer gpa.free(path);
+        try testing.expect(std.mem.endsWith(u8, path, &hash));
+        var file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+        var buffer: [64]u8 = undefined;
+        const len = try file.readPositional(io, &.{&buffer}, 0);
+        const st = try file.stat(io);
+        file.close(io);
+        try testing.expectEqualStrings("%PDF-1.7 a download", buffer[0..len]);
+        try testing.expectEqual(@as(std.posix.mode_t, storage.blob_mode), st.permissions.toMode() & 0o777);
+        try testing.expectError(error.AccessDenied, std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_write }));
+
+        const fork = try m.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, fork.id());
+        defer gpa.free(fork_id);
+        fork.release();
+        const fork_path = try m.blobPath(gpa, fork_id, &hash);
+        defer gpa.free(fork_path);
+        try testing.expect(std.mem.find(u8, fork_path, fork_id) != null);
+        const fork_st = try std.Io.Dir.cwd().statFile(io, fork_path, .{});
+        try testing.expectEqual(@as(std.posix.mode_t, storage.blob_mode), fork_st.permissions.toMode() & 0o777);
+
+        try testing.expectError(error.NotFound, m.blobPath(gpa, id, &@as([64]u8, @splat('b'))));
+        try testing.expectError(error.InvalidArgument, m.blobPath(gpa, id, "../x"));
+        try testing.expectError(error.NotFound, m.blobPath(gpa, "nosuchsession", &hash));
+    }
+
+    test "a file's bytes become the same blob as the bytes themselves, copied in chunks (D44)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        var spool_dir = testing.tmpDir(.{});
+        defer spool_dir.cleanup();
+        const body = try gpa.alloc(u8, 600 * 1024 + 7);
+        defer gpa.free(body);
+        for (body, 0..) |*byte, i| byte.* = @truncate(i *% 31);
+        try spool_dir.dir.writeFile(io, .{ .sub_path = "spool", .data = body });
+        var spool = try spool_dir.dir.openFile(io, "spool", .{});
+        defer spool.close(io);
+
+        try testing.expectError(error.InvalidTransition, s.putBlobFile(spool, body.len));
+        _ = try s.append(&.{.turn_started});
+        const from_file = try s.putBlobFile(spool, body.len);
+        try testing.expectEqualStrings(&schema.blobHash(body), &from_file);
+        try testing.expectEqualStrings(&from_file, &(try s.putBlob(body)));
+        const prefix = try s.putBlobFile(spool, 10);
+        try testing.expectEqualStrings(&schema.blobHash(body[0..10]), &prefix);
+        try testing.expectError(error.Io, s.putBlobFile(spool, body.len + 1));
+        try testing.expectError(error.TooLarge, s.putBlobFile(spool, max_blob_bytes + 1));
+
+        const refs = [_][]const u8{ &from_file, &prefix };
+        _ = try s.append(&.{ .{ .item = .{ .type = "tool", .data = "{}", .blobs = &refs } }, .turn_committed });
+        const stored = try m.getBlob(gpa, s.id(), &from_file);
+        defer gpa.free(stored);
+        try testing.expectEqualSlices(u8, body, stored);
+        var root = try f.dir();
+        defer root.close(io);
+        const blobs_path = try gpa.print("{s}/blobs", .{s.id()});
+        defer gpa.free(blobs_path);
+        var blobs = try root.openDir(io, blobs_path, .{ .iterate = true });
+        defer blobs.close(io);
+        var names = blobs.iterate();
+        var count: usize = 0;
+        while (try names.next(io)) |entry| {
+            try testing.expect(schema.validBlobHash(entry.name));
+            const st = try blobs.statFile(io, entry.name, .{});
+            try testing.expectEqual(@as(std.posix.mode_t, storage.blob_mode), st.permissions.toMode() & 0o777);
+            count += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), count);
+    }
+
+    test "an ACP client's prompt and tool identities are settings that resume keeps (D46)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .acp });
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .set = .{ .key = .client_prompt, .value = "{\"text\":1}" } }}));
+        _ = try s.append(&.{
+            .{ .set = .{ .key = .client_prompt, .value = "\"You run inside Mini.\"" } },
+            .{ .set = .{ .key = .tool_identities, .value = "{\"mcp_mini_read\":{\"server\":\"mini\",\"tool\":\"read\"}}" } },
+        });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+
+        const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .acp });
+        defer r.release();
+        var st = try r.state(gpa);
+        defer st.deinit(gpa);
+        try testing.expectEqualStrings("\"You run inside Mini.\"", st.client_prompt.?);
+        try testing.expectEqualStrings("{\"mcp_mini_read\":{\"server\":\"mini\",\"tool\":\"read\"}}", st.tool_identities.?);
+    }
+
+    test "Manager.read decodes input_accepted, input_delivered, and input_withdrawn lines" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+
+        const id = "rawapiread01";
+        const session_dir_path = try std.Io.Dir.path.join(gpa, &.{ f.root, id });
+        defer gpa.free(session_dir_path);
+        try std.Io.Dir.cwd().createDirPath(io, session_dir_path);
+        var session_dir = try std.Io.Dir.cwd().openDir(io, session_dir_path, .{});
+        defer session_dir.close(io);
+
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(gpa);
+        const payloads = [_][]const u8{
+            "{\"v\":1,\"seq\":1,\"ts\":1,\"kind\":\"session_created\",\"id\":\"rawapiread01\",\"workspace\":\"/w\",\"role\":\"root\",\"host\":\"app\"",
+            "{\"v\":1,\"seq\":2,\"ts\":2,\"kind\":\"input_accepted\",\"id\":1,\"text\":\"hello\"",
+            "{\"v\":1,\"seq\":3,\"ts\":3,\"kind\":\"input_delivered\",\"id\":1",
+            "{\"v\":1,\"seq\":4,\"ts\":4,\"kind\":\"input_withdrawn\",\"id\":2",
+            "{\"v\":1,\"seq\":5,\"ts\":5,\"kind\":\"closed\"",
+        };
+        for (payloads) |p| try log_mod.appendFramed(gpa, &bytes, p);
+        try session_dir.writeFile(io, .{ .sub_path = "log.jsonl", .data = bytes.items });
+
+        var page = try f.manager.read(gpa, id, .start, .forward, 10);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 5), page.entries.len);
+        for (page.entries) |entry| {
+            try testing.expect(entry.kind != null);
+            try testing.expect(entry.body != null);
+        }
+    }
+
+    test "input_accepted, input_delivered, and input_withdrawn validate id, text UTF-8, and max_value_bytes" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .input_accepted = .{ .id = 0, .text = "hi" } }}));
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .input_accepted = .{ .id = 1, .text = "" } }}));
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .input_accepted = .{ .id = 1, .text = "\xff" } }}));
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .input_delivered = .{ .id = 0 } }}));
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .input_withdrawn = .{ .id = 0 } }}));
+
+        const too_large = try gpa.alloc(u8, api.max_value_bytes + 1);
+        defer gpa.free(too_large);
+        @memset(too_large, 'a');
+        try testing.expectError(error.TooLarge, s.append(&.{.{ .input_accepted = .{ .id = 1, .text = too_large } }}));
+
+        const at_limit = try gpa.alloc(u8, api.max_value_bytes);
+        defer gpa.free(at_limit);
+        @memset(at_limit, 'a');
+        _ = try s.append(&.{
+            .{ .input_accepted = .{ .id = 1, .text = at_limit } },
+            .{ .turn_started = {} },
+            .{ .input_delivered = .{ .id = 1 } },
+            .{ .input_accepted = .{ .id = 2, .text = "steer" } },
+            .{ .input_withdrawn = .{ .id = 2 } },
+            .{ .turn_committed = {} },
+        });
+    }
+
+    test "input_accepted validates optional image references" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const s = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+
+        const valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const valid_img = [_]schema.Body.InputAcceptedImage{.{
+            .id = 1,
+            .path = "/Users/example/a.png",
+            .media_type = "image/png",
+            .snapshot_path = "/tmp/fx-snap/a.bin",
+            .snapshot_sha256 = valid_sha,
+        }};
+        _ = try s.append(&.{.{ .input_accepted = .{ .id = 1, .text = "hi [Image #1]", .images = &valid_img } }});
+
+        var bad = valid_img;
+        bad[0].id = 0;
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .input_accepted = .{ .id = 2, .text = "x", .images = &bad } }}));
+        bad = valid_img;
+        bad[0].snapshot_sha256 = "not-a-hash";
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .input_accepted = .{ .id = 2, .text = "x", .images = &bad } }}));
+        bad = valid_img;
+        bad[0].snapshot_path = "";
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .input_accepted = .{ .id = 2, .text = "x", .images = &bad } }}));
+        bad = valid_img;
+        bad[0].media_type = "\xff";
+        try testing.expectError(error.InvalidArgument, s.append(&.{.{ .input_accepted = .{ .id = 2, .text = "x", .images = &bad } }}));
+    }
+};
+
+test {
+    _ = api_tests;
+}

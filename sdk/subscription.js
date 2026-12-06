@@ -1,0 +1,199 @@
+
+const refreshSkewMs = 5 * 60 * 1000;
+const maxRememberedCredentials = 256;
+const maxTokenBytes = 64 * 1024;
+const maxErrorBodyBytes = 64 * 1024;
+const encoder = new TextEncoder();
+
+export function tokenString(value, name, required, label) {
+  if (value === undefined && !required) return undefined;
+  if (typeof value !== "string" || value.length === 0) {
+    throw new TypeError(`${label} credentials ${name} must be a non-empty string`);
+  }
+  if (encoder.encode(value).length > maxTokenBytes) {
+    throw new RangeError(`${label} credentials ${name} exceeds ${maxTokenBytes} bytes`);
+  }
+  return value;
+}
+
+export function jwtClaims(token) {
+  const part = typeof token === "string" ? token.split(".")[1] : undefined;
+  if (!part) return null;
+  try {
+    const base64 = part.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(part.length / 4) * 4, "=");
+    const binary = atob(base64);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const claims = JSON.parse(new TextDecoder().decode(bytes));
+    return claims && typeof claims === "object" ? claims : null;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeCredentials(value, { label, accountClaim }) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new TypeError("credentials() must return { accessToken, refreshToken?, accountId?, expiresAt? }");
+  }
+  const accessToken = tokenString(value.accessToken, "accessToken", true, label);
+  const refreshToken = tokenString(value.refreshToken, "refreshToken", false, label);
+  const claims = jwtClaims(accessToken);
+  const accountId = value.accountId === undefined ? accountClaim(claims) : tokenString(value.accountId, "accountId", true, label);
+  if (typeof accountId !== "string" || accountId.length === 0) {
+    throw new TypeError(`${label} credentials need an accountId; it was not in the access token`);
+  }
+  let expiresAt = value.expiresAt;
+  if (expiresAt === undefined && Number.isFinite(claims?.exp)) expiresAt = claims.exp * 1000;
+  if (expiresAt !== undefined && !Number.isFinite(expiresAt)) {
+    throw new TypeError(`${label} credentials expiresAt must be milliseconds since the epoch`);
+  }
+  return { accessToken, ...(refreshToken === undefined ? {} : { refreshToken }), accountId, ...(expiresAt === undefined ? {} : { expiresAt }) };
+}
+
+async function withoutCredentials(response, credentials) {
+  if (response.status < 400) return response;
+  const raw = await boundedText(response, maxErrorBodyBytes);
+  let body = raw ?? "Provider error details exceeded the local limit";
+  if (raw !== null && /^\s*[[{"]/.test(raw)) {
+    try {
+      body = JSON.stringify(JSON.parse(raw));
+    } catch {
+      body = "Provider error details could not be decoded";
+    }
+  }
+  for (const secret of [credentials.accessToken, credentials.refreshToken]) {
+    if (!secret) continue;
+    for (const form of new Set([secret, JSON.stringify(secret).slice(1, -1)])) body = body.split(form).join("*".repeat(form.length));
+  }
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+  return new Response(body, { status: response.status, statusText: response.statusText, headers });
+}
+
+async function boundedText(response, limit) {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let size = 0;
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
+export function needsRefresh(credentials, nowMs) {
+  return credentials.refreshToken !== undefined &&
+    credentials.expiresAt !== undefined &&
+    credentials.expiresAt - refreshSkewMs <= nowMs;
+}
+
+export const credentialMemory = Symbol.for("libfx.credentialMemory");
+
+export function createCredentialMemory() {
+  return { descendants: new Map(), refreshing: new Map(), saved: new WeakMap() };
+}
+
+export function createSubscriptionAuthorizer(specs, { credentials, onCredentials, refreshLock, fetch, now = Date.now, memory = createCredentialMemory() }) {
+  if (typeof credentials !== "function") throw new TypeError("a subscription provider needs a credentials() function");
+  if (onCredentials !== undefined && typeof onCredentials !== "function") {
+    throw new TypeError("onCredentials must be a function");
+  }
+  if (refreshLock !== undefined && typeof refreshLock !== "function") {
+    throw new TypeError("refreshLock must be a function");
+  }
+  const { descendants, refreshing, saved } = memory;
+  const keyOf = (spec, token) => `${spec.provider}\u0000${token}`;
+
+  const remember = (spec, supplied, next) => {
+    const key = keyOf(spec, supplied.accessToken);
+    descendants.delete(key);
+    descendants.set(key, next);
+    if (descendants.size > maxRememberedCredentials) descendants.delete(descendants.keys().next().value);
+  };
+
+  const savedBy = (next) => {
+    let sessions = saved.get(next);
+    if (!sessions) saved.set(next, (sessions = new Set()));
+    return sessions;
+  };
+  const save = async (spec, next, sessionId) => {
+    if (!onCredentials) return;
+    const sessions = savedBy(next);
+    if (sessions.has(sessionId)) return;
+    sessions.add(sessionId);
+    await onCredentials(next, { provider: spec.provider, sessionId });
+  };
+
+  const redeem = async (spec, supplied, current, sessionId, signal) => {
+    if (refreshLock) {
+      const latest = spec.normalize(await credentials({ provider: spec.provider, sessionId }));
+      if (latest.accessToken !== current.accessToken && latest.accessToken !== supplied.accessToken && !needsRefresh(latest, now())) {
+        remember(spec, supplied, latest);
+        savedBy(latest).add(sessionId);
+        return latest;
+      }
+    }
+    const next = await spec.refresh(current, { fetch, signal });
+    remember(spec, supplied, next);
+    await save(spec, next, sessionId);
+    return next;
+  };
+
+  const locked = async (spec, supplied, current, sessionId, signal) => {
+    let next;
+    await refreshLock({ provider: spec.provider, sessionId }, async () => {
+      next = await redeem(spec, supplied, current, sessionId, signal);
+    });
+    if (next === undefined) throw new Error("refreshLock must run and await the refresh it is given");
+    return next;
+  };
+
+  const refresh = async (spec, supplied, current, sessionId, signal) => {
+    const key = keyOf(spec, current.refreshToken);
+    let task = refreshing.get(key);
+    if (!task) {
+      task = (refreshLock ? locked : redeem)(spec, supplied, current, sessionId, signal).finally(() => refreshing.delete(key));
+      refreshing.set(key, task);
+    }
+    const next = await task;
+    if (sessionId !== undefined) await save(spec, next, sessionId);
+    return next;
+  };
+
+  const current = async (spec, sessionId, signal) => {
+    const supplied = spec.normalize(await credentials({ provider: spec.provider, sessionId }));
+    const best = descendants.get(keyOf(spec, supplied.accessToken)) ?? supplied;
+    const used = needsRefresh(best, now()) ? await refresh(spec, supplied, best, sessionId, signal) : best;
+    if (used !== supplied && sessionId !== undefined) await save(spec, used, sessionId);
+    return { supplied, used };
+  };
+
+  const withCredentials = (spec, endpoint, init, used) => {
+    const headers = new Headers(init.headers);
+    spec.authorize(headers, endpoint, used);
+    return { ...init, headers };
+  };
+
+  return {
+    specFor: (endpoint) => specs.find((spec) => spec.matches(endpoint)),
+    async fetch(spec, endpoint, hostFetch, input, init = {}) {
+      const sessionId = spec.sessionId(new Headers(init.headers)) || undefined;
+      const { used } = await current(spec, sessionId, init.signal);
+      const response = await hostFetch(input, withCredentials(spec, endpoint, init, used));
+      if (response.status !== 401 || used.refreshToken === undefined) return withoutCredentials(response, used);
+      await response.body?.cancel().catch(() => {});
+      const latest = await current(spec, sessionId, init.signal);
+      const next = latest.used.accessToken !== used.accessToken
+        ? latest.used
+        : await refresh(spec, latest.supplied, used, sessionId, init.signal);
+      return withoutCredentials(await hostFetch(input, withCredentials(spec, endpoint, init, next)), next);
+    },
+  };
+}

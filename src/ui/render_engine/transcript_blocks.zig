@@ -1,0 +1,6440 @@
+const std = @import("std");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const build_checkpoint = @import("build_checkpoint.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const display_width = @import("../../core/shared/display_width.zig");
+const shared_theme = @import("../../core/shared/theme.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const types = @import("../../core/shared/types.zig");
+const command_output_content = @import("../../core/tooling/command_output_content.zig");
+const assistant_wrap = @import("assistant_wrap.zig");
+const assistant_pacer = @import("../assistant/pacer.zig");
+const transcript_measure = @import("transcript_measure.zig");
+const user_message_card = @import("../assistant/user_message_card.zig");
+const question_resolution = @import("question_resolution.zig");
+const input_visual_layout = @import("../input/visual_layout.zig");
+const vt_emulator = @import("../../core/terminal/engine.zig");
+const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+const code_highlight = @import("../../core/agent/presentation/code_highlight.zig");
+const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
+const ui_render = @import("../render.zig");
+const table_layout = @import("table_layout.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const WalkResult = transcript_measure.WalkResult;
+pub const walkText = transcript_measure.walkText;
+pub const nextCursorColForLine = transcript_measure.nextCursorColForLine;
+pub const skipVisualRowsInLine = transcript_measure.skipVisualRowsInLine;
+pub const visualRowsForLine = transcript_measure.visualRowsForLine;
+
+pub const CommandOutputDisplayState = struct {
+    open_block: ?usize = null,
+    open_command_block: ?usize = null,
+};
+
+pub const CodeHighlightTheme = code_highlight.Theme;
+
+pub const Styles = struct {
+    system_notice_label_style: []const u8 = "",
+    system_notice_text_style: []const u8 = "",
+    reset_style: []const u8 = "",
+    dim_style: []const u8 = "",
+    red_style: []const u8 = "",
+    notice_information_style: []const u8 = "",
+    notice_success_style: []const u8 = "",
+    notice_warning_style: []const u8 = "",
+    notice_error_style: []const u8 = "",
+    notice_cancelled_style: []const u8 = "",
+    code_highlight_theme: CodeHighlightTheme = .dark,
+};
+
+pub const ToolFallbackDisposition = enum {
+    completion_unreported,
+    not_executed,
+};
+
+pub const ToolDetailRecord = struct {
+    entry_id: u32,
+    origin: enum { live, recorded } = .live,
+    created_at_ms: i64 = 0,
+    tool_name: []u8,
+    captured_command: bool = false,
+    activity_kind: ?types.ToolActivityKind = null,
+    arguments_json: ?[]u8 = null,
+    command_display: ?[]u8 = null,
+    command_action_label: ?[]u8 = null,
+    result: ?[]u8 = null,
+    notice: ?[]u8 = null,
+    result_handle: ?[]u8 = null,
+    command_artifact_handle: ?[]u8 = null,
+    command_output_replay: ?types.CommandOutputReplay = null,
+    command_process_presentation: ?types.CommandProcessPresentation = null,
+    outcome: ?types.ToolOutcomeKind = null,
+    streaming: bool = false,
+    fallback_disposition: ?ToolFallbackDisposition = null,
+    lifecycle_id: ?types.ToolLifecycleId = null,
+    presentation_group_id: ?types.ToolPresentationGroupId = null,
+    command_output_entry_id: ?u32 = null,
+    subagent_report: bool = false,
+    check_found_command_ended: bool = false,
+    resolved_path: ?[]u8 = null,
+    subagent_started: bool = false,
+    opened_record: ?types.OpenedRecord = null,
+    command_placement: ?types.CommandPlacement = null,
+    mcp_server: ?[]u8 = null,
+    mcp_tool: ?[]u8 = null,
+    failure_reason: ?[]u8 = null,
+    command_session_id: ?[]u8 = null,
+    stopped_question: bool = false,
+    toolbox_opened_skill: bool = false,
+    invalid_field_count: u16 = 0,
+
+    pub fn isCapturedCommand(self: ToolDetailRecord) bool {
+        return self.captured_command or std.mem.eql(u8, self.tool_name, "run_command");
+    }
+
+    pub fn deinit(self: *ToolDetailRecord, alloc: std.mem.Allocator) void {
+        alloc.free(self.tool_name);
+        if (self.arguments_json) |value| alloc.free(value);
+        if (self.command_display) |value| alloc.free(value);
+        if (self.command_action_label) |value| alloc.free(value);
+        if (self.result) |value| alloc.free(value);
+        if (self.notice) |value| alloc.free(value);
+        if (self.result_handle) |value| alloc.free(value);
+        if (self.command_artifact_handle) |value| alloc.free(value);
+        if (self.command_output_replay) |replay| {
+            types.freeCommandOutputReplay(alloc, replay);
+        }
+        if (self.resolved_path) |value| alloc.free(value);
+        if (self.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
+        if (self.mcp_server) |value| alloc.free(value);
+        if (self.mcp_tool) |value| alloc.free(value);
+        types.freeOpenedRecord(alloc, self.opened_record);
+        if (self.failure_reason) |value| alloc.free(value);
+        if (self.command_session_id) |value| alloc.free(value);
+        self.* = undefined;
+    }
+};
+
+pub const FullDetailAppend = struct {
+    attached: bool = false,
+    ends_with_newline: bool = false,
+};
+
+pub const FullPresentationSink = struct {
+    context: *anyopaque,
+    skip_entry: *const fn (context: *anyopaque, entry: TranscriptEntry, index: usize) bool,
+    override_kind: *const fn (context: *anyopaque, entry: TranscriptEntry) ?TranscriptBlockKind,
+    append_override: *const fn (context: *anyopaque, entry: TranscriptEntry, out: *std.Io.Writer.Allocating) anyerror!bool,
+    before_entry: *const fn (context: *anyopaque, entry_id: u32, out: *std.Io.Writer.Allocating) anyerror!void,
+    append_detail: *const fn (context: *anyopaque, entry_id: u32, out: *std.Io.Writer.Allocating) anyerror!FullDetailAppend,
+    attaches_below: *const fn (context: *anyopaque, entry: TranscriptEntry, previous: TranscriptBlockKind) bool,
+};
+
+pub const AssistantTurnSegments = struct {
+    text: std.ArrayList(u8) = .empty,
+
+    pub fn deinit(self: *AssistantTurnSegments, alloc: Allocator) void {
+        self.text.deinit(alloc);
+    }
+};
+
+pub const RawEntryClass = enum {
+    welcome,
+    turn_summary,
+    tool_status,
+    command_output,
+    diff_block,
+    question_resolution,
+    turn_cancellation,
+    subagent_status,
+    unknown_raw,
+};
+
+pub const TranscriptBlockKind = enum {
+    user_turn,
+    assistant_turn,
+    assistant_table,
+    assistant_code_block,
+    assistant_thematic_rule,
+    turn_summary,
+    welcome,
+    tool_status,
+    command_output,
+    diff_block,
+    system_notice,
+    error_notice,
+    cancel_notice,
+    subagent_status,
+    unknown_raw,
+};
+
+pub const TranscriptEntryClass = enum {
+    user_turn,
+    assistant_turn,
+    assistant_table,
+    assistant_code_block,
+    assistant_thematic_rule,
+    welcome,
+    turn_summary,
+    tool_status,
+    command_output,
+    diff_block,
+    system_notice,
+    context_notice,
+    error_notice,
+    cancel_notice,
+    subagent_status,
+    unknown_raw,
+};
+
+pub const LineProvenance = union(enum) {
+    entry: struct {
+        entry_id: u32,
+        entry_class: TranscriptEntryClass,
+        projection_part: enum { body, group_header, group_child, group_cancel } = .body,
+    },
+    block_separator,
+    boundary_blank,
+    capped_continuation,
+    folded_command_output: struct {
+        entry_id: ?u32,
+        stream: command_output_content.Stream,
+    },
+    unattributed,
+    empty_transcript,
+};
+
+pub const RowProvenance = struct {
+    row: u16,
+    source: LineProvenance,
+};
+
+pub fn blockKindForRawClass(class: RawEntryClass) TranscriptBlockKind {
+    return switch (class) {
+        .welcome => .welcome,
+        .turn_summary => .turn_summary,
+        .tool_status => .tool_status,
+        .command_output => .command_output,
+        .diff_block => .diff_block,
+        .question_resolution => .cancel_notice,
+        .turn_cancellation => .cancel_notice,
+        .subagent_status => .subagent_status,
+        .unknown_raw => .unknown_raw,
+    };
+}
+
+pub fn blockKindForNoticeTone(tone: types.NoticeTone) TranscriptBlockKind {
+    return switch (tone) {
+        .information, .success, .warning, .neutral => .system_notice,
+        .@"error" => .error_notice,
+        .cancelled => .cancel_notice,
+    };
+}
+
+pub fn blockGapRowsBetween(prev: TranscriptBlockKind, next: TranscriptBlockKind) u16 {
+    return default_block_gap_policy.gapBetween(prev, next);
+}
+
+fn blockKindForEntry(entry: TranscriptEntry) TranscriptBlockKind {
+    return switch (entry) {
+        .raw_bytes => |e| blockKindForRawClass(e.class),
+        .semantic_notice => |e| blockKindForNoticeTone(e.tone),
+        .user_turn => .user_turn,
+        .assistant_turn => .assistant_turn,
+        .assistant_table => .assistant_table,
+        .assistant_code_block => .assistant_code_block,
+        .assistant_thematic_rule => .assistant_thematic_rule,
+        .question_answers => .unknown_raw,
+    };
+}
+
+pub fn isEntryVisibleInCompactPresentation(entry: TranscriptEntry) bool {
+    return switch (entry) {
+        .semantic_notice => |notice| !notice.inline_hidden and notice.visibility == .compact_and_full,
+        inline else => |payload| !payload.inline_hidden,
+    };
+}
+
+pub fn entryClassForEntry(entry: TranscriptEntry) TranscriptEntryClass {
+    return switch (entry) {
+        .user_turn => .user_turn,
+        .assistant_turn => .assistant_turn,
+        .assistant_table => .assistant_table,
+        .assistant_code_block => .assistant_code_block,
+        .assistant_thematic_rule => .assistant_thematic_rule,
+        .question_answers => .unknown_raw,
+        .semantic_notice => |notice| switch (notice.tone) {
+            .information, .success, .warning, .neutral => if (std.ascii.eqlIgnoreCase(notice.topic, "context"))
+                .context_notice
+            else
+                .system_notice,
+            .@"error" => .error_notice,
+            .cancelled => .cancel_notice,
+        },
+        .raw_bytes => |raw| switch (raw.class) {
+            .welcome => .welcome,
+            .turn_summary => .turn_summary,
+            .tool_status => .tool_status,
+            .command_output => .command_output,
+            .diff_block => .diff_block,
+            .question_resolution => .cancel_notice,
+            .turn_cancellation => .cancel_notice,
+            .subagent_status => .subagent_status,
+            .unknown_raw => .unknown_raw,
+        },
+    };
+}
+
+pub const BlockGapPolicy = struct {
+    default_gap_rows: u16 = 1,
+
+    pub fn gapBetween(self: BlockGapPolicy, prev: TranscriptBlockKind, next: TranscriptBlockKind) u16 {
+        if (prev == .tool_status and next == .command_output) return 0;
+        if (prev == .command_output and next == .command_output) return 0;
+        if (prev == .subagent_status and next == .subagent_status) return 0;
+        return self.default_gap_rows;
+    }
+};
+
+pub const EntryRenderOverride = struct {
+    entry_id: u32,
+    kind: TranscriptBlockKind,
+    bytes: []const u8,
+    line_provenance: []const LineProvenance = &.{},
+};
+
+pub const EntryRenderAction = union(enum) {
+    keep,
+    hide,
+    override: struct {
+        kind: TranscriptBlockKind,
+        bytes: []const u8,
+        line_provenance: []const LineProvenance = &.{},
+    },
+};
+
+pub const default_block_gap_policy: BlockGapPolicy = .{};
+
+pub const TurnRecap = union(enum) {
+    uncomputed,
+    empty,
+    text: []const u8,
+};
+
+pub const TranscriptEntry = union(enum) {
+    raw_bytes: RawBytesEntry,
+    semantic_notice: SemanticNoticeEntry,
+    user_turn: UserTurnEntry,
+    assistant_turn: AssistantTurnEntry,
+    assistant_table: AssistantTableEntry,
+    assistant_code_block: AssistantCodeBlockEntry,
+    assistant_thematic_rule: AssistantThematicRuleEntry,
+    question_answers: QuestionAnswersEntry,
+
+    pub const RawBytesEntry = struct {
+        id: u32,
+        created_at_ms: i64 = 0,
+        inline_hidden: bool = false,
+        bytes: []const u8,
+        class: RawEntryClass = .unknown_raw,
+        lifecycle_pinned: bool = false,
+        tail_trimmed: bool = false,
+        turn_recap: TurnRecap = .uncomputed,
+    };
+
+    pub const SemanticNoticeEntry = struct {
+        id: u32,
+        created_at_ms: i64 = 0,
+        inline_hidden: bool = false,
+        topic: []const u8,
+        tone: types.NoticeTone,
+        body: []const u8,
+        visibility: types.NoticeVisibility,
+        detail: []const u8 = "",
+        detail_visibility: types.NoticeVisibility = .compact_and_full,
+        pending_replacement: bool = false,
+    };
+
+    pub const UserTurnEntry = struct {
+        id: u32,
+        created_at_ms: i64 = 0,
+        inline_hidden: bool = false,
+        turn: types.UserTurn,
+        skill_tokens: []input_visual_layout.SkillTokenSpan = &.{},
+    };
+
+    pub const AssistantTurnEntry = struct {
+        id: u32,
+        created_at_ms: i64 = 0,
+        inline_hidden: bool = false,
+        operational: bool = false,
+        segments: AssistantTurnSegments,
+    };
+
+    pub const AssistantTableEntry = struct {
+        id: u32,
+        created_at_ms: i64 = 0,
+        inline_hidden: bool = false,
+        table: assistant_presentation.TablePayload,
+    };
+
+    pub const AssistantCodeBlockEntry = struct {
+        id: u32,
+        created_at_ms: i64 = 0,
+        inline_hidden: bool = false,
+        block: assistant_presentation.CodeBlockPayload,
+    };
+
+    pub const AssistantThematicRuleEntry = struct {
+        id: u32,
+        created_at_ms: i64 = 0,
+        inline_hidden: bool = false,
+    };
+
+    pub const QuestionAnswersEntry = struct {
+        id: u32,
+        created_at_ms: i64 = 0,
+        inline_hidden: bool = false,
+        answers: []const types.QuestionAnswer,
+    };
+
+    pub fn hideInline(self: *TranscriptEntry) void {
+        switch (self.*) {
+            inline else => |*payload| payload.inline_hidden = true,
+        }
+    }
+
+    pub fn id(self: TranscriptEntry) u32 {
+        return switch (self) {
+            .raw_bytes => |e| e.id,
+            .semantic_notice => |e| e.id,
+            .user_turn => |e| e.id,
+            .assistant_turn => |e| e.id,
+            .assistant_table => |e| e.id,
+            .assistant_code_block => |e| e.id,
+            .assistant_thematic_rule => |e| e.id,
+            .question_answers => |e| e.id,
+        };
+    }
+
+    pub fn createdAtMs(self: TranscriptEntry) i64 {
+        return switch (self) {
+            .raw_bytes => |e| e.created_at_ms,
+            .semantic_notice => |e| e.created_at_ms,
+            .user_turn => |e| e.created_at_ms,
+            .assistant_turn => |e| e.created_at_ms,
+            .assistant_table => |e| e.created_at_ms,
+            .assistant_code_block => |e| e.created_at_ms,
+            .assistant_thematic_rule => |e| e.created_at_ms,
+            .question_answers => |e| e.created_at_ms,
+        };
+    }
+
+    pub fn deinit(self: *TranscriptEntry, alloc: Allocator) void {
+        switch (self.*) {
+            .raw_bytes => |e| {
+                alloc.free(e.bytes);
+                switch (e.turn_recap) {
+                    .text => |recap| alloc.free(recap),
+                    .uncomputed, .empty => {},
+                }
+            },
+            .semantic_notice => |e| {
+                alloc.free(e.topic);
+                alloc.free(e.body);
+                alloc.free(e.detail);
+            },
+            .user_turn => |*e| {
+                types.freeUserTurn(alloc, e.turn);
+                for (e.skill_tokens) |token| {
+                    alloc.free(@constCast(token.name));
+                    alloc.free(@constCast(token.path));
+                }
+                if (e.skill_tokens.len > 0) alloc.free(e.skill_tokens);
+            },
+            .assistant_turn => |*e| e.segments.deinit(alloc),
+            .assistant_table => |*e| e.table.deinit(alloc),
+            .assistant_code_block => |*e| e.block.deinit(alloc),
+            .assistant_thematic_rule => {},
+            .question_answers => |e| question_resolution.freeAnswers(alloc, e.answers),
+        }
+    }
+};
+
+pub fn wrapAssistantText(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
+    return assistant_wrap.wrapAssistantText(alloc, text, cols);
+}
+
+fn renderThematicRuleForTranscript(alloc: Allocator, cols: u16) ![]u8 {
+    if (cols == 0) return alloc.dupe(u8, "");
+
+    const gutter = assistant_wrap.gutterWidth(cols);
+    const rule_width = cols -| gutter;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendNTimes(alloc, ' ', gutter);
+    try out.appendSlice(alloc, "\x1b[2m");
+    var i: u16 = 0;
+    while (i < rule_width) : (i += 1) try out.appendSlice(alloc, "\xe2\x94\x80");
+    try out.appendSlice(alloc, "\x1b[22m");
+    return out.toOwnedSlice(alloc);
+}
+
+fn toolStatusOmissionMarker(cols: u16) []const u8 {
+    return switch (cols) {
+        0 => "",
+        1 => ".",
+        2 => "..",
+        else => "...",
+    };
+}
+
+const ToolStatusLine = struct {
+    end: usize,
+    next: usize,
+    hard_break: bool = false,
+    omitted_rune: bool = false,
+};
+
+fn skipToolStatusWrapWhitespace(text: []const u8, start: usize) usize {
+    var index = start;
+    while (index < text.len and (text[index] == ' ' or text[index] == '\t')) : (index += 1) {}
+    return index;
+}
+
+fn toolStatusTokenExceedsWidth(text: []const u8, start: usize, max_width: usize) bool {
+    if (max_width == 0) return false;
+
+    var index = start;
+    var width: usize = 0;
+    while (index < text.len) {
+        const byte = text[index];
+        if (byte == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, index);
+            if (end <= index) return false;
+            index = end;
+            continue;
+        }
+        if (byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r') return false;
+        if (byte < 32) {
+            index += 1;
+            continue;
+        }
+
+        const unit = display_width.displayUnitAt(text, index);
+        const cell_width = unit.cell_width;
+        if (width + cell_width > max_width) return true;
+        width += cell_width;
+        index += unit.byte_len;
+    }
+    return false;
+}
+
+fn scanToolStatusLine(text: []const u8, start: usize, max_width: usize) ToolStatusLine {
+    if (start >= text.len or max_width == 0) return .{ .end = start, .next = start };
+
+    var index = start;
+    var width: usize = 0;
+    var last_wrap_end: ?usize = null;
+    var last_wrap_next: usize = start;
+    while (index < text.len) {
+        const byte = text[index];
+        if (byte == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, index);
+            if (end <= index) return .{ .end = index, .next = text.len, .omitted_rune = true };
+            index = end;
+            continue;
+        }
+        if (byte == '\n' or byte == '\r') {
+            const next = if (byte == '\r' and index + 1 < text.len and text[index + 1] == '\n')
+                index + 2
+            else
+                index + 1;
+            return .{ .end = index, .next = next, .hard_break = true };
+        }
+        if (byte == ' ' or byte == '\t') {
+            const next = skipToolStatusWrapWhitespace(text, index);
+            const cell_width: usize = if (byte == ' ') 1 else 0;
+            if (width + cell_width > max_width) {
+                return .{ .end = index, .next = next };
+            }
+            last_wrap_end = index;
+            last_wrap_next = next;
+            width += cell_width;
+            index += 1;
+            continue;
+        }
+        if (byte < 32) {
+            index += 1;
+            continue;
+        }
+
+        const unit = display_width.displayUnitAt(text, index);
+        const cell_width = unit.cell_width;
+        if (width + cell_width > max_width) {
+            if (last_wrap_end) |end| {
+                if (toolStatusTokenExceedsWidth(text, last_wrap_next, max_width)) {
+                    return .{ .end = index, .next = index };
+                }
+                return .{ .end = end, .next = last_wrap_next };
+            }
+            if (width == 0) {
+                return .{
+                    .end = index,
+                    .next = index + unit.byte_len,
+                    .omitted_rune = true,
+                };
+            }
+            return .{ .end = index, .next = index };
+        }
+        width += cell_width;
+        index += unit.byte_len;
+    }
+
+    return .{ .end = index, .next = index };
+}
+
+fn lineLeavesToolStatusContent(text: []const u8, line: ToolStatusLine) bool {
+    return line.next < text.len or line.omitted_rune;
+}
+
+fn plainToolStatusFitsPreview(text: []const u8, cols: u16) bool {
+    if (text.len > cols) return false;
+
+    var hard_breaks: u8 = 0;
+    var index: usize = 0;
+    while (index < text.len) : (index += 1) {
+        switch (text[index]) {
+            0x1b => return false,
+            '\n' => {
+                hard_breaks += 1;
+                if (hard_breaks > 1) return false;
+            },
+            '\r' => {
+                hard_breaks += 1;
+                if (hard_breaks > 1) return false;
+                if (index + 1 < text.len and text[index + 1] == '\n') index += 1;
+            },
+            else => {},
+        }
+    }
+    return true;
+}
+
+fn toolStatusNeedsPreview(text: []const u8, cols: u16) bool {
+    if (cols == 0 or text.len == 0) return false;
+    if (plainToolStatusFitsPreview(text, cols)) return false;
+
+    const first = scanToolStatusLine(text, 0, cols);
+    if (first.omitted_rune) return true;
+    if (first.hard_break) return first.next < text.len;
+    return lineLeavesToolStatusContent(text, first);
+}
+
+fn appendToolStatusSgrReplay(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    var index: usize = 0;
+    var replayed_sgr = false;
+    while (index < text.len) {
+        if (text[index] != 0x1b) {
+            index += 1;
+            continue;
+        }
+
+        const end = display_width.ansiSequenceEnd(text, index);
+        if (end <= index) {
+            index += 1;
+            continue;
+        }
+        const sequence = text[index..end];
+        if (sequence.len >= 3 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') {
+            if (!replayed_sgr) {
+                try out.appendSlice(alloc, "\x1b[0m");
+                replayed_sgr = true;
+            }
+            try out.appendSlice(alloc, sequence);
+        }
+        index = end;
+    }
+}
+
+const DiffPrefix = struct {
+    text_start: usize,
+    width: u16,
+};
+
+fn skipDiffPrefixAnsi(line: []const u8, index: *usize) bool {
+    while (index.* < line.len and line[index.*] == 0x1b) {
+        const end = display_width.ansiSequenceEnd(line, index.*);
+        if (end <= index.*) return false;
+        index.* = end;
+    }
+    return true;
+}
+
+fn consumeDiffPrefixByte(line: []const u8, index: *usize, expected: u8) bool {
+    if (!skipDiffPrefixAnsi(line, index)) return false;
+    if (index.* >= line.len or line[index.*] != expected) return false;
+    index.* += 1;
+    return true;
+}
+
+fn diffPrefix(line: []const u8) ?DiffPrefix {
+    var index: usize = 0;
+    if (!consumeDiffPrefixByte(line, &index, ' ')) return null;
+    if (!consumeDiffPrefixByte(line, &index, ' ')) return null;
+    if (!skipDiffPrefixAnsi(line, &index)) return null;
+    if (!std.mem.startsWith(u8, line[index..], "│")) return null;
+    index += "│".len;
+    if (!consumeDiffPrefixByte(line, &index, ' ')) return null;
+
+    while (true) {
+        if (!skipDiffPrefixAnsi(line, &index)) return null;
+        if (index >= line.len or line[index] != ' ') break;
+        index += 1;
+    }
+    var digit_count: usize = 0;
+    while (true) {
+        if (!skipDiffPrefixAnsi(line, &index)) return null;
+        if (index >= line.len or !std.ascii.isDigit(line[index])) break;
+        digit_count += 1;
+        index += 1;
+    }
+    if (digit_count == 0) return null;
+    if (!consumeDiffPrefixByte(line, &index, ' ')) return null;
+    if (!skipDiffPrefixAnsi(line, &index) or index >= line.len) return null;
+    switch (line[index]) {
+        '+', '-', ' ' => {},
+        else => return null,
+    }
+    index += 1;
+    if (!consumeDiffPrefixByte(line, &index, ' ')) return null;
+    if (!skipDiffPrefixAnsi(line, &index)) return null;
+
+    const text_start = index;
+    const width = std.math.cast(u16, display_width.visibleWidthIgnoringAnsi(line[0..text_start])) orelse return null;
+    if (width < 4) return null;
+    return .{ .text_start = text_start, .width = width };
+}
+
+fn isCompleteSgr(sequence: []const u8) bool {
+    return sequence.len >= 3 and sequence[0] == 0x1b and sequence[1] == '[' and sequence[sequence.len - 1] == 'm';
+}
+
+fn appendSgrTransitions(
+    alloc: Allocator,
+    transitions: *std.ArrayList(u8),
+    bytes: []const u8,
+) !void {
+    var index: usize = 0;
+    while (index < bytes.len) {
+        if (bytes[index] != 0x1b) {
+            index += display_width.decodeNextRune(bytes, index).len;
+            continue;
+        }
+        const end = display_width.ansiSequenceEnd(bytes, index);
+        if (end <= index) return;
+        const sequence = bytes[index..end];
+        if (isCompleteSgr(sequence)) try transitions.appendSlice(alloc, sequence);
+        index = end;
+    }
+}
+
+fn reflowDiffRow(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    line: []const u8,
+    prefix: DiffPrefix,
+    cols: u16,
+) !void {
+    try out.appendSlice(alloc, line[0..prefix.text_start]);
+
+    var sgr_transitions: std.ArrayList(u8) = .empty;
+    defer sgr_transitions.deinit(alloc);
+    try appendSgrTransitions(alloc, &sgr_transitions, line[0..prefix.text_start]);
+
+    var col: u16 = prefix.width + 1;
+    var index = prefix.text_start;
+    while (index < line.len) {
+        if (line[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(line, index);
+            if (end <= index) {
+                try out.appendSlice(alloc, line[index..]);
+                return;
+            }
+            const sequence = line[index..end];
+            try out.appendSlice(alloc, sequence);
+            if (isCompleteSgr(sequence)) try sgr_transitions.appendSlice(alloc, sequence);
+            index = end;
+            continue;
+        }
+
+        const unit = display_width.displayUnitAt(line, index);
+        const width = unit.cell_width;
+        if (width == 0) {
+            try out.appendSlice(alloc, line[index .. index + unit.byte_len]);
+            index += unit.byte_len;
+            continue;
+        }
+        const cell_width: u16 = @intCast(width);
+        if (display_width.shouldWrapAt(col, cell_width, cols)) {
+            try out.appendSlice(alloc, "\x1b[0m\n");
+            try out.appendSlice(alloc, sgr_transitions.items);
+            try out.appendSlice(alloc, "  │ ");
+            try out.appendNTimes(alloc, ' ', prefix.width - 4);
+            col = prefix.width + 1;
+        }
+        try out.appendSlice(alloc, line[index .. index + unit.byte_len]);
+        col += cell_width;
+        index += unit.byte_len;
+    }
+}
+
+pub fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
+    if (cols == 0 or text.len == 0) return alloc.dupe(u8, text);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var start: usize = 0;
+    while (start < text.len) {
+        const newline = std.mem.findScalarPos(u8, text, start, '\n');
+        const end = newline orelse text.len;
+        const line = text[start..end];
+        if (diffPrefix(line)) |prefix| {
+            if (prefix.width < cols) {
+                try reflowDiffRow(alloc, &out, line, prefix, cols);
+            } else {
+                try out.appendSlice(alloc, line);
+            }
+        } else {
+            try out.appendSlice(alloc, line);
+        }
+        if (newline) |_| {
+            try out.append(alloc, '\n');
+            start = end + 1;
+        } else break;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    if (cols == 0 or text.len == 0) return out.toOwnedSlice(alloc);
+
+    const first = scanToolStatusLine(text, 0, cols);
+    try out.appendSlice(alloc, text[0..first.end]);
+    if (!lineLeavesToolStatusContent(text, first)) {
+        if (first.hard_break) try out.append(alloc, '\n');
+        return out.toOwnedSlice(alloc);
+    }
+
+    try out.append(alloc, '\n');
+    try appendToolStatusSgrReplay(alloc, &out, text[0..first.end]);
+    const continuation_indent: usize = if (cols >= 6) 2 else 0;
+    try out.appendNTimes(alloc, ' ', continuation_indent);
+    const continuation_width = @as(usize, cols) - continuation_indent;
+    const full_second = scanToolStatusLine(text, first.next, continuation_width);
+    if (!first.omitted_rune and !lineLeavesToolStatusContent(text, full_second)) {
+        try out.appendSlice(alloc, text[first.next..full_second.end]);
+        if (full_second.hard_break) try out.append(alloc, '\n');
+        return out.toOwnedSlice(alloc);
+    }
+
+    const marker = toolStatusOmissionMarker(cols);
+    const clipped_second = scanToolStatusLine(text, first.next, continuation_width - marker.len);
+    try out.appendSlice(alloc, text[first.next..clipped_second.end]);
+    try out.appendSlice(alloc, marker);
+    if (std.mem.findScalar(u8, text, 0x1b) != null) try out.appendSlice(alloc, "\x1b[0m");
+    return out.toOwnedSlice(alloc);
+}
+
+pub fn formatCompactCommandStatus(
+    alloc: Allocator,
+    text: []const u8,
+    cols: u16,
+) ![]u8 {
+    if (cols == 0 or text.len == 0) return alloc.alloc(u8, 0);
+
+    const line_end = std.mem.findAny(u8, text, "\r\n") orelse text.len;
+    var next = line_end;
+    if (next < text.len) {
+        if (text[next] == '\r' and next + 1 < text.len and text[next + 1] == '\n') {
+            next += 2;
+        } else {
+            next += 1;
+        }
+    }
+    const line = text[0..line_end];
+    const preserve_trailing_newline = text.len > 0 and
+        (text[text.len - 1] == '\n' or text[text.len - 1] == '\r');
+    if (next == text.len and display_width.visibleWidthIgnoringAnsi(line) <= cols) {
+        return if (preserve_trailing_newline)
+            alloc.print("{s}\n", .{line})
+        else
+            alloc.dupe(u8, line);
+    }
+
+    const prefix = display_width.prefixByWidthIgnoringAnsi(line, cols - 1);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, prefix);
+    try out.appendSlice(alloc, "…");
+    if (std.mem.findScalar(u8, prefix, 0x1b) != null) {
+        try out.appendSlice(alloc, "\x1b[0m");
+    }
+    if (preserve_trailing_newline) try out.append(alloc, '\n');
+    return out.toOwnedSlice(alloc);
+}
+
+fn formatFullToolStatus(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    if (cols == 0 or text.len == 0) return out.toOwnedSlice(alloc);
+
+    var start: usize = 0;
+    var continuation = false;
+    while (start < text.len) {
+        const indent: usize = if (continuation and cols >= 6) 2 else 0;
+        const line = scanToolStatusLine(text, start, @as(usize, cols) - indent);
+        if (continuation) {
+            try out.append(alloc, '\n');
+            try appendToolStatusSgrReplay(alloc, &out, text[0..start]);
+            try out.appendNTimes(alloc, ' ', indent);
+        }
+        try out.appendSlice(alloc, text[start..line.end]);
+
+        if (line.next > start) {
+            start = line.next;
+        } else if (line.end > start) {
+            start = line.end;
+        } else {
+            const unit = display_width.displayUnitAt(text, start);
+            try out.append(alloc, '?');
+            start += unit.byte_len;
+        }
+        continuation = true;
+
+        if (line.hard_break and start == text.len) try out.append(alloc, '\n');
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+pub fn wrapFullToolStatus(
+    alloc: Allocator,
+    text: []const u8,
+    cols: u16,
+    continuation_prefix: []const u8,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    if (cols == 0 or text.len == 0) return out.toOwnedSlice(alloc);
+
+    const prefix_width = display_width.visibleWidthIgnoringAnsi(continuation_prefix);
+    const prefix = if (prefix_width < cols) continuation_prefix else "";
+    var style: assistant_pacer.SgrState = .{};
+    var styled = false;
+    var start: usize = 0;
+    var continuation = false;
+    while (start < text.len) {
+        const indent: usize = if (continuation and prefix.len > 0) prefix_width else 0;
+        const line = scanToolStatusLine(text, start, @as(usize, cols) - indent);
+        if (continuation) {
+            try out.append(alloc, '\n');
+            if (styled) try out.appendSlice(alloc, "\x1b[0m");
+            try out.appendSlice(alloc, prefix);
+            if (style.isActive()) {
+                var reopen: [64]u8 = undefined;
+                try out.appendSlice(alloc, reopen[0..style.writeOpens(reopen[0..])]);
+            }
+        }
+        try out.appendSlice(alloc, text[start..line.end]);
+        if (line.omitted_rune) try out.append(alloc, '?');
+
+        const next = if (line.next > start)
+            line.next
+        else if (line.end > start)
+            line.end
+        else blk: {
+            try out.append(alloc, '?');
+            break :blk start + display_width.displayUnitAt(text, start).byte_len;
+        };
+        if (trackToolStatusStyle(&style, text[start..next])) styled = true;
+        start = next;
+        continuation = true;
+
+        if (line.hard_break and start == text.len) try out.append(alloc, '\n');
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn trackToolStatusStyle(style: *assistant_pacer.SgrState, text: []const u8) bool {
+    var styled = false;
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, text, index, 0x1b)) |escape| {
+        const end = display_width.ansiSequenceEnd(text, escape);
+        const sequence = text[escape..end];
+        if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') {
+            styled = true;
+            style.apply(sequence);
+        }
+        index = @max(end, escape + 1);
+    }
+    return styled;
+}
+
+pub fn renderTableForTranscript(
+    alloc: Allocator,
+    table: assistant_presentation.TablePayload,
+    cols: u16,
+) ![]u8 {
+    var rendered: std.ArrayList(u8) = .empty;
+    errdefer rendered.deinit(alloc);
+    if (table.column_count == 0 or table.rows.len == 0) return rendered.toOwnedSlice(alloc);
+    if (cols <= 2) {
+        try renderUnboxedTable(alloc, table, cols, &rendered);
+        return rendered.toOwnedSlice(alloc);
+    }
+    const columns = try alloc.alloc(table_layout.Column, table.column_count);
+    defer alloc.free(columns);
+    const widths = try alloc.alloc(usize, table.column_count);
+    defer alloc.free(widths);
+    measureTableColumns(table, columns);
+    switch (table_layout.choose(columns, cols, widths)) {
+        .boxed => try renderBoxedGrid(alloc, table, widths, &rendered),
+        .borderless => try renderBorderlessGrid(alloc, table, widths, &rendered),
+        .cards => try renderCards(alloc, table, cols, &rendered),
+    }
+    return rendered.toOwnedSlice(alloc);
+}
+
+pub const table_min_column_width = table_layout.min_column_cells;
+
+fn measureTableColumns(table: assistant_presentation.TablePayload, columns: []table_layout.Column) void {
+    @memset(columns, .{});
+    for (table.rows, 0..) |row, row_index| for (row.cells, 0..) |cell, col| {
+        if (col >= columns.len) break;
+        columns[col].addCell(cell, row_index > 0);
+    };
+}
+
+pub fn renderCodeBlockForTranscript(
+    alloc: Allocator,
+    block: assistant_presentation.CodeBlockPayload,
+    cols: u16,
+) ![]u8 {
+    return renderCodeBlockForTranscriptWithTheme(alloc, block, cols, .dark);
+}
+
+fn renderCodeBlockForTranscriptWithTheme(
+    alloc: Allocator,
+    block: assistant_presentation.CodeBlockPayload,
+    cols: u16,
+    theme: CodeHighlightTheme,
+) ![]u8 {
+    var rendered: std.ArrayList(u8) = .empty;
+    errdefer rendered.deinit(alloc);
+    if (cols == 0) return rendered.toOwnedSlice(alloc);
+
+    const profile = if (block.language.len > 0)
+        code_highlight_languages.resolve(block.language)
+    else
+        code_highlight_languages.infer(alloc, block.code);
+    const language = if (block.language.len > 0)
+        block.language
+    else if (profile) |inferred|
+        inferred.label
+    else
+        "";
+    const styled_code = if (profile) |resolved|
+        if (resolved.diff_lines)
+            try code_highlight.highlightDiff(alloc, block.code, theme, ui_render.diff_added_marker_style, ui_render.diff_removed_marker_style)
+        else
+            try code_highlight.highlight(alloc, block.code, resolved, theme, null)
+    else
+        null;
+    defer if (styled_code) |code| alloc.free(code);
+    const code = styled_code orelse block.code;
+
+    const max_code_width = maxCodeLineWidth(block.code);
+    if (cols <= 5) {
+        try renderUnboxedCode(alloc, code, cols, &rendered);
+        return rendered.toOwnedSlice(alloc);
+    }
+
+    const panel_width = codePanelWidth(max_code_width, language, cols);
+    if (language.len > 0) {
+        try appendCodePanelHeader(alloc, &rendered, panel_width, language);
+    } else {
+        try appendCodePanelRule(alloc, &rendered, panel_width);
+    }
+
+    var start: usize = 0;
+    var emitted_line = false;
+    while (start < code.len) {
+        const end = std.mem.findScalarPos(u8, code, start, '\n') orelse code.len;
+        try appendCodePanelLine(alloc, &rendered, code[start..end], panel_width);
+        emitted_line = true;
+        if (end == code.len) break;
+        start = end + 1;
+    }
+    if (!emitted_line) try appendCodePanelLine(alloc, &rendered, "", panel_width);
+    try appendCodePanelRule(alloc, &rendered, panel_width);
+    return rendered.toOwnedSlice(alloc);
+}
+
+const CodeStyle = struct {
+    foreground: ?[]const u8 = null,
+
+    fn apply(self: *CodeStyle, text: []const u8) void {
+        var index: usize = 0;
+        while (index < text.len) {
+            if (text[index] == 0x1b) {
+                const end = display_width.ansiSequenceEnd(text, index);
+                if (end > index) {
+                    self.applySequence(text[index..end]);
+                    index = end;
+                    continue;
+                }
+            }
+            const rune = display_width.decodeNextRune(text, index);
+            index += rune.len;
+        }
+    }
+
+    fn applySequence(self: *CodeStyle, sequence: []const u8) void {
+        if (sequence.len < 4 or sequence[0] != 0x1b or sequence[1] != '[' or sequence[sequence.len - 1] != 'm') return;
+        if (shared_theme.sgrHasParam(sequence, "38")) {
+            self.foreground = sequence;
+        } else if (std.mem.eql(u8, sequence, "\x1b[39m") or std.mem.eql(u8, sequence, "\x1b[0m")) {
+            self.foreground = null;
+        }
+    }
+};
+
+const VisibleUnit = struct {
+    start: usize,
+    len: usize,
+    width: usize,
+};
+
+fn firstCodeGlyph(text: []const u8) ?VisibleUnit {
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, index);
+            if (end > index) {
+                index = end;
+                continue;
+            }
+        }
+        const unit = display_width.displayUnitAt(text, index);
+        if (unit.cell_width > 0) return .{ .start = index, .len = unit.byte_len, .width = unit.cell_width };
+        index += unit.byte_len;
+    }
+    return null;
+}
+
+fn maxCodeLineWidth(code: []const u8) usize {
+    var max_width: usize = 0;
+    var start: usize = 0;
+    while (start < code.len) {
+        const end = std.mem.findScalarPos(u8, code, start, '\n') orelse code.len;
+        max_width = @max(max_width, display_width.visibleWidth(code[start..end]));
+        if (end == code.len) break;
+        start = end + 1;
+    }
+    return max_width;
+}
+
+fn codePanelWidth(max_code_width: usize, language: []const u8, cols: u16) usize {
+    const label_width = if (language.len == 0) 0 else @min(
+        display_width.visibleWidth(language),
+        @as(usize, cols) - 4,
+    );
+    return @min(@as(usize, cols), @max(@as(usize, 6), @max(max_code_width, label_width + 4)));
+}
+
+fn appendCodePanelHeader(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    panel_width: usize,
+    language: []const u8,
+) !void {
+    const label_limit = panel_width - 4;
+    const label_prefix = display_width.prefixByWidth(language, label_limit);
+    const label = if (label_prefix.len > 0) label_prefix else "?";
+    const label_width = display_width.visibleWidth(label);
+
+    try out.appendSlice(alloc, "\x1b[2m─ ");
+    try out.appendSlice(alloc, label);
+    try out.append(alloc, ' ');
+    var edge: usize = 0;
+    while (edge < panel_width - 3 - label_width) : (edge += 1) try out.appendSlice(alloc, "─");
+    try out.appendSlice(alloc, "\x1b[22m\n");
+}
+
+fn appendCodePanelRule(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    panel_width: usize,
+) !void {
+    try out.appendSlice(alloc, "\x1b[2m");
+    var edge: usize = 0;
+    while (edge < panel_width) : (edge += 1) try out.appendSlice(alloc, "─");
+    try out.appendSlice(alloc, "\x1b[22m\n");
+}
+
+fn appendCodePanelLine(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    line: []const u8,
+    panel_width: usize,
+) !void {
+    const indent = leadingCodeIndent(line);
+    const indent_width = display_width.visibleWidth(indent);
+    var remaining = line;
+    var continuation = false;
+    var style: CodeStyle = .{};
+    if (remaining.len == 0) {
+        try out.append(alloc, '\n');
+        return;
+    }
+    while (remaining.len > 0) {
+        const continuation_indent = if (continuation and indent_width < panel_width) indent else "";
+        const available_width = panel_width - display_width.visibleWidth(continuation_indent);
+        var prefix = display_width.prefixByWidthIgnoringAnsi(remaining, available_width);
+        if (firstCodeGlyph(prefix) == null) {
+            const rune = firstCodeGlyph(remaining) orelse {
+                style.apply(remaining);
+                break;
+            };
+            if (rune.width > available_width) {
+                var fallback_style = style;
+                fallback_style.apply(remaining[0..rune.start]);
+                try appendCodeRow(alloc, out, continuation_indent, fallback_style, "?", fallback_style);
+                style = fallback_style;
+                remaining = remaining[rune.start + rune.len ..];
+                continuation = true;
+                continue;
+            }
+            prefix = remaining[0 .. rune.start + rune.len];
+        }
+        const row_style = style;
+        style.apply(prefix);
+        try appendCodeRow(alloc, out, continuation_indent, row_style, prefix, style);
+        remaining = remaining[prefix.len..];
+        continuation = true;
+    }
+}
+
+fn leadingCodeIndent(line: []const u8) []const u8 {
+    var index: usize = 0;
+    while (index < line.len and (line[index] == ' ' or line[index] == '\t')) : (index += 1) {}
+    return line[0..index];
+}
+
+fn appendCodeRow(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    leading: []const u8,
+    before: CodeStyle,
+    content: []const u8,
+    after: CodeStyle,
+) !void {
+    try out.appendSlice(alloc, leading);
+    if (before.foreground) |foreground| try out.appendSlice(alloc, foreground);
+    try out.appendSlice(alloc, content);
+    if (after.foreground != null) try out.appendSlice(alloc, "\x1b[0m");
+    try out.append(alloc, '\n');
+}
+
+fn renderUnboxedCode(
+    alloc: Allocator,
+    code: []const u8,
+    cols: u16,
+    out: *std.ArrayList(u8),
+) !void {
+    var start: usize = 0;
+    while (start < code.len) {
+        const end = std.mem.findScalarPos(u8, code, start, '\n') orelse code.len;
+        const line = code[start..end];
+        const indent = leadingCodeIndent(line);
+        const indent_width = display_width.visibleWidth(indent);
+        var remaining = line;
+        var continuation = false;
+        var style: CodeStyle = .{};
+        if (remaining.len == 0) {
+            try out.append(alloc, '\n');
+        } else while (remaining.len > 0) {
+            const continuation_indent = if (continuation and indent_width < cols) indent else "";
+            const available_width = @as(usize, cols) - display_width.visibleWidth(continuation_indent);
+            var prefix = display_width.prefixByWidthIgnoringAnsi(remaining, available_width);
+            if (firstCodeGlyph(prefix) == null) {
+                const rune = firstCodeGlyph(remaining) orelse {
+                    style.apply(remaining);
+                    break;
+                };
+                if (rune.width > available_width) {
+                    var fallback_style = style;
+                    fallback_style.apply(remaining[0..rune.start]);
+                    try out.appendSlice(alloc, continuation_indent);
+                    if (fallback_style.foreground) |foreground| try out.appendSlice(alloc, foreground);
+                    try out.append(alloc, '?');
+                    if (fallback_style.foreground != null) try out.appendSlice(alloc, "\x1b[0m");
+                    style = fallback_style;
+                    remaining = remaining[rune.start + rune.len ..];
+                    try out.append(alloc, '\n');
+                    continuation = true;
+                    continue;
+                }
+                prefix = remaining[0 .. rune.start + rune.len];
+            }
+            const row_style = style;
+            style.apply(prefix);
+            try out.appendSlice(alloc, continuation_indent);
+            if (row_style.foreground) |foreground| try out.appendSlice(alloc, foreground);
+            try out.appendSlice(alloc, prefix);
+            if (style.foreground != null) try out.appendSlice(alloc, "\x1b[0m");
+            try out.append(alloc, '\n');
+            remaining = remaining[prefix.len..];
+            continuation = true;
+        }
+        if (end == code.len) break;
+        start = end + 1;
+    }
+}
+
+fn appendTableBorder(alloc: Allocator, out: *std.ArrayList(u8), left: []const u8, middle: []const u8, right: []const u8, widths: []const usize) !void {
+    try out.appendSlice(alloc, left);
+    for (widths, 0..) |width, index| {
+        if (index > 0) try out.appendSlice(alloc, middle);
+        var count: usize = 0;
+        while (count < width + 2) : (count += 1) try out.appendSlice(alloc, "─");
+    }
+    try out.appendSlice(alloc, right);
+    try out.append(alloc, '\n');
+}
+
+fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8)) !void {
+    const cell_lines = try allocCellLines(alloc, widths.len);
+    defer freeCellLines(alloc, cell_lines);
+
+    try appendTableBorder(alloc, out, "┌", "┬", "┐", widths);
+    for (table.rows, 0..) |row, row_index| {
+        const row_height = try wrapTableRow(alloc, row, widths, cell_lines);
+        for (0..row_height) |line_index| {
+            try out.appendSlice(alloc, "│");
+            for (widths, cell_lines, 0..) |width, lines, col| {
+                try out.append(alloc, ' ');
+                try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, .padded);
+                try out.appendSlice(alloc, " │");
+            }
+            try out.append(alloc, '\n');
+        }
+        if (row_index == 0 and table.rows.len > 1) try appendTableBorder(alloc, out, "├", "┼", "┤", widths);
+        if (row_index > 0 and row_index + 1 < table.rows.len) try appendTableBorder(alloc, out, "├", "┼", "┤", widths);
+    }
+    try appendTableBorder(alloc, out, "└", "┴", "┘", widths);
+}
+
+const borderless_gap = text_utils.repeat(" ", table_layout.borderless_gap_cells);
+
+fn renderBorderlessGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8)) !void {
+    const cell_lines = try allocCellLines(alloc, widths.len);
+    defer freeCellLines(alloc, cell_lines);
+
+    _ = try appendBorderlessRow(alloc, out, table, 0, widths, cell_lines);
+    try appendBorderlessRule(alloc, out, widths);
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    const row_ends = try alloc.alloc(usize, table.rows.len - 1);
+    defer alloc.free(row_ends);
+    var body_wraps = false;
+    for (row_ends, 1..) |*row_end, row_index| {
+        if (try appendBorderlessRow(alloc, &body, table, row_index, widths, cell_lines) > 1) body_wraps = true;
+        row_end.* = body.items.len;
+    }
+    if (!body_wraps) return out.appendSlice(alloc, body.items);
+    var row_start: usize = 0;
+    for (row_ends, 0..) |row_end, index| {
+        if (index > 0) try out.append(alloc, '\n');
+        try out.appendSlice(alloc, body.items[row_start..row_end]);
+        row_start = row_end;
+    }
+}
+
+fn appendBorderlessRow(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    table: assistant_presentation.TablePayload,
+    row_index: usize,
+    widths: []const usize,
+    cell_lines: []std.ArrayList(TableCellLine),
+) !usize {
+    const row_height = try wrapTableRow(alloc, table.rows[row_index], widths, cell_lines);
+    for (0..row_height) |line_index| {
+        for (widths, cell_lines, 0..) |width, lines, col| {
+            if (col > 0) try out.appendSlice(alloc, borderless_gap);
+            const padding: CellPadding = if (col + 1 == widths.len) .unpadded_right else .padded;
+            try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, padding);
+        }
+        try out.append(alloc, '\n');
+    }
+    return row_height;
+}
+
+fn appendBorderlessRule(alloc: Allocator, out: *std.ArrayList(u8), widths: []const usize) !void {
+    try out.appendSlice(alloc, "\x1b[2m");
+    for (widths, 0..) |width, col| {
+        if (col > 0) try out.appendSlice(alloc, borderless_gap);
+        for (0..width) |_| try out.appendSlice(alloc, "─");
+    }
+    try out.appendSlice(alloc, "\x1b[22m\n");
+}
+
+fn allocCellLines(alloc: Allocator, count: usize) ![]std.ArrayList(TableCellLine) {
+    const cell_lines = try alloc.alloc(std.ArrayList(TableCellLine), count);
+    @memset(cell_lines, .empty);
+    return cell_lines;
+}
+
+fn freeCellLines(alloc: Allocator, cell_lines: []std.ArrayList(TableCellLine)) void {
+    for (cell_lines) |*lines| lines.deinit(alloc);
+    alloc.free(cell_lines);
+}
+
+fn wrapTableRow(alloc: Allocator, row: assistant_presentation.TableRow, widths: []const usize, cell_lines: []std.ArrayList(TableCellLine)) !usize {
+    var row_height: usize = 1;
+    for (widths, cell_lines, 0..) |width, *lines, col| {
+        try wrapTableCell(alloc, cellAt(row, col), width, lines);
+        row_height = @max(row_height, lines.items.len);
+    }
+    return row_height;
+}
+
+fn cellAt(row: assistant_presentation.TableRow, col: usize) []const u8 {
+    return if (col < row.cells.len) row.cells[col] else "";
+}
+
+fn cellAlignment(table: assistant_presentation.TablePayload, row_index: usize, col: usize) assistant_presentation.TableColumnAlign {
+    return if (row_index == 0) .left else table.alignments[col];
+}
+
+const CellPadding = enum {
+    padded,
+    unpadded_right,
+};
+
+fn appendGridCellLine(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    lines: []const TableCellLine,
+    line_index: usize,
+    width: usize,
+    alignment: assistant_presentation.TableColumnAlign,
+    header: bool,
+    padding: CellPadding,
+) !void {
+    if (line_index >= lines.len) {
+        if (padding == .padded) try out.appendNTimes(alloc, ' ', width);
+        return;
+    }
+    const line = lines[line_index];
+    const pad = width -| line.width;
+    const left_pad = switch (alignment) {
+        .left => 0,
+        .right => pad,
+        .center => pad / 2,
+    };
+    try out.appendNTimes(alloc, ' ', left_pad);
+    try appendTableCellLine(alloc, out, line, header);
+    if (padding == .padded) try out.appendNTimes(alloc, ' ', pad - left_pad);
+}
+
+const TableCellLine = struct {
+    text: []const u8,
+    width: usize,
+    style: assistant_pacer.SgrState = .{},
+    hyperlink: ?[]const u8 = null,
+    close_style: bool = false,
+    close_hyperlink: bool = false,
+};
+
+fn wrapTableCell(alloc: Allocator, cell: []const u8, width: usize, lines: *std.ArrayList(TableCellLine)) !void {
+    lines.clearRetainingCapacity();
+    var style: assistant_pacer.SgrState = .{};
+    var hyperlink: ?[]const u8 = null;
+    var remaining = cell;
+    while (firstCodeGlyph(remaining)) |glyph| {
+        var text = tableCellCut(remaining, width);
+        if (!hasTableCellText(text)) {
+            if (remaining[glyph.start] == ' ') {
+                _ = trackTableCellEscapes(remaining[0..glyph.start], &style, &hyperlink);
+                const next = skipTableCellBreak(remaining[glyph.start..], &style, &hyperlink);
+                std.debug.assert(next.len < remaining.len);
+                remaining = next;
+                continue;
+            }
+            text = remaining[0 .. glyph.start + glyph.len];
+        }
+        std.debug.assert(text.len > 0);
+        var line: TableCellLine = .{
+            .text = text,
+            .width = display_width.visibleWidthIgnoringAnsi(text),
+            .style = style,
+            .hyperlink = hyperlink,
+        };
+        const styled = trackTableCellEscapes(text, &style, &hyperlink);
+        line.close_style = styled or style.isActive();
+        line.close_hyperlink = hyperlink != null;
+        try lines.append(alloc, line);
+        remaining = skipTableCellBreak(remaining[text.len..], &style, &hyperlink);
+    }
+    if (lines.items.len == 0) try lines.append(alloc, .{ .text = "", .width = 0 });
+}
+
+fn hasTableCellText(text: []const u8) bool {
+    var index: usize = 0;
+    while (firstCodeGlyph(text[index..])) |glyph| {
+        if (text[index + glyph.start] != ' ') return true;
+        index += glyph.start + glyph.len;
+    }
+    return false;
+}
+
+fn tableCellCut(text: []const u8, width: usize) []const u8 {
+    const prefix = display_width.prefixByWidthIgnoringAnsi(text, width);
+    if (prefix.len == text.len) return prefix;
+    if (text[prefix.len] == ' ' or text[prefix.len] == '\t') return prefix;
+    const at_space = display_width.wrapCutIgnoringAnsi(text, width);
+    if (at_space.len < prefix.len) return at_space;
+    return tableTokenCut(text, prefix);
+}
+
+fn tableTokenCut(text: []const u8, prefix: []const u8) []const u8 {
+    var after_mark: ?usize = null;
+    var word_end_start: ?usize = null;
+    var mark_before_word_end: ?usize = null;
+    var seen_word_unit = false;
+    var unit_count: usize = 0;
+    var index: usize = 0;
+    while (index < prefix.len) {
+        if (prefix[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(prefix, index);
+            if (end > index) {
+                index = end;
+                continue;
+            }
+        }
+        const unit = display_width.displayUnitAt(prefix, index);
+        const ascii = unit.byte_len == 1;
+        if (unit.cell_width > 0) {
+            unit_count += 1;
+            const closing = ascii and std.mem.findScalar(u8, table_layout.closing_punctuation, prefix[index]) != null;
+            if (!closing) {
+                if (seen_word_unit) {
+                    word_end_start = index;
+                    mark_before_word_end = after_mark;
+                }
+                seen_word_unit = true;
+            }
+        }
+        const is_mark = ascii and std.mem.findScalar(u8, table_layout.token_break_marks, prefix[index]) != null;
+        index += unit.byte_len;
+        if (is_mark and unit_count > 1) after_mark = index;
+    }
+    const cut = after_mark orelse prefix.len;
+    if (!onlyClosingPunctuation(text[cut..])) return text[0..cut];
+    if (word_end_start) |start| return text[0 .. mark_before_word_end orelse start];
+    return text[0..cut];
+}
+
+fn onlyClosingPunctuation(rest: []const u8) bool {
+    var seen = false;
+    var index: usize = 0;
+    while (index < rest.len) {
+        if (rest[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(rest, index);
+            if (end > index) {
+                index = end;
+                continue;
+            }
+        }
+        if (rest[index] == ' ' or rest[index] == '\t') break;
+        if (std.mem.findScalar(u8, table_layout.closing_punctuation, rest[index]) == null) return false;
+        seen = true;
+        index += 1;
+    }
+    return seen;
+}
+
+fn skipTableCellBreak(text: []const u8, style: *assistant_pacer.SgrState, hyperlink: *?[]const u8) []const u8 {
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == ' ' or text[index] == '\t') {
+            index += 1;
+        } else if (text[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, index);
+            _ = trackTableCellEscapes(text[index..end], style, hyperlink);
+            index = end;
+        } else break;
+    }
+    return text[index..];
+}
+
+fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyperlink: *?[]const u8) bool {
+    var styled = false;
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, text, index, 0x1b)) |start| {
+        const end = display_width.ansiSequenceEnd(text, start);
+        const sequence = text[start..end];
+        if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') styled = true;
+        style.apply(sequence);
+        updateNoticeHyperlinkState(sequence, hyperlink);
+        index = end;
+    }
+    return styled;
+}
+
+fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCellLine, header: bool) !void {
+    if (line.style.isActive()) {
+        var reopen: [64]u8 = undefined;
+        const len = line.style.writeOpens(reopen[0..]);
+        try out.appendSlice(alloc, reopen[0..len]);
+    }
+    if (line.hyperlink) |open| try out.appendSlice(alloc, open);
+    if (header) {
+        try assistant_presentation.writeTableHeaderCell(alloc, out, line.text);
+    } else {
+        try out.appendSlice(alloc, line.text);
+    }
+    if (line.close_style) try out.appendSlice(alloc, "\x1b[0m");
+    if (line.close_hyperlink) try out.appendSlice(alloc, notice_osc8_close);
+}
+
+const card_value_indent = 2;
+
+fn renderCards(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8)) !void {
+    const width: usize = cols;
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+    const header = table.rows[0];
+    if (table.rows.len == 1) {
+        for (0..table.column_count) |col| try appendWrappedLines(alloc, out, cellAt(header, col), width, 0, true, &lines);
+        return;
+    }
+    for (table.rows[1..], 0..) |row, row_index| {
+        if (row_index > 0) try appendCardRule(alloc, out, width);
+        for (0..table.column_count) |col| {
+            try appendCardField(alloc, out, cellAt(header, col), cellAt(row, col), width, &lines);
+        }
+    }
+}
+
+fn appendCardField(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    label: []const u8,
+    value: []const u8,
+    width: usize,
+    lines: *std.ArrayList(TableCellLine),
+) !void {
+    const label_width = display_width.visibleWidthIgnoringAnsi(label);
+    const value_width = display_width.visibleWidthIgnoringAnsi(value);
+    const separator = ": ";
+    if (label_width + separator.len + value_width <= width) inline_field: {
+        try wrapTableCell(alloc, value, @max(value_width, 1), lines);
+        if (lines.items.len != 1) break :inline_field;
+        try assistant_presentation.writeTableHeaderCell(alloc, out, label);
+        try out.append(alloc, ':');
+        if (value_width > 0) {
+            try out.append(alloc, ' ');
+            try appendTableCellLine(alloc, out, lines.items[0], false);
+        }
+        try out.append(alloc, '\n');
+        return;
+    }
+    try appendWrappedLines(alloc, out, label, width, 0, true, lines);
+    if (value_width == 0) return;
+    const indent: usize = if (width >= card_value_indent + table_layout.min_column_cells) card_value_indent else 0;
+    try appendWrappedLines(alloc, out, value, width - indent, indent, false, lines);
+}
+
+fn appendWrappedLines(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    text: []const u8,
+    width: usize,
+    indent: usize,
+    header: bool,
+    lines: *std.ArrayList(TableCellLine),
+) !void {
+    try wrapTableCell(alloc, text, width, lines);
+    for (lines.items) |line| {
+        try out.appendNTimes(alloc, ' ', indent);
+        try appendTableCellLine(alloc, out, line, header);
+        try out.append(alloc, '\n');
+    }
+}
+
+fn appendCardRule(alloc: Allocator, out: *std.ArrayList(u8), width: usize) !void {
+    try out.appendSlice(alloc, "\x1b[2m");
+    for (0..width) |_| try out.appendSlice(alloc, "─");
+    try out.appendSlice(alloc, "\x1b[22m\n");
+}
+
+fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8)) !void {
+    const width: usize = cols;
+    const header = table.rows[0];
+    if (table.rows.len == 1) {
+        for (0..table.column_count) |col| try appendCutLine(alloc, out, cellAt(header, col), width);
+        return;
+    }
+    var field: std.ArrayList(u8) = .empty;
+    defer field.deinit(alloc);
+    for (table.rows[1..]) |row| for (0..table.column_count) |col| {
+        field.clearRetainingCapacity();
+        try field.appendSlice(alloc, cellAt(header, col));
+        try field.appendSlice(alloc, ": ");
+        try field.appendSlice(alloc, cellAt(row, col));
+        try appendCutLine(alloc, out, field.items, width);
+    };
+}
+
+fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) !void {
+    const prefix = display_width.prefixByWidthIgnoringAnsi(text, width);
+    var style: assistant_pacer.SgrState = .{};
+    var hyperlink: ?[]const u8 = null;
+    const styled = trackTableCellEscapes(prefix, &style, &hyperlink);
+    try out.appendSlice(alloc, prefix);
+    if (styled or style.isActive()) try out.appendSlice(alloc, "\x1b[0m");
+    if (hyperlink != null) try out.appendSlice(alloc, notice_osc8_close);
+    try out.append(alloc, '\n');
+}
+
+const NoticeLine = struct {
+    end: usize,
+    next: usize,
+};
+
+const notice_osc8_prefix = "\x1b]8;";
+const notice_osc8_close = "\x1b]8;;\x1b\\";
+const notice_link_underline = "\x1b[4m";
+const notice_link_underline_off = "\x1b[24m";
+
+fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, linked: bool) !void {
+    var link: ?[]const u8 = if (linked) "" else null;
+    if (linked) try out.appendSlice(alloc, notice_link_underline);
+    var copied: usize = 0;
+    while (std.mem.findPos(u8, text, copied, notice_osc8_prefix)) |start| {
+        const end = display_width.ansiSequenceEnd(text, start);
+        if (end <= start or end > text.len) break;
+        const was = link != null;
+        updateNoticeHyperlinkState(text[start..end], &link);
+        if (was and link == null) {
+            try out.appendSlice(alloc, text[copied..start]);
+            try out.appendSlice(alloc, notice_link_underline_off);
+            try out.appendSlice(alloc, text[start..end]);
+        } else {
+            try out.appendSlice(alloc, text[copied..end]);
+            if (!was and link != null) try out.appendSlice(alloc, notice_link_underline);
+        }
+        copied = end;
+    }
+    try out.appendSlice(alloc, text[copied..]);
+}
+
+fn updateNoticeHyperlinkState(fragment: []const u8, active: *?[]const u8) void {
+    var offset: usize = 0;
+    while (std.mem.findPos(u8, fragment, offset, notice_osc8_prefix)) |start| {
+        const sequence_end = display_width.ansiSequenceEnd(fragment, start);
+        if (sequence_end <= start or sequence_end > fragment.len) return;
+        const sequence = fragment[start..sequence_end];
+        const terminator_len: usize = if (sequence[sequence.len - 1] == 0x07)
+            1
+        else if (sequence.len >= 2 and sequence[sequence.len - 2] == 0x1b and sequence[sequence.len - 1] == '\\')
+            2
+        else
+            return;
+        const payload = sequence[notice_osc8_prefix.len .. sequence.len - terminator_len];
+        const separator = std.mem.findScalar(u8, payload, ';') orelse return;
+        active.* = if (separator + 1 == payload.len)
+            null
+        else
+            sequence;
+        offset = sequence_end;
+    }
+}
+
+const max_full_url_cells: usize = 40;
+
+fn urlHost(url: []const u8) []const u8 {
+    const authority = text_utils.urlAuthority(url) orelse return url;
+    const host = url[authority.host_start..authority.end];
+    return if (host.len == 0) url else host;
+}
+
+fn noticeOpenerUrl(opener: []const u8) []const u8 {
+    const terminator_len: usize = if (opener[opener.len - 1] == 0x07) 1 else 2;
+    const payload = opener[notice_osc8_prefix.len .. opener.len - terminator_len];
+    const separator = std.mem.findScalar(u8, payload, ';') orelse return "";
+    return payload[separator + 1 ..];
+}
+
+fn appendBareUrlLink(out: *std.ArrayList(u8), alloc: Allocator, url: []const u8, presentation: TranscriptPresentation) !void {
+    try out.appendSlice(alloc, "\x1b]8;;");
+    try out.appendSlice(alloc, url);
+    try out.appendSlice(alloc, "\x1b\\");
+    const shows_whole_url = presentation == .full or url.len <= max_full_url_cells;
+    try out.appendSlice(alloc, if (shows_whole_url) url else urlHost(url));
+    try out.appendSlice(alloc, notice_osc8_close);
+}
+
+fn appendLinkedNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, presentation: TranscriptPresentation) !void {
+    var link: ?[]const u8 = null;
+    var label_start: usize = 0;
+    var copied: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            const sequence_end = display_width.ansiSequenceEnd(text, index);
+            if (sequence_end <= index or sequence_end > text.len) {
+                index += 1;
+                continue;
+            }
+            const opener = link;
+            updateNoticeHyperlinkState(text[index..sequence_end], &link);
+            if (opener == null and link != null) label_start = sequence_end;
+            if (opener != null and link == null and presentation == .full) {
+                const url = noticeOpenerUrl(opener.?);
+                if (!std.mem.eql(u8, text[label_start..index], url)) {
+                    try out.appendSlice(alloc, text[copied..sequence_end]);
+                    try out.appendSlice(alloc, " (");
+                    try out.appendSlice(alloc, url);
+                    try out.append(alloc, ')');
+                    copied = sequence_end;
+                }
+            }
+            index = sequence_end;
+            continue;
+        }
+        if (link == null) {
+            if (assistant_presentation.bareUrlEnd(text, index)) |bare_end| {
+                const url_end = if (std.mem.findScalar(u8, text[index..bare_end], '\\')) |backslash| index + backslash else bare_end;
+                const url = text[index..url_end];
+                if (text_utils.isLinkTarget(url)) {
+                    try out.appendSlice(alloc, text[copied..index]);
+                    try appendBareUrlLink(out, alloc, url, presentation);
+                    index = url_end;
+                    copied = url_end;
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
+    try out.appendSlice(alloc, text[copied..]);
+}
+
+pub fn noticeLinksAsText(alloc: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var link: ?[]const u8 = null;
+    var label_start: usize = 0;
+    var copied: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] != 0x1b) {
+            index += 1;
+            continue;
+        }
+        const sequence_end = display_width.ansiSequenceEnd(text, index);
+        if (sequence_end <= index or sequence_end > text.len) {
+            index += 1;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, text[index..sequence_end], notice_osc8_prefix)) {
+            index = sequence_end;
+            continue;
+        }
+        const opener = link;
+        updateNoticeHyperlinkState(text[index..sequence_end], &link);
+        try out.appendSlice(alloc, text[copied..index]);
+        copied = sequence_end;
+        if (opener == null and link != null) label_start = sequence_end;
+        if (opener != null and link == null) {
+            const url = noticeOpenerUrl(opener.?);
+            if (!std.mem.eql(u8, text[label_start..index], url)) {
+                try out.appendSlice(alloc, " (");
+                try out.appendSlice(alloc, url);
+                try out.append(alloc, ')');
+            }
+        }
+        index = sequence_end;
+    }
+    try out.appendSlice(alloc, text[copied..]);
+    return out.toOwnedSlice(alloc);
+}
+
+fn skipNoticeWhitespace(text: []const u8, start: usize) usize {
+    var index = start;
+    while (index < text.len and (text[index] == ' ' or text[index] == '\t')) : (index += 1) {}
+    return index;
+}
+
+fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool) NoticeLine {
+    std.debug.assert(max_width > 0);
+    if (start >= text.len) return .{ .end = start, .next = start };
+
+    var index = start;
+    var width: usize = 0;
+    var last_wrap_end: ?usize = null;
+    var last_wrap_next: usize = start;
+    var link: ?[]const u8 = if (linked) "" else null;
+    while (index < text.len) {
+        const byte = text[index];
+        if (byte == 0x1b) {
+            const sequence_end = display_width.ansiSequenceEnd(text, index);
+            if (sequence_end <= index) return .{ .end = index, .next = index + 1 };
+            updateNoticeHyperlinkState(text[index..sequence_end], &link);
+            index = sequence_end;
+            continue;
+        }
+        if (byte == '\n' or byte == '\r') {
+            const next = if (byte == '\r' and index + 1 < text.len and text[index + 1] == '\n')
+                index + 2
+            else
+                index + 1;
+            return .{ .end = index, .next = next };
+        }
+        if (byte == ' ' or byte == '\t') {
+            const next = skipNoticeWhitespace(text, index);
+            if (width + 1 > max_width) {
+                return .{ .end = index, .next = next };
+            }
+            last_wrap_end = index;
+            last_wrap_next = next;
+            width += 1;
+            index += 1;
+            continue;
+        }
+
+        const unit = display_width.displayUnitAt(text, index);
+        const cell_width = unit.cell_width;
+        if (width + cell_width > max_width) {
+            if (last_wrap_end) |end| {
+                if (end > start) return .{ .end = end, .next = last_wrap_next };
+            }
+            if (index == start) {
+                return .{ .end = index + unit.byte_len, .next = index + unit.byte_len };
+            }
+            return .{ .end = index, .next = index };
+        }
+        width += cell_width;
+        index += unit.byte_len;
+        if ((byte == '/' or byte == '\\') and link == null) {
+            last_wrap_end = index;
+            last_wrap_next = index;
+        }
+    }
+    return .{ .end = index, .next = index };
+}
+
+fn noticeLabelStyle(styles: Styles, tone: types.NoticeTone) []const u8 {
+    return switch (tone) {
+        .information => styles.notice_information_style,
+        .success => styles.notice_success_style,
+        .warning => styles.notice_warning_style,
+        .@"error" => styles.notice_error_style,
+        .cancelled => styles.notice_cancelled_style,
+        .neutral => styles.system_notice_text_style,
+    };
+}
+
+fn noticeContinuationIndent(text: []const u8, cursor: usize, cols: u16) usize {
+    if (cols <= 2 or cursor >= text.len) return 0;
+    const line_start = cursor > 0 and (text[cursor - 1] == '\n' or text[cursor - 1] == '\r');
+    if (line_start and (std.mem.startsWith(u8, text[cursor..], "├ ") or std.mem.startsWith(u8, text[cursor..], "└ "))) return 0;
+    if (text[cursor] == '\n' or text[cursor] == '\r') return 2;
+    const unit = display_width.displayUnitAt(text, cursor);
+    return if (unit.cell_width <= cols - 2) 2 else 0;
+}
+
+fn appendNoticeRow(
+    out: *std.ArrayList(u8),
+    alloc: Allocator,
+    logical: []const u8,
+    label_end: usize,
+    start: usize,
+    end: usize,
+    indent: usize,
+    styles: Styles,
+    tone: types.NoticeTone,
+    active_hyperlink: *?[]const u8,
+) !void {
+    try out.appendNTimes(alloc, ' ', indent);
+    if (active_hyperlink.*) |opener| try out.appendSlice(alloc, opener);
+    if (start < @min(end, label_end)) {
+        try out.appendSlice(alloc, noticeLabelStyle(styles, tone));
+        try out.appendSlice(alloc, logical[start..@min(end, label_end)]);
+        try out.appendSlice(alloc, styles.reset_style);
+    }
+    if (end > label_end) {
+        try out.appendSlice(alloc, styles.system_notice_text_style);
+        try appendNoticeText(out, alloc, logical[@max(start, label_end)..end], active_hyperlink.* != null);
+        try out.appendSlice(alloc, styles.reset_style);
+    }
+    if (start == end) try out.appendSlice(alloc, styles.reset_style);
+    updateNoticeHyperlinkState(logical[start..end], active_hyperlink);
+    if (active_hyperlink.* != null) {
+        try out.appendSlice(alloc, notice_link_underline_off);
+        try out.appendSlice(alloc, notice_osc8_close);
+    }
+}
+
+pub fn renderSemanticNotice(
+    alloc: Allocator,
+    notice: types.SemanticNotice,
+    styles: Styles,
+    cols: u16,
+) ![]u8 {
+    return renderSemanticNoticeForPresentation(alloc, notice, styles, cols, .compact);
+}
+
+pub fn renderSemanticNoticeForPresentation(
+    alloc: Allocator,
+    notice: types.SemanticNotice,
+    styles: Styles,
+    cols: u16,
+    presentation: TranscriptPresentation,
+) ![]u8 {
+    var logical: std.ArrayList(u8) = .empty;
+    defer logical.deinit(alloc);
+    try logical.appendSlice(alloc, types.noticeGlyph(notice.tone));
+    try logical.append(alloc, ' ');
+    if (notice.topic.len > 0) {
+        try logical.appendSlice(alloc, notice.topic);
+        try logical.append(alloc, ':');
+    }
+    const label_end = logical.items.len;
+    const body = std.mem.trimEnd(u8, notice.body, "\r\n");
+    if (body.len > 0) {
+        if (notice.topic.len > 0) try logical.append(alloc, ' ');
+        try appendLinkedNoticeText(&logical, alloc, body, presentation);
+    }
+    const detail = if (notice.detail_visibility == .compact_and_full or presentation == .full)
+        std.mem.trim(u8, notice.detail, "\r\n")
+    else
+        "";
+    const detail_start = if (detail.len > 0) blk: {
+        try logical.append(alloc, '\n');
+        const start = logical.items.len;
+        try appendLinkedNoticeText(&logical, alloc, detail, presentation);
+        break :blk start;
+    } else logical.items.len;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var cursor: usize = 0;
+    var row: usize = 0;
+    var active_hyperlink: ?[]const u8 = null;
+    while (cursor < logical.items.len) : (row += 1) {
+        if (row > 0) try out.append(alloc, '\n');
+        const indent: usize = if (row > 0) noticeContinuationIndent(logical.items, cursor, cols) else 0;
+        const available: usize = @max(@as(usize, cols) -| indent, 1);
+        const line = scanNoticeLine(logical.items, cursor, available, active_hyperlink != null);
+        var row_styles = styles;
+        if (cursor >= detail_start) row_styles.system_notice_text_style = styles.dim_style;
+        try appendNoticeRow(
+            &out,
+            alloc,
+            logical.items,
+            label_end,
+            cursor,
+            line.end,
+            indent,
+            row_styles,
+            notice.tone,
+            &active_hyperlink,
+        );
+        std.debug.assert(line.next > cursor);
+        cursor = line.next;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+const TranscriptPresentation = enum {
+    compact,
+    full,
+};
+
+pub fn renderEntryToBlock(
+    alloc: Allocator,
+    entry: TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+) !RenderedBlock {
+    return renderEntryToBlockForPresentation(alloc, entry, cols, styles, .compact);
+}
+
+fn renderEntryToBlockForPresentation(
+    alloc: Allocator,
+    entry: TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    presentation: TranscriptPresentation,
+) !RenderedBlock {
+    return renderEntryToBlockForPresentationInterruptible(
+        alloc,
+        entry,
+        cols,
+        styles,
+        presentation,
+        null,
+    ) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
+}
+
+fn renderEntryToBlockForPresentationInterruptible(
+    alloc: Allocator,
+    entry: TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    presentation: TranscriptPresentation,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !RenderedBlock {
+    const kind = blockKindForEntry(entry);
+    if (presentation == .compact and !isEntryVisibleInCompactPresentation(entry)) {
+        return .{
+            .kind = kind,
+            .bytes = "",
+            .stored_tail_newlines = 0,
+        };
+    }
+    return switch (entry) {
+        .raw_bytes => |e| if (e.class == .tool_status and presentation == .full) blk: {
+            const full = try formatFullToolStatus(alloc, e.bytes, cols);
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, full);
+        } else if (e.class == .tool_status and toolStatusNeedsPreview(e.bytes, cols)) blk: {
+            const preview = try formatToolStatusPreview(alloc, e.bytes, cols);
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, preview);
+        } else if (e.class == .diff_block and presentation == .compact) blk: {
+            const compact = try reflowDiffBlock(alloc, e.bytes, cols);
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, compact);
+        } else try normalizeRenderedBlockTail(alloc, kind, e.bytes),
+        .semantic_notice => |e| blk: {
+            const rendered = try renderSemanticNoticeForPresentation(
+                alloc,
+                .{
+                    .topic = e.topic,
+                    .tone = e.tone,
+                    .body = e.body,
+                    .visibility = e.visibility,
+                    .detail = e.detail,
+                    .detail_visibility = e.detail_visibility,
+                },
+                styles,
+                cols,
+                presentation,
+            );
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
+        },
+        .user_turn => |e| blk: {
+            const card = try user_message_card.buildUserPromptCardWithSkillTokensForTerminalPresentationInterruptible(
+                alloc,
+                e.turn.text,
+                e.turn.images,
+                cols,
+                e.skill_tokens,
+                checkpoint,
+            );
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, card);
+        },
+        .assistant_turn => |e| blk: {
+            const wrapped = try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(
+                alloc,
+                e.segments.text.items,
+                cols,
+                checkpoint,
+            );
+            const trimmed = trimAssistantBlockHead(wrapped.bytes);
+            const trimmed_head_bytes = wrapped.bytes.len - trimmed.len;
+            var block = try normalizeOwnedRenderedBlockWithAllocation(
+                alloc,
+                kind,
+                trimmed,
+                wrapped.bytes,
+            );
+            block.assistant_finalized_prefix_bytes =
+                wrapped.finalized_prefix_bytes -| trimmed_head_bytes;
+            break :blk block;
+        },
+        .assistant_table => |e| blk: {
+            const gutter = assistant_wrap.gutterWidth(cols);
+            const rendered = try renderTableForTranscript(alloc, e.table, cols -| gutter);
+            defer alloc.free(rendered);
+            const prefixed = try assistant_wrap.prefixStructuralRows(alloc, rendered, gutter);
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, prefixed);
+        },
+        .assistant_code_block => |e| blk: {
+            const gutter = assistant_wrap.gutterWidth(cols);
+            const rendered = try renderCodeBlockForTranscriptWithTheme(
+                alloc,
+                e.block,
+                cols -| gutter,
+                styles.code_highlight_theme,
+            );
+            defer alloc.free(rendered);
+            const prefixed = try assistant_wrap.prefixStructuralRows(alloc, rendered, gutter);
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, prefixed);
+        },
+        .assistant_thematic_rule => blk: {
+            const rendered = try renderThematicRuleForTranscript(alloc, cols);
+            break :blk .{
+                .kind = kind,
+                .bytes = rendered,
+                .stored_tail_newlines = 0,
+                .allocation = rendered,
+                .owned = true,
+            };
+        },
+        .question_answers => |e| blk: {
+            const rendered = try question_resolution.compose(alloc, e.answers, cols);
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
+        },
+    };
+}
+
+fn normalizeOwnedRenderedBlock(
+    alloc: Allocator,
+    kind: TranscriptBlockKind,
+    bytes: []const u8,
+) !RenderedBlock {
+    return normalizeOwnedRenderedBlockWithAllocation(alloc, kind, bytes, bytes);
+}
+
+fn normalizeOwnedRenderedBlockWithAllocation(
+    alloc: Allocator,
+    kind: TranscriptBlockKind,
+    bytes: []const u8,
+    allocation: []const u8,
+) !RenderedBlock {
+    errdefer alloc.free(allocation);
+    var block = try normalizeRenderedBlockTail(alloc, kind, bytes);
+    if (block.owned) {
+        alloc.free(allocation);
+    } else {
+        block.allocation = allocation;
+        block.owned = true;
+    }
+    return block;
+}
+
+pub fn renderEntriesForFullPresentationInterruptible(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    sink: *const FullPresentationSink,
+    out: *std.Io.Writer.Allocating,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !void {
+    var sequence: BlockSequenceState = .{};
+
+    for (entries, 0..) |entry, entry_index| {
+        try build_checkpoint.tick(checkpoint);
+        const entry_id = entry.id();
+        if (sink.skip_entry(sink.context, entry, entry_index)) {
+            try sink.before_entry(sink.context, entry_id, out);
+            continue;
+        }
+
+        if (sink.override_kind(sink.context, entry)) |kind| {
+            const attached = if (sequence.previous_kind) |previous| sink.attaches_below(sink.context, entry, previous) else false;
+            try out.writer.splatByteAll('\n', if (attached) sequence.attachedNewlineCountBefore() else sequence.separatorNewlineCountBefore(kind));
+            try sink.before_entry(sink.context, entry_id, out);
+            const override_ends_with_newline = try sink.append_override(sink.context, entry, out);
+            const detail = try sink.append_detail(sink.context, entry_id, out);
+            sequence.observe(
+                kind,
+                if (detail.attached) detail.ends_with_newline else override_ends_with_newline,
+                0,
+            );
+            continue;
+        }
+
+        const block = try renderEntryToBlockForPresentationInterruptible(
+            alloc,
+            entry,
+            cols,
+            styles,
+            .full,
+            checkpoint,
+        );
+        defer block.deinit(alloc);
+        if (!renderedBlockHasContent(block)) continue;
+
+        try out.writer.splatByteAll('\n', sequence.separatorNewlineCountBefore(block.kind));
+        try sink.before_entry(sink.context, entry_id, out);
+        try out.writer.writeAll(block.bytes);
+        const detail = try sink.append_detail(sink.context, entry_id, out);
+        sequence.observe(block.kind, detail.ends_with_newline, if (detail.attached) 0 else block.stored_tail_newlines);
+    }
+
+    try out.writer.splatByteAll('\n', sequence.finalNewlineCount());
+}
+
+test "auto permission notice contributes content only to full presentation" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendSemanticNoticeTestEntry(&entries, alloc, 1, .{
+        .topic = "system",
+        .tone = .information,
+        .body = "Auto agent approved this request: Running command.",
+        .visibility = .full_only,
+    });
+    const entry = entries.items[0];
+
+    const compact = try renderEntryToBlockForPresentation(
+        alloc,
+        entry,
+        80,
+        .{},
+        .compact,
+    );
+    defer compact.deinit(alloc);
+    try std.testing.expectEqual(TranscriptBlockKind.system_notice, compact.kind);
+    try std.testing.expectEqual(@as(usize, 0), compact.bytes.len);
+
+    const full = try renderEntryToBlockForPresentation(
+        alloc,
+        entry,
+        80,
+        .{},
+        .full,
+    );
+    defer full.deinit(alloc);
+    try std.testing.expectEqual(TranscriptBlockKind.system_notice, full.kind);
+    try std.testing.expectEqualStrings(
+        "i system: Auto agent approved this request: Running command.",
+        full.bytes,
+    );
+}
+
+test "full presentation composition keeps normal block gaps around detail" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try entries.append(alloc, .{ .assistant_turn = .{ .id = 1, .segments = .{} } });
+    try entries.append(alloc, .{ .raw_bytes = .{
+        .id = 2,
+        .bytes = try alloc.dupe(u8, "● Ran a deliberately long command that reaches FULL_STATUS_TAIL\n"),
+        .class = .tool_status,
+    } });
+    try entries.append(alloc, .{ .assistant_turn = .{ .id = 3, .segments = .{} } });
+    try entries.items[0].assistant_turn.segments.text.appendSlice(alloc, "Before");
+    try entries.items[2].assistant_turn.segments.text.appendSlice(alloc, "After");
+
+    const Context = struct {
+        fn skip(_: *anyopaque, _: TranscriptEntry, _: usize) bool {
+            return false;
+        }
+
+        fn before(_: *anyopaque, _: u32, _: *std.Io.Writer.Allocating) !void {}
+
+        fn override_kind(_: *anyopaque, _: TranscriptEntry) ?TranscriptBlockKind {
+            return null;
+        }
+
+        fn append_override(_: *anyopaque, _: TranscriptEntry, _: *std.Io.Writer.Allocating) !bool {
+            unreachable;
+        }
+
+        fn append_detail(_: *anyopaque, entry_id: u32, out: *std.Io.Writer.Allocating) !FullDetailAppend {
+            if (entry_id != 2) return .{};
+            try out.writer.writeAll("\n  input\n  FULL_DETAIL\n");
+            return .{ .attached = true, .ends_with_newline = true };
+        }
+
+        fn attaches_below(_: *anyopaque, _: TranscriptEntry, _: TranscriptBlockKind) bool {
+            return false;
+        }
+    };
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var context: u8 = 0;
+    const sink = FullPresentationSink{
+        .context = &context,
+        .skip_entry = Context.skip,
+        .override_kind = Context.override_kind,
+        .append_override = Context.append_override,
+        .before_entry = Context.before,
+        .append_detail = Context.append_detail,
+        .attaches_below = Context.attaches_below,
+    };
+    try renderEntriesForFullPresentationInterruptible(
+        alloc,
+        entries.items,
+        24,
+        .{},
+        &sink,
+        &out,
+        null,
+    );
+
+    try std.testing.expect(std.mem.find(u8, out.written(), "  Before\n\n● Ran") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "FULL_STATUS_TAIL") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "  FULL_DETAIL\n\n  After") != null);
+}
+
+fn renderedBlockHasContent(block: RenderedBlock) bool {
+    return block.bytes.len > 0;
+}
+
+pub fn leadingWelcomeCutLine(alloc: Allocator, entries: []const TranscriptEntry, cols: u16, styles: Styles) !?usize {
+    if (entries.len == 0) return null;
+    for (entries[1..]) |entry| {
+        switch (entry) {
+            .user_turn, .assistant_turn, .assistant_table, .assistant_code_block, .assistant_thematic_rule => return null,
+            .raw_bytes, .semantic_notice, .question_answers => {},
+        }
+    }
+    const boundary = try leadingWelcomeBoundary(alloc, entries, cols, styles) orelse return null;
+    return boundary.full_cut_line;
+}
+
+pub const LeadingWelcomeBoundary = struct {
+    full_cut_line: usize,
+    tail_replay_line: usize,
+};
+
+pub fn leadingWelcomeBoundary(alloc: Allocator, entries: []const TranscriptEntry, cols: u16, styles: Styles) !?LeadingWelcomeBoundary {
+    if (entries.len == 0) return null;
+    if (entries[0] != .raw_bytes or entries[0].raw_bytes.class != .welcome) return null;
+
+    const welcome_block = try renderEntryToBlock(alloc, entries[0], cols, styles);
+    defer welcome_block.deinit(alloc);
+    if (!renderedBlockHasContent(welcome_block)) return null;
+    const welcome_line_count = renderedHardLineCount(welcome_block.bytes);
+    if (welcome_line_count == 0) return null;
+
+    var next_kind: ?TranscriptBlockKind = null;
+    for (entries[1..]) |entry| {
+        const next_block = try renderEntryToBlock(alloc, entry, cols, styles);
+        defer next_block.deinit(alloc);
+        if (!renderedBlockHasContent(next_block)) continue;
+        next_kind = next_block.kind;
+        break;
+    }
+    const following_kind = next_kind orelse return null;
+
+    var prefix: std.ArrayList(u8) = .empty;
+    defer prefix.deinit(alloc);
+    try prefix.appendSlice(alloc, welcome_block.bytes);
+    try appendBlockSeparator(&prefix, alloc, default_block_gap_policy.gapBetween(welcome_block.kind, following_kind));
+
+    return .{
+        .full_cut_line = renderedHardLineCount(prefix.items),
+        .tail_replay_line = welcome_line_count - 1,
+    };
+}
+
+fn renderedHardLineCount(bytes: []const u8) usize {
+    if (bytes.len == 0) return 0;
+    var total: usize = 1;
+    for (bytes[0 .. bytes.len - 1]) |byte| {
+        if (byte == '\n') total += 1;
+    }
+    return total;
+}
+
+const RenderedEntries = struct {
+    bytes: []u8,
+    target_entry_start_line: ?usize,
+    target_entry_start_byte: ?usize,
+    tail_start_byte: ?usize = null,
+};
+
+const BlockSequenceState = struct {
+    previous_kind: ?TranscriptBlockKind = null,
+    previous_ends_with_newline: bool = false,
+    emitted_any: bool = false,
+    final_tail_newlines: usize = 0,
+
+    fn gapRowsBefore(self: BlockSequenceState, next_kind: TranscriptBlockKind) u16 {
+        if (!self.emitted_any) return 0;
+        return default_block_gap_policy.gapBetween(self.previous_kind.?, next_kind);
+    }
+
+    fn separatorNewlineCountBefore(self: BlockSequenceState, next_kind: TranscriptBlockKind) u16 {
+        if (!self.emitted_any) return 0;
+        return blockSeparatorNewlineCount(self.previous_kind.?, next_kind) -| @intFromBool(self.previous_ends_with_newline);
+    }
+
+    fn attachedNewlineCountBefore(self: BlockSequenceState) u16 {
+        if (!self.emitted_any) return 0;
+        return 1 -| @intFromBool(self.previous_ends_with_newline);
+    }
+
+    fn continuedTextNewlineCountBefore(self: BlockSequenceState) usize {
+        if (!self.emitted_any) return 0;
+        return @max(1, self.final_tail_newlines) -| @intFromBool(self.previous_ends_with_newline);
+    }
+
+    fn observe(
+        self: *BlockSequenceState,
+        kind: TranscriptBlockKind,
+        ends_with_newline: bool,
+        tail_newlines: usize,
+    ) void {
+        self.previous_kind = kind;
+        self.previous_ends_with_newline = ends_with_newline;
+        self.final_tail_newlines = tail_newlines;
+        self.emitted_any = true;
+    }
+
+    fn finalNewlineCount(self: BlockSequenceState) u16 {
+        if (!self.emitted_any) return 0;
+        return finalBlockTailNewlineCount(self.final_tail_newlines);
+    }
+};
+
+const RenderEntriesOptions = struct {
+    target_entry_id: ?u32 = null,
+    target_byte_entry_id: ?u32 = null,
+    finality_entry_ids: []const u32 = &.{},
+    finality_entry_floor_bytes: []?usize = &.{},
+    omitted_entry_id: ?u32 = null,
+    entry_actions: []const EntryRenderAction = &.{},
+    summary_entry_ids: []const ?u32 = &.{},
+    summary_transcript_indices: []usize = &.{},
+    line_provenance: ?*std.ArrayList(LineProvenance) = null,
+    entry_overrides: []const EntryRenderOverride = &.{},
+    tail: []const TranscriptEntry = &.{},
+    resume_from: ?*const PreparationResume = null,
+    capture_at: ?usize = null,
+    captured: ?*?PreparationResume = null,
+
+    fn resetSummaryIndices(self: RenderEntriesOptions) void {
+        std.debug.assert(self.summary_entry_ids.len == self.summary_transcript_indices.len);
+        @memset(self.summary_transcript_indices, 0);
+    }
+
+    fn shouldOmit(
+        self: RenderEntriesOptions,
+        entry_index: usize,
+        entry: TranscriptEntry,
+    ) bool {
+        if (self.omitted_entry_id == entry.id()) return true;
+        if (self.entry_actions.len == 0) return false;
+        std.debug.assert(self.entry_actions.len > entry_index);
+        return self.entry_actions[entry_index] == .hide;
+    }
+
+    fn overrideForEntry(
+        self: RenderEntriesOptions,
+        entry_index: usize,
+        entry: TranscriptEntry,
+    ) ?EntryRenderOverride {
+        if (self.entry_actions.len > 0) {
+            std.debug.assert(self.entry_actions.len > entry_index);
+            return switch (self.entry_actions[entry_index]) {
+                .override => |override| .{
+                    .entry_id = entry.id(),
+                    .kind = override.kind,
+                    .bytes = override.bytes,
+                    .line_provenance = override.line_provenance,
+                },
+                .keep, .hide => null,
+            };
+        }
+        for (self.entry_overrides) |override| {
+            if (override.entry_id == entry.id()) return override;
+        }
+        return null;
+    }
+};
+
+pub const PreparationMark = struct {
+    entry_id: u32,
+    start_line: usize,
+    start_byte: usize,
+    finalized_prefix_bytes: ?usize,
+};
+
+pub const PreparationResume = struct {
+    entry_count: usize,
+    bytes: []u8,
+    has_provenance: bool,
+    line_provenance: []LineProvenance,
+    sequence: BlockSequenceState,
+    line_index: usize,
+    marks: []PreparationMark,
+    mark_by_id: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+
+    pub fn deinit(self: *PreparationResume, alloc: Allocator) void {
+        alloc.free(self.bytes);
+        alloc.free(self.line_provenance);
+        alloc.free(self.marks);
+        self.mark_by_id.deinit(alloc);
+        self.* = undefined;
+    }
+
+    fn mark(self: *const PreparationResume, entry_id: u32) ?PreparationMark {
+        const index = self.mark_by_id.get(entry_id) orelse return null;
+        return self.marks[index];
+    }
+};
+
+const RenderEntriesBuilder = struct {
+    out: std.ArrayList(u8) = .empty,
+    sequence: BlockSequenceState = .{},
+    line_index: usize = 0,
+    target_entry_start_line: ?usize = null,
+    target_entry_start_byte: ?usize = null,
+    record_marks: bool = false,
+    marks: std.ArrayList(PreparationMark) = .empty,
+    tail_start_byte: ?usize = null,
+
+    fn deinit(self: *RenderEntriesBuilder, alloc: Allocator) void {
+        self.out.deinit(alloc);
+        self.marks.deinit(alloc);
+    }
+
+    fn resumeFrom(
+        self: *RenderEntriesBuilder,
+        alloc: Allocator,
+        prefix: *const PreparationResume,
+        options: RenderEntriesOptions,
+    ) !void {
+        std.debug.assert(prefix.has_provenance == (options.line_provenance != null));
+        try self.out.appendSlice(alloc, prefix.bytes);
+        self.sequence = prefix.sequence;
+        self.line_index = prefix.line_index;
+        if (options.line_provenance) |lines| try lines.appendSlice(alloc, prefix.line_provenance);
+        if (self.record_marks) try self.marks.appendSlice(alloc, prefix.marks);
+        if (options.target_entry_id) |entry_id| {
+            if (prefix.mark(entry_id)) |found| self.target_entry_start_line = found.start_line;
+        }
+        if (options.target_byte_entry_id) |entry_id| {
+            if (prefix.mark(entry_id)) |found| self.target_entry_start_byte = found.start_byte;
+        }
+        for (options.finality_entry_ids, 0..) |entry_id, index| {
+            const found = prefix.mark(entry_id) orelse continue;
+            options.finality_entry_floor_bytes[index] = found.start_byte + (found.finalized_prefix_bytes orelse 0);
+        }
+        for (options.summary_entry_ids, 0..) |summary_entry_id, index| {
+            const entry_id = summary_entry_id orelse continue;
+            const found = prefix.mark(entry_id) orelse continue;
+            options.summary_transcript_indices[index] = found.start_line + 1;
+        }
+    }
+
+    fn capture(
+        self: *RenderEntriesBuilder,
+        alloc: Allocator,
+        options: RenderEntriesOptions,
+        entry_count: usize,
+    ) !void {
+        const out = options.captured orelse return;
+        const bytes = try alloc.dupe(u8, self.out.items);
+        errdefer alloc.free(bytes);
+        const provenance = try alloc.dupe(
+            LineProvenance,
+            if (options.line_provenance) |lines| lines.items else &.{},
+        );
+        errdefer alloc.free(provenance);
+        const marks = try alloc.dupe(PreparationMark, self.marks.items);
+        errdefer alloc.free(marks);
+        var by_id: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        errdefer by_id.deinit(alloc);
+        try by_id.ensureTotalCapacity(alloc, @intCast(marks.len));
+        for (marks, 0..) |found, index| by_id.putAssumeCapacity(found.entry_id, @intCast(index));
+        if (out.*) |*previous| previous.deinit(alloc);
+        out.* = .{
+            .entry_count = entry_count,
+            .bytes = bytes,
+            .has_provenance = options.line_provenance != null,
+            .line_provenance = provenance,
+            .sequence = self.sequence,
+            .line_index = self.line_index,
+            .marks = marks,
+            .mark_by_id = by_id,
+        };
+    }
+
+    fn appendSeparatorBefore(
+        self: *RenderEntriesBuilder,
+        alloc: Allocator,
+        next_kind: TranscriptBlockKind,
+        provenance: ?*std.ArrayList(LineProvenance),
+    ) !void {
+        if (!self.sequence.emitted_any) return;
+
+        const gap_rows = self.sequence.gapRowsBefore(next_kind);
+        const separator_newlines = self.sequence.separatorNewlineCountBefore(next_kind);
+        try self.out.appendNTimes(alloc, '\n', separator_newlines);
+        self.line_index += separator_newlines;
+        if (provenance) |lines| {
+            var gap_index: u16 = 0;
+            while (gap_index < gap_rows) : (gap_index += 1) {
+                try lines.append(alloc, .block_separator);
+            }
+        }
+        debug_trace.logf(
+            "transcript.block_gap",
+            "prev={s} next={s} rows={d}",
+            .{ @tagName(self.sequence.previous_kind.?), @tagName(next_kind), gap_rows },
+        );
+    }
+
+    fn appendBlockProvenance(
+        alloc: Allocator,
+        provenance: ?*std.ArrayList(LineProvenance),
+        entry: TranscriptEntry,
+        block: RenderedBlock,
+    ) !void {
+        const lines = provenance orelse return;
+        const source = LineProvenance{ .entry = .{
+            .entry_id = entry.id(),
+            .entry_class = entryClassForEntry(entry),
+        } };
+        var block_line: usize = 0;
+        const block_lines = renderedHardLineCount(block.bytes);
+        while (block_line < block_lines) : (block_line += 1) {
+            try lines.append(alloc, source);
+        }
+    }
+
+    fn appendBlock(
+        self: *RenderEntriesBuilder,
+        alloc: Allocator,
+        entry: TranscriptEntry,
+        block: RenderedBlock,
+        options: RenderEntriesOptions,
+        block_provenance: []const LineProvenance,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !void {
+        try self.appendSeparatorBefore(alloc, block.kind, options.line_provenance);
+        try self.appendBlockAfterSeparator(alloc, entry, block, options, block_provenance, checkpoint);
+    }
+
+    fn appendContinuedBlock(
+        self: *RenderEntriesBuilder,
+        alloc: Allocator,
+        entry: TranscriptEntry,
+        block: RenderedBlock,
+        options: RenderEntriesOptions,
+        block_provenance: []const LineProvenance,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !void {
+        const newlines = self.sequence.continuedTextNewlineCountBefore();
+        try self.out.appendNTimes(alloc, '\n', newlines);
+        self.line_index += newlines;
+        if (options.line_provenance) |lines| {
+            try lines.appendNTimes(alloc, .block_separator, newlines -| 1);
+        }
+        try self.appendBlockAfterSeparator(alloc, entry, block, options, block_provenance, checkpoint);
+    }
+
+    fn appendBlockAfterSeparator(
+        self: *RenderEntriesBuilder,
+        alloc: Allocator,
+        entry: TranscriptEntry,
+        block: RenderedBlock,
+        options: RenderEntriesOptions,
+        block_provenance: []const LineProvenance,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !void {
+        const entry_id = entry.id();
+        if (self.record_marks) try self.marks.append(alloc, .{
+            .entry_id = entry_id,
+            .start_line = self.line_index,
+            .start_byte = self.out.items.len,
+            .finalized_prefix_bytes = block.assistant_finalized_prefix_bytes,
+        });
+        if (options.target_entry_id == entry_id) self.target_entry_start_line = self.line_index;
+        if (options.target_byte_entry_id == entry_id) self.target_entry_start_byte = self.out.items.len;
+        for (options.finality_entry_ids, 0..) |finality_entry_id, index| {
+            if (finality_entry_id == entry_id) {
+                options.finality_entry_floor_bytes[index] = self.out.items.len +
+                    (block.assistant_finalized_prefix_bytes orelse 0);
+            }
+        }
+        for (options.summary_entry_ids, 0..) |summary_entry_id, index| {
+            if (summary_entry_id != null and summary_entry_id.? == entry_id) {
+                options.summary_transcript_indices[index] = self.line_index + 1;
+            }
+        }
+
+        try self.out.appendSlice(alloc, block.bytes);
+        if (block_provenance.len > 0) {
+            if (options.line_provenance) |lines| {
+                std.debug.assert(block_provenance.len >= renderedHardLineCount(block.bytes));
+                try lines.appendSlice(alloc, block_provenance[0..renderedHardLineCount(block.bytes)]);
+            }
+        } else try appendBlockProvenance(alloc, options.line_provenance, entry, block);
+        for (block.bytes) |byte| {
+            try build_checkpoint.tick(checkpoint);
+            if (byte == '\n') self.line_index += 1;
+        }
+        self.sequence.observe(block.kind, false, block.stored_tail_newlines);
+    }
+
+    fn finish(self: *RenderEntriesBuilder, alloc: Allocator) !RenderedEntries {
+        try self.out.appendNTimes(alloc, '\n', self.sequence.finalNewlineCount());
+        self.marks.deinit(alloc);
+        self.marks = .empty;
+        return .{
+            .bytes = try self.out.toOwnedSlice(alloc),
+            .target_entry_start_line = self.target_entry_start_line,
+            .target_entry_start_byte = self.target_entry_start_byte,
+            .tail_start_byte = self.tail_start_byte,
+        };
+    }
+};
+
+fn renderEntries(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    options: RenderEntriesOptions,
+) !RenderedEntries {
+    return @call(.never_inline, renderEntriesInterruptible, .{ alloc, entries, cols, styles, options, null }) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
+}
+
+fn renderEntriesInterruptible(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    options: RenderEntriesOptions,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !RenderedEntries {
+    std.debug.assert(options.finality_entry_ids.len == options.finality_entry_floor_bytes.len);
+    options.resetSummaryIndices();
+    if (options.entry_actions.len > 0) {
+        std.debug.assert(options.entry_actions.len == entries.len);
+    }
+
+    var builder: RenderEntriesBuilder = .{ .record_marks = options.capture_at != null };
+    errdefer builder.deinit(alloc);
+
+    var first: usize = 0;
+    if (options.resume_from) |prefix| {
+        std.debug.assert(prefix.entry_count <= entries.len);
+        first = prefix.entry_count;
+        try builder.resumeFrom(alloc, prefix, options);
+    }
+    for (entries[first..], first..) |entry, entry_index| {
+        if (options.capture_at == entry_index) try builder.capture(alloc, options, entry_index);
+        try build_checkpoint.tick(checkpoint);
+        if (!isEntryVisibleInCompactPresentation(entry) or options.shouldOmit(entry_index, entry)) continue;
+        if (options.overrideForEntry(entry_index, entry)) |override| {
+            const block = try normalizeRenderedBlockTail(
+                alloc,
+                override.kind,
+                override.bytes,
+            );
+            defer block.deinit(alloc);
+            if (!renderedBlockHasContent(block)) continue;
+            try builder.appendBlock(alloc, entry, block, options, override.line_provenance, checkpoint);
+            continue;
+        }
+        const block = try renderEntryToBlockForPresentationInterruptible(
+            alloc,
+            entry,
+            cols,
+            styles,
+            .compact,
+            checkpoint,
+        );
+        defer block.deinit(alloc);
+        if (!renderedBlockHasContent(block)) continue;
+
+        try builder.appendBlock(alloc, entry, block, options, &.{}, checkpoint);
+    }
+    if (options.capture_at == entries.len) try builder.capture(alloc, options, entries.len);
+    try appendTailEntries(&builder, alloc, options.tail, cols, styles, options, checkpoint);
+
+    return builder.finish(alloc);
+}
+
+fn appendTailEntries(
+    builder: *RenderEntriesBuilder,
+    alloc: Allocator,
+    tail: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    options: RenderEntriesOptions,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !void {
+    for (tail) |entry| {
+        try build_checkpoint.tick(checkpoint);
+        if (!isEntryVisibleInCompactPresentation(entry)) continue;
+        const block = try renderEntryToBlockForPresentationInterruptible(
+            alloc,
+            entry,
+            cols,
+            styles,
+            .compact,
+            checkpoint,
+        );
+        defer block.deinit(alloc);
+        if (!renderedBlockHasContent(block)) continue;
+        if (builder.tail_start_byte == null) builder.tail_start_byte = builder.out.items.len;
+        if (block.kind == .assistant_turn and builder.sequence.previous_kind == .assistant_turn) {
+            try builder.appendContinuedBlock(alloc, entry, block, options, &.{}, checkpoint);
+        } else {
+            try builder.appendBlock(alloc, entry, block, options, &.{}, checkpoint);
+        }
+    }
+}
+
+pub fn renderEntriesToBytesResumable(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    resume_from: ?*const PreparationResume,
+    capture_at: ?usize,
+    captured: ?*?PreparationResume,
+) ![]u8 {
+    return (try renderEntries(alloc, entries, cols, styles, .{
+        .resume_from = resume_from,
+        .capture_at = capture_at,
+        .captured = captured,
+    })).bytes;
+}
+
+pub fn renderEntriesToBytes(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+) ![]u8 {
+    return (try renderEntries(alloc, entries, cols, styles, .{})).bytes;
+}
+
+pub fn renderEntriesWithOverridesToBytes(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    entry_overrides: []const EntryRenderOverride,
+) ![]u8 {
+    return (try renderEntries(alloc, entries, cols, styles, .{
+        .entry_overrides = entry_overrides,
+    })).bytes;
+}
+
+pub fn renderEntriesWithProjectionToBytes(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    entry_actions: []const EntryRenderAction,
+) ![]u8 {
+    return (try renderEntries(alloc, entries, cols, styles, .{
+        .entry_actions = entry_actions,
+    })).bytes;
+}
+
+test "compact projection overrides its first entry and hides later entries" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "FIRST_TOOL", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "SECOND_TOOL", .class = .tool_status } },
+    };
+    const actions = [_]EntryRenderAction{
+        .{ .override = .{
+            .kind = .tool_status,
+            .bytes = "● 2 tool calls · 1 read · 1 edit",
+        } },
+        .hide,
+    };
+
+    const rendered = try renderEntriesWithProjectionToBytes(
+        alloc,
+        &entries,
+        80,
+        .{},
+        &actions,
+    );
+    defer alloc.free(rendered);
+
+    try std.testing.expectEqualStrings("● 2 tool calls · 1 read · 1 edit", rendered);
+    try std.testing.expectEqualStrings("FIRST_TOOL", entries[0].raw_bytes.bytes);
+    try std.testing.expectEqualStrings("SECOND_TOOL", entries[1].raw_bytes.bytes);
+}
+
+pub fn renderedEntryStartLine(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    entry_id: u32,
+    cols: u16,
+    styles: Styles,
+) !?usize {
+    const rendered = try renderEntries(alloc, entries, cols, styles, .{ .target_entry_id = entry_id });
+    defer alloc.free(rendered.bytes);
+    return rendered.target_entry_start_line;
+}
+
+pub const TranscriptFlowBytes = struct {
+    bytes: []u8,
+    trailing_boundary_blank_rows: u16,
+    target_entry_start_line: ?usize = null,
+};
+
+pub fn renderEntriesToFlowBytes(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+) !TranscriptFlowBytes {
+    return renderEntriesToFlowBytesForEntry(alloc, entries, cols, styles, null);
+}
+
+pub fn renderEntriesToFlowBytesForEntry(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    target_entry_id: ?u32,
+) !TranscriptFlowBytes {
+    const rendered = try renderEntries(alloc, entries, cols, styles, .{ .target_entry_id = target_entry_id });
+    errdefer alloc.free(rendered.bytes);
+
+    const boundary = splitTrailingBoundaryRows(rendered.bytes);
+    if (boundary.content_len == rendered.bytes.len) {
+        return .{
+            .bytes = rendered.bytes,
+            .trailing_boundary_blank_rows = boundary.blank_rows,
+            .target_entry_start_line = rendered.target_entry_start_line,
+        };
+    }
+
+    const trimmed = try alloc.dupe(u8, rendered.bytes[0..boundary.content_len]);
+    alloc.free(rendered.bytes);
+    return .{
+        .bytes = trimmed,
+        .trailing_boundary_blank_rows = boundary.blank_rows,
+        .target_entry_start_line = rendered.target_entry_start_line,
+    };
+}
+
+pub const TranscriptPreparationBytes = struct {
+    bytes: []u8,
+    trailing_boundary_blank_rows: u16,
+    target_entry_start_line: ?usize = null,
+    target_entry_start_byte: ?usize = null,
+    tail_start_byte: ?usize = null,
+    folded_summary_indices: []usize,
+    line_provenance: []const LineProvenance = &.{},
+
+    pub fn deinit(self: *TranscriptPreparationBytes, alloc: Allocator) void {
+        alloc.free(self.bytes);
+        alloc.free(self.folded_summary_indices);
+        if (self.line_provenance.len > 0) alloc.free(self.line_provenance);
+        self.* = undefined;
+    }
+};
+
+pub const TranscriptPreparationOptions = struct {
+    target_entry_id: ?u32 = null,
+    target_byte_entry_id: ?u32 = null,
+    finality_entry_ids: []const u32 = &.{},
+    finality_entry_floor_bytes: []?usize = &.{},
+    omitted_entry_id: ?u32 = null,
+    entry_actions: []const EntryRenderAction = &.{},
+    folded_summary_entry_ids: []const ?u32 = &.{},
+    capture_provenance: bool = false,
+    entry_overrides: []const EntryRenderOverride = &.{},
+    tail: []const TranscriptEntry = &.{},
+    resume_from: ?*const PreparationResume = null,
+    capture_at: ?usize = null,
+    captured: ?*?PreparationResume = null,
+};
+
+pub fn renderEntriesForPreparation(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    options: TranscriptPreparationOptions,
+) !TranscriptPreparationBytes {
+    return renderEntriesForPreparationInterruptible(
+        alloc,
+        entries,
+        cols,
+        styles,
+        options,
+        null,
+    ) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
+}
+
+pub fn renderEntriesForPreparationInterruptible(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    options: TranscriptPreparationOptions,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !TranscriptPreparationBytes {
+    const summary_indices = try alloc.alloc(usize, options.folded_summary_entry_ids.len);
+    errdefer alloc.free(summary_indices);
+    var line_provenance: std.ArrayList(LineProvenance) = .empty;
+    errdefer line_provenance.deinit(alloc);
+    const rendered = try renderEntriesInterruptible(
+        alloc,
+        entries,
+        cols,
+        styles,
+        .{
+            .target_entry_id = options.target_entry_id,
+            .target_byte_entry_id = options.target_byte_entry_id,
+            .finality_entry_ids = options.finality_entry_ids,
+            .finality_entry_floor_bytes = options.finality_entry_floor_bytes,
+            .omitted_entry_id = options.omitted_entry_id,
+            .entry_actions = options.entry_actions,
+            .summary_entry_ids = options.folded_summary_entry_ids,
+            .summary_transcript_indices = summary_indices,
+            .line_provenance = if (options.capture_provenance) &line_provenance else null,
+            .entry_overrides = options.entry_overrides,
+            .tail = options.tail,
+            .resume_from = options.resume_from,
+            .capture_at = options.capture_at,
+            .captured = options.captured,
+        },
+        checkpoint,
+    );
+    errdefer alloc.free(rendered.bytes);
+
+    const boundary = splitTrailingBoundaryRows(rendered.bytes);
+    const kept_line_count = renderedHardLineCount(rendered.bytes[0..boundary.content_len]);
+    if (options.capture_provenance) {
+        std.debug.assert(kept_line_count <= line_provenance.items.len);
+        line_provenance.items.len = kept_line_count;
+    }
+    const owned_provenance = if (options.capture_provenance)
+        try line_provenance.toOwnedSlice(alloc)
+    else
+        &.{};
+    errdefer if (owned_provenance.len > 0) alloc.free(owned_provenance);
+    if (boundary.content_len == rendered.bytes.len) {
+        return .{
+            .bytes = rendered.bytes,
+            .trailing_boundary_blank_rows = boundary.blank_rows,
+            .target_entry_start_line = rendered.target_entry_start_line,
+            .target_entry_start_byte = rendered.target_entry_start_byte,
+            .tail_start_byte = rendered.tail_start_byte,
+            .folded_summary_indices = summary_indices,
+            .line_provenance = owned_provenance,
+        };
+    }
+
+    const trimmed = try alloc.dupe(u8, rendered.bytes[0..boundary.content_len]);
+    alloc.free(rendered.bytes);
+    return .{
+        .bytes = trimmed,
+        .trailing_boundary_blank_rows = boundary.blank_rows,
+        .target_entry_start_line = rendered.target_entry_start_line,
+        .target_entry_start_byte = rendered.target_entry_start_byte,
+        .tail_start_byte = rendered.tail_start_byte,
+        .folded_summary_indices = summary_indices,
+        .line_provenance = owned_provenance,
+    };
+}
+
+test "interruptible compact preparation checks inside one oversized assistant entry" {
+    const alloc = std.testing.allocator;
+    var entries = [_]TranscriptEntry{.{ .assistant_turn = .{ .id = 1, .segments = .{} } }};
+    defer entries[0].assistant_turn.segments.deinit(alloc);
+    try entries[0].assistant_turn.segments.text.appendNTimes(alloc, 'x', 16 * 1024);
+
+    const Probe = struct {
+        fn pending(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var context: u8 = 0;
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+    try std.testing.expectError(
+        error.InputPending,
+        renderEntriesForPreparationInterruptible(alloc, &entries, 80, .{}, .{}, &checkpoint),
+    );
+}
+
+const BoundarySplit = struct {
+    content_len: usize,
+    blank_rows: u16,
+};
+
+fn splitTrailingBoundaryRows(bytes: []const u8) BoundarySplit {
+    var blank_rows: usize = 0;
+    var content_len = if (bytes.len > 0 and bytes[bytes.len - 1] == '\n') bytes.len - 1 else bytes.len;
+    while (content_len > 0) {
+        const line_start = if (std.mem.findScalarLast(u8, bytes[0..content_len], '\n')) |newline|
+            newline + 1
+        else
+            0;
+        if (!isBoundaryBlankLine(bytes[line_start..content_len])) break;
+        blank_rows += 1;
+        content_len = if (line_start > 0) line_start - 1 else 0;
+    }
+
+    return .{
+        .content_len = content_len,
+        .blank_rows = @intCast(@min(blank_rows, @as(usize, std.math.maxInt(u16)))),
+    };
+}
+
+fn isBoundaryBlankLine(line: []const u8) bool {
+    var i: usize = 0;
+    while (i < line.len) {
+        const byte = line[i];
+        if (byte == 0x1b) {
+            const end = display_width.ansiSequenceEnd(line, i);
+            if (end <= i) return false;
+            i = end;
+            continue;
+        }
+        switch (byte) {
+            ' ', '\t', '\r' => i += 1,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+pub fn stripTrailingNewline(text: []const u8) []const u8 {
+    if (text.len > 0 and text[text.len - 1] == '\n') return text[0 .. text.len - 1];
+    return text;
+}
+
+fn trimAssistantBlockHead(text: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < text.len and text[start] == '\n') : (start += 1) {}
+    return text[start..];
+}
+
+pub fn isVisuallyBlankLine(text: []const u8) bool {
+    return display_width.visibleWidthIgnoringAnsi(stripTrailingNewline(text)) == 0;
+}
+
+pub fn trimBlockTail(bytes: []const u8) []const u8 {
+    var end = if (trailingAnsiOnlySuffixAfterFinalNewline(bytes)) |suffix| bytes.len - suffix.len else bytes.len;
+    while (end > 0 and bytes[end - 1] == '\n') : (end -= 1) {}
+    return bytes[0..end];
+}
+
+fn isAnsiOnlyTail(bytes: []const u8) bool {
+    if (bytes.len == 0) return false;
+
+    var i: usize = 0;
+    while (i < bytes.len) {
+        if (bytes[i] != 0x1b) return false;
+        const next = display_width.ansiSequenceEnd(bytes, i);
+        if (next <= i) return false;
+        i = next;
+    }
+    return true;
+}
+
+fn trailingAnsiOnlySuffixAfterFinalNewline(bytes: []const u8) ?[]const u8 {
+    if (bytes.len == 0 or bytes[bytes.len - 1] == '\n') return null;
+    const newline = std.mem.findScalarLast(u8, bytes, '\n') orelse return null;
+    const suffix = bytes[newline + 1 ..];
+    return if (isAnsiOnlyTail(suffix)) suffix else null;
+}
+
+fn normalizeRenderedBlockTail(alloc: Allocator, kind: TranscriptBlockKind, bytes: []const u8) !RenderedBlock {
+    const ansi_suffix = trailingAnsiOnlySuffixAfterFinalNewline(bytes);
+    const logical_end = if (ansi_suffix) |suffix| bytes.len - suffix.len else bytes.len;
+    var tail_newlines: usize = 0;
+    var content_end = logical_end;
+    while (content_end > 0 and bytes[content_end - 1] == '\n') : (content_end -= 1) {
+        tail_newlines += 1;
+    }
+
+    if (ansi_suffix) |suffix| {
+        if (tail_newlines > 0) {
+            const normalized = try alloc.alloc(u8, content_end + suffix.len);
+            @memcpy(normalized[0..content_end], bytes[0..content_end]);
+            @memcpy(normalized[content_end..], suffix);
+            return .{
+                .kind = kind,
+                .bytes = normalized,
+                .stored_tail_newlines = tail_newlines,
+                .allocation = normalized,
+                .owned = true,
+            };
+        }
+    }
+
+    return .{
+        .kind = kind,
+        .bytes = bytes[0..content_end],
+        .stored_tail_newlines = tail_newlines,
+        .owned = false,
+    };
+}
+
+pub fn tailVisibleBlockKind(entries: []const TranscriptEntry) ?TranscriptBlockKind {
+    return tailVisibleBlockKindOmittingEntries(entries, null, &.{}, .full);
+}
+
+pub fn compactTailVisibleBlockKind(entries: []const TranscriptEntry) ?TranscriptBlockKind {
+    return tailVisibleBlockKindOmittingEntries(entries, null, &.{}, .compact);
+}
+
+pub fn compactTailVisibleBlockKindWithoutEntry(
+    entries: []const TranscriptEntry,
+    omitted_entry_id: u32,
+) ?TranscriptBlockKind {
+    return tailVisibleBlockKindOmittingEntries(entries, omitted_entry_id, &.{}, .compact);
+}
+
+pub fn compactTailVisibleBlockKindForProjection(
+    entries: []const TranscriptEntry,
+    omitted_entry_id: ?u32,
+    entry_actions: []const EntryRenderAction,
+) ?TranscriptBlockKind {
+    return tailVisibleBlockKindOmittingEntries(
+        entries,
+        omitted_entry_id,
+        entry_actions,
+        .compact,
+    );
+}
+
+pub fn compactTailVisibleBlockKindWithTail(
+    entries: []const TranscriptEntry,
+    tail: []const TranscriptEntry,
+    omitted_entry_id: ?u32,
+    entry_actions: []const EntryRenderAction,
+) ?TranscriptBlockKind {
+    return tailVisibleBlockKindOmittingEntries(tail, null, &.{}, .compact) orelse
+        compactTailVisibleBlockKindForProjection(entries, omitted_entry_id, entry_actions);
+}
+
+fn tailVisibleBlockKindOmittingEntries(
+    entries: []const TranscriptEntry,
+    omitted_entry_id: ?u32,
+    entry_actions: []const EntryRenderAction,
+    presentation: TranscriptPresentation,
+) ?TranscriptBlockKind {
+    var index = entries.len;
+    while (index > 0) {
+        index -= 1;
+        const entry = entries[index];
+        if (omitted_entry_id == entry.id()) continue;
+        if (entry_actions.len > 0) {
+            std.debug.assert(entry_actions.len == entries.len);
+            if (entry_actions[index] == .hide) continue;
+        }
+        if (presentation == .compact and !isEntryVisibleInCompactPresentation(entry)) continue;
+        switch (entry) {
+            .raw_bytes => |e| {
+                if (trimBlockTail(e.bytes).len == 0) continue;
+                return blockKindForRawClass(e.class);
+            },
+            .semantic_notice => |e| {
+                if (e.topic.len == 0 and e.body.len == 0) continue;
+                return blockKindForNoticeTone(e.tone);
+            },
+            .user_turn => return .user_turn,
+            .assistant_turn => |e| {
+                if (e.segments.text.items.len == 0) continue;
+                return .assistant_turn;
+            },
+            .assistant_table => return .assistant_table,
+            .assistant_code_block => return .assistant_code_block,
+            .assistant_thematic_rule => return .assistant_thematic_rule,
+            .question_answers => return .unknown_raw,
+        }
+    }
+    return null;
+}
+
+pub fn footerBoundaryGapRowsForTail(kind: ?TranscriptBlockKind) u16 {
+    return switch (kind orelse return 0) {
+        .assistant_turn,
+        .turn_summary,
+        .tool_status,
+        .system_notice,
+        .error_notice,
+        .cancel_notice,
+        .subagent_status,
+        => 1,
+        else => 0,
+    };
+}
+
+test "footer boundary gap applies to response-like and notice tail blocks" {
+    try std.testing.expectEqual(
+        TranscriptBlockKind.cancel_notice,
+        blockKindForRawClass(.turn_cancellation),
+    );
+    try std.testing.expectEqual(@as(u16, 1), footerBoundaryGapRowsForTail(.assistant_turn));
+    try std.testing.expectEqual(@as(u16, 1), footerBoundaryGapRowsForTail(.turn_summary));
+    try std.testing.expectEqual(@as(u16, 1), footerBoundaryGapRowsForTail(.tool_status));
+    try std.testing.expectEqual(@as(u16, 1), footerBoundaryGapRowsForTail(.subagent_status));
+    try std.testing.expectEqual(@as(u16, 1), footerBoundaryGapRowsForTail(.system_notice));
+    try std.testing.expectEqual(@as(u16, 1), footerBoundaryGapRowsForTail(.error_notice));
+    try std.testing.expectEqual(@as(u16, 1), footerBoundaryGapRowsForTail(.cancel_notice));
+    try std.testing.expectEqual(@as(u16, 0), footerBoundaryGapRowsForTail(.user_turn));
+    try std.testing.expectEqual(@as(u16, 0), footerBoundaryGapRowsForTail(.welcome));
+    try std.testing.expectEqual(@as(u16, 0), footerBoundaryGapRowsForTail(null));
+}
+
+test "compact tail policy ignores hidden context notices" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendAssistantTestEntry(&entries, alloc, 1, "assistant response");
+    try appendSemanticNoticeTestEntry(&entries, alloc, 2, .{
+        .topic = "context",
+        .tone = .warning,
+        .body = "trailing warning",
+        .visibility = .full_only,
+    });
+
+    try std.testing.expectEqual(@as(?TranscriptBlockKind, .system_notice), tailVisibleBlockKind(entries.items));
+    try std.testing.expectEqual(@as(?TranscriptBlockKind, .assistant_turn), compactTailVisibleBlockKind(entries.items));
+    try std.testing.expectEqual(@as(?TranscriptBlockKind, .assistant_turn), compactTailVisibleBlockKindWithoutEntry(entries.items, 2));
+
+    var only_context: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&only_context, alloc);
+    try appendSemanticNoticeTestEntry(&only_context, alloc, 3, .{
+        .topic = "context",
+        .tone = .warning,
+        .body = "only warning",
+        .visibility = .full_only,
+    });
+    try std.testing.expectEqual(@as(?TranscriptBlockKind, null), compactTailVisibleBlockKind(only_context.items));
+
+    var grouped_command: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&grouped_command, alloc);
+    try appendRawTestEntry(&grouped_command, alloc, 4, "● Ran command\n", .tool_status);
+    try appendRawTestEntry(&grouped_command, alloc, 5, "command output\n", .command_output);
+    try std.testing.expectEqual(
+        @as(?TranscriptBlockKind, .tool_status),
+        compactTailVisibleBlockKindForProjection(
+            grouped_command.items,
+            null,
+            &.{ .keep, .hide },
+        ),
+    );
+}
+
+fn appendBlockSeparator(out: *std.ArrayList(u8), alloc: Allocator, gap_rows: u16) !void {
+    try out.appendNTimes(alloc, '\n', 1 + gap_rows);
+}
+
+pub fn blockSeparatorNewlineCount(prev: TranscriptBlockKind, next: TranscriptBlockKind) u16 {
+    return 1 + default_block_gap_policy.gapBetween(prev, next);
+}
+
+pub fn finalBlockTailNewlineCount(stored_tail_newlines: usize) u16 {
+    return if (stored_tail_newlines == 0) 0 else if (stored_tail_newlines > 1) 2 else 1;
+}
+
+pub const RenderedBlock = struct {
+    kind: TranscriptBlockKind,
+    bytes: []const u8,
+    stored_tail_newlines: usize,
+    allocation: []const u8 = &.{},
+    owned: bool = false,
+    assistant_finalized_prefix_bytes: ?usize = null,
+
+    pub fn deinit(self: RenderedBlock, alloc: Allocator) void {
+        if (self.owned) alloc.free(self.allocation);
+    }
+};
+
+fn deinitTestEntries(entries: *std.ArrayList(TranscriptEntry), alloc: Allocator) void {
+    for (entries.items) |*entry| entry.deinit(alloc);
+    entries.deinit(alloc);
+}
+
+fn appendRawTestEntry(entries: *std.ArrayList(TranscriptEntry), alloc: Allocator, id: u32, text: []const u8, class: RawEntryClass) !void {
+    const bytes = try alloc.dupe(u8, text);
+    errdefer alloc.free(bytes);
+    try entries.append(alloc, .{ .raw_bytes = .{ .id = id, .bytes = bytes, .class = class } });
+}
+
+fn appendAssistantTestEntry(entries: *std.ArrayList(TranscriptEntry), alloc: Allocator, id: u32, text: []const u8) !void {
+    var segments: AssistantTurnSegments = .{};
+    errdefer segments.deinit(alloc);
+    try segments.text.appendSlice(alloc, text);
+    try entries.append(alloc, .{ .assistant_turn = .{ .id = id, .segments = segments } });
+}
+
+fn appendSemanticNoticeTestEntry(
+    entries: *std.ArrayList(TranscriptEntry),
+    alloc: Allocator,
+    id: u32,
+    notice: types.SemanticNotice,
+) !void {
+    const owned = try types.dupeSemanticNotice(alloc, notice);
+    errdefer types.freeSemanticNotice(alloc, owned);
+    try entries.append(alloc, .{ .semantic_notice = .{
+        .id = id,
+        .topic = owned.topic,
+        .tone = owned.tone,
+        .body = owned.body,
+        .visibility = owned.visibility,
+        .detail = owned.detail,
+        .detail_visibility = owned.detail_visibility,
+    } });
+}
+
+fn appendWithoutAsciiWhitespace(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8) !void {
+    for (text) |byte| switch (byte) {
+        ' ', '\t', '\r', '\n' => {},
+        else => try out.append(alloc, byte),
+    };
+}
+
+test "semantic notice renders every tone and resets before following content" {
+    const alloc = std.testing.allocator;
+    const styles: Styles = .{
+        .system_notice_text_style = "\x1b[37m",
+        .reset_style = "\x1b[0m",
+        .notice_information_style = "\x1b[36m",
+        .notice_success_style = "\x1b[32m",
+        .notice_warning_style = "\x1b[33m",
+        .notice_error_style = "\x1b[31m",
+        .notice_cancelled_style = "\x1b[90m",
+    };
+    const tones = [_]types.NoticeTone{ .information, .success, .warning, .@"error", .cancelled };
+    const label_styles = [_][]const u8{ "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[90m" };
+    const glyphs = [_][]const u8{ "i", "✓", "⚠", "✗", "⊘" };
+
+    for (tones, label_styles, glyphs) |tone, label_style, glyph| {
+        const rendered = try renderSemanticNotice(alloc, .{
+            .topic = "topic",
+            .tone = tone,
+            .body = "body",
+        }, styles, 80);
+        defer alloc.free(rendered);
+
+        const expected = try alloc.print(
+            "{s}{s} topic:\x1b[0m\x1b[37m body\x1b[0m",
+            .{ label_style, glyph },
+        );
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, rendered);
+        try std.testing.expect(std.mem.find(u8, rendered, "●") == null);
+        try std.testing.expect(std.mem.find(u8, rendered, "[Topic]") == null);
+
+        var feed: std.ArrayList(u8) = .empty;
+        defer feed.deinit(alloc);
+        try feed.appendSlice(alloc, rendered);
+        try feed.append(alloc, 'Z');
+        var grid = try vt_emulator.Grid.init(alloc, 40, 2);
+        defer grid.deinit();
+        try grid.feed(feed.items);
+        const following = grid.cellAt(1, 14).?;
+        try std.testing.expectEqual(@as(u21, 'Z'), following.codepoint);
+        try std.testing.expect(following.style.fg.eql(.default));
+        try std.testing.expect(following.style.bg.eql(.default));
+    }
+}
+
+test "semantic notice glyph grid regression locks tone markers and lowercase topic" {
+    const alloc = std.testing.allocator;
+    const styles: Styles = .{
+        .system_notice_text_style = "\x1b[37m",
+        .reset_style = "\x1b[0m",
+        .notice_information_style = "\x1b[36m",
+        .notice_success_style = "\x1b[32m",
+        .notice_warning_style = "\x1b[33m",
+        .notice_error_style = "\x1b[31m",
+        .notice_cancelled_style = "\x1b[90m",
+    };
+    const cases = [_]struct {
+        tone: types.NoticeTone,
+        topic: []const u8,
+        body: []const u8,
+        row_text: []const u8,
+        label_fg: u8,
+    }{
+        .{ .tone = .neutral, .topic = "session", .body = "renamed to \"custom models\"", .row_text = "* session: renamed to \"custom models\"", .label_fg = 7 },
+        .{ .tone = .information, .topic = "background", .body = "command #7 started", .row_text = "i background: command #7 started", .label_fg = 6 },
+        .{ .tone = .success, .topic = "update", .body = "fx has been updated to v9.9.9", .row_text = "✓ update: fx has been updated to v9.9.9", .label_fg = 2 },
+        .{ .tone = .warning, .topic = "skills", .body = "1 discovery issue", .row_text = "⚠ skills: 1 discovery issue", .label_fg = 3 },
+        .{ .tone = .@"error", .topic = "session", .body = "usage: /rename <title>", .row_text = "✗ session: usage: /rename <title>", .label_fg = 1 },
+        .{ .tone = .cancelled, .topic = "system", .body = "cancelled", .row_text = "⊘ system: cancelled", .label_fg = 8 },
+    };
+
+    for (cases) |case| {
+        const rendered = try renderSemanticNotice(alloc, .{
+            .topic = case.topic,
+            .tone = case.tone,
+            .body = case.body,
+        }, styles, 80);
+        defer alloc.free(rendered);
+
+        var grid = try vt_emulator.Grid.init(alloc, 80, 2);
+        defer grid.deinit();
+        try grid.feed(rendered);
+
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try grid.rowTextTrimmed(1, &row);
+        try std.testing.expectEqualStrings(case.row_text, row.items);
+
+        const colon_col: u16 = @intCast(3 + case.topic.len);
+        const fg_index = struct {
+            fn get(cell: vt_emulator.Cell) u8 {
+                return switch (cell.style.fg) {
+                    .indexed => |ix| ix,
+                    else => 255,
+                };
+            }
+        }.get;
+        try std.testing.expectEqual(case.label_fg, fg_index(grid.cellAt(1, 1).?));
+        try std.testing.expectEqual(case.label_fg, fg_index(grid.cellAt(1, colon_col).?));
+        try std.testing.expectEqual(@as(u8, 7), fg_index(grid.cellAt(1, colon_col + 2).?));
+    }
+}
+
+test "semantic notice detail renders dim on its own indented rows" {
+    const alloc = std.testing.allocator;
+    const styles: Styles = .{
+        .system_notice_text_style = "<T>",
+        .dim_style = "<D>",
+        .reset_style = "<R>",
+    };
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .neutral,
+        .body = "Using Vercel team Acme (acme).",
+        .detail = "Get more tokens with a pass",
+    }, styles, 20);
+    defer alloc.free(rendered);
+    try std.testing.expectEqualStrings(
+        "<T>* <R><T>Using Vercel team<R>\n  <T>Acme (acme).<R>\n  <D>Get more tokens<R>\n  <D>with a pass<R>",
+        rendered,
+    );
+
+    const plain = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .neutral,
+        .body = "Using Vercel team Acme (acme).",
+    }, styles, 80);
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "<D>") == null);
+    try std.testing.expect(std.mem.find(u8, plain, "\n") == null);
+}
+
+test "a full-only notice detail shows only in the full transcript" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendSemanticNoticeTestEntry(&entries, alloc, 1, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "Gemini request failed.",
+        .detail = "HTTP 400",
+        .detail_visibility = .full_only,
+    });
+    const entry = entries.items[0];
+
+    const compact = try renderEntryToBlockForPresentation(alloc, entry, 80, .{}, .compact);
+    defer compact.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, compact.bytes, "HTTP 400") == null);
+
+    const full = try renderEntryToBlockForPresentation(alloc, entry, 80, .{}, .full);
+    defer full.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, full.bytes, "HTTP 400") != null);
+}
+
+test "a warning notice leads with the status line's warning sign" {
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "x",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "⚠ "));
+}
+
+test "semantic notice topics never render the tool-activity bullet or forced capitalization" {
+    const alloc = std.testing.allocator;
+    for ([_]types.NoticeTone{ .neutral, .information, .success, .warning, .@"error", .cancelled }) |tone| {
+        const rendered = try renderSemanticNotice(alloc, .{
+            .topic = "mcp",
+            .tone = tone,
+            .body = "body",
+        }, .{}, 80);
+        defer alloc.free(rendered);
+        try std.testing.expect(std.mem.find(u8, rendered, "●") == null);
+        try std.testing.expect(std.mem.find(u8, rendered, "Mcp") == null);
+        try std.testing.expect(std.mem.find(u8, rendered, "mcp:") != null);
+    }
+}
+
+test "semantic notice keeps an OSC 8 target hidden, clickable, and underlined" {
+    const alloc = std.testing.allocator;
+    const url = "https://fx.sh/feedback";
+    const body = try alloc.print(
+        "\x1b]8;;{s}\x1b\\Open feedback form\x1b]8;;\x1b\\.",
+        .{url},
+    );
+    defer alloc.free(body);
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "feedback",
+        .tone = .neutral,
+        .body = body,
+    }, .{}, 120);
+    defer alloc.free(rendered);
+
+    var grid = try vt_emulator.Grid.init(alloc, 120, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    var row: std.ArrayList(u8) = .empty;
+    defer row.deinit(alloc);
+    try grid.rowTextTrimmed(1, &row);
+    try std.testing.expectEqualStrings("* feedback: Open feedback form.", row.items);
+
+    const link_cell = grid.cellAt(1, 13).?;
+    try std.testing.expectEqual(@as(u21, 'O'), link_cell.codepoint);
+    try std.testing.expect(link_cell.style.hyperlink_id != 0);
+    try std.testing.expectEqualStrings(url, grid.hyperlinkUrl(link_cell.style.hyperlink_id).?);
+    try std.testing.expectEqual(@as(u32, 0), grid.cellAt(1, 31).?.style.hyperlink_id);
+    try expectUnderlinedExactlyWhereLinked(&grid);
+
+    var narrow_grid = try vt_emulator.Grid.init(alloc, 9, 16);
+    defer narrow_grid.deinit();
+    const narrow = try renderSemanticNotice(alloc, .{
+        .topic = "feedback",
+        .tone = .neutral,
+        .body = body,
+    }, .{}, 9);
+    defer alloc.free(narrow);
+    try narrow_grid.feed(narrow);
+
+    var linked_text: std.ArrayList(u8) = .empty;
+    defer linked_text.deinit(alloc);
+    for (1..narrow_grid.rows + 1) |row_index| {
+        for (1..narrow_grid.cols + 1) |col_index| {
+            const cell = narrow_grid.cellAt(@intCast(row_index), @intCast(col_index)).?;
+            if (cell.style.hyperlink_id == 0) continue;
+            try std.testing.expect(col_index > 2);
+            try std.testing.expectEqualStrings(url, narrow_grid.hyperlinkUrl(cell.style.hyperlink_id).?);
+            try linked_text.append(alloc, @intCast(cell.codepoint));
+        }
+    }
+    try std.testing.expectEqualStrings("Openfeedback form", linked_text.items);
+    try std.testing.expectEqual(@as(u32, 0), narrow_grid.current_style.hyperlink_id);
+    try expectUnderlinedExactlyWhereLinked(&narrow_grid);
+    try std.testing.expect(!narrow_grid.current_style.flags.underline);
+}
+
+const bare_notice_url = "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fbudgets%3Fdimension%3Duser&title=AI+Gateway+Budgets+%26+Spend";
+const bare_notice_body = "To keep sending requests, raise the budget in AI Gateway Budgets & Spend (" ++ bare_notice_url ++ ").";
+
+fn noticeGridText(alloc: Allocator, grid: *const vt_emulator.Grid) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    for (1..grid.rows + 1) |row_index| {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try grid.rowTextTrimmed(@intCast(row_index), &row);
+        try text.appendSlice(alloc, row.items);
+        try text.append(alloc, '\n');
+    }
+    return text.toOwnedSlice(alloc);
+}
+
+fn expectLinkedText(alloc: Allocator, grid: *const vt_emulator.Grid, text: []const u8, url: []const u8) !void {
+    var linked: std.ArrayList(u8) = .empty;
+    defer linked.deinit(alloc);
+    for (1..grid.rows + 1) |row_index| {
+        for (1..grid.cols + 1) |col_index| {
+            const cell = grid.cellAt(@intCast(row_index), @intCast(col_index)).?;
+            if (cell.style.hyperlink_id == 0) continue;
+            try std.testing.expectEqualStrings(url, grid.hyperlinkUrl(cell.style.hyperlink_id).?);
+            try linked.append(alloc, @intCast(cell.codepoint));
+        }
+    }
+    try std.testing.expectEqualStrings(text, linked.items);
+}
+
+fn gridFirstRowText(alloc: Allocator, grid: *const vt_emulator.Grid) ![]u8 {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    try grid.rowTextTrimmed(1, &row);
+    return row.toOwnedSlice(alloc);
+}
+
+test "a notice links a bare URL under its host and never breaks it" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 60, 80, 120 }) |cols| {
+        const rendered = try renderSemanticNotice(alloc, .{
+            .topic = "",
+            .tone = .warning,
+            .body = bare_notice_body,
+        }, .{}, cols);
+        defer alloc.free(rendered);
+
+        var grid = try vt_emulator.Grid.init(alloc, cols, 8);
+        defer grid.deinit();
+        try grid.feed(rendered);
+        const text = try noticeGridText(alloc, &grid);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, "(vercel.com).") != null);
+        try std.testing.expect(std.mem.find(u8, text, "https://") == null);
+        try expectLinkedText(alloc, &grid, "vercel.com", bare_notice_url);
+        try expectUnderlinedExactlyWhereLinked(&grid);
+    }
+}
+
+test "the full transcript shows a notice link's whole URL" {
+    const alloc = std.testing.allocator;
+    const wide = try renderSemanticNoticeForPresentation(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = bare_notice_body,
+    }, .{}, 200, .full);
+    defer alloc.free(wide);
+    var wide_grid = try vt_emulator.Grid.init(alloc, 200, 4);
+    defer wide_grid.deinit();
+    try wide_grid.feed(wide);
+    const wide_text = try noticeGridText(alloc, &wide_grid);
+    defer alloc.free(wide_text);
+    try std.testing.expect(std.mem.find(u8, wide_text, bare_notice_url) != null);
+
+    const narrow = try renderSemanticNoticeForPresentation(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = bare_notice_body,
+    }, .{}, 60, .full);
+    defer alloc.free(narrow);
+    var narrow_grid = try vt_emulator.Grid.init(alloc, 60, 12);
+    defer narrow_grid.deinit();
+    try narrow_grid.feed(narrow);
+    const narrow_text = try noticeGridText(alloc, &narrow_grid);
+    defer alloc.free(narrow_text);
+    var found_url_row = false;
+    var lines = std.mem.splitScalar(u8, narrow_text, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expect(!std.mem.endsWith(u8, line, "vercel.com/"));
+        if (std.mem.find(u8, line, "https://") == null) continue;
+        found_url_row = true;
+        try std.testing.expect(std.mem.startsWith(u8, line, "  (https://vercel.com/d?to="));
+    }
+    try std.testing.expect(found_url_row);
+}
+
+test "a labeled notice link shows its URL only in the full transcript" {
+    const alloc = std.testing.allocator;
+    const body = "\x1b]8;;https://fx.sh/token-pass\x1b\\Subscribe to Token Pass\x1b]8;;\x1b\\";
+
+    const compact = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = body,
+    }, .{}, 120);
+    defer alloc.free(compact);
+    var compact_grid = try vt_emulator.Grid.init(alloc, 120, 2);
+    defer compact_grid.deinit();
+    try compact_grid.feed(compact);
+    const compact_row = try gridFirstRowText(alloc, &compact_grid);
+    defer alloc.free(compact_row);
+    try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass", compact_row);
+    try expectLinkedText(alloc, &compact_grid, "Subscribe to Token Pass", "https://fx.sh/token-pass");
+
+    const full = try renderSemanticNoticeForPresentation(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = body,
+    }, .{}, 120, .full);
+    defer alloc.free(full);
+    var full_grid = try vt_emulator.Grid.init(alloc, 120, 2);
+    defer full_grid.deinit();
+    try full_grid.feed(full);
+    const full_row = try gridFirstRowText(alloc, &full_grid);
+    defer alloc.free(full_row);
+    try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass (https://fx.sh/token-pass)", full_row);
+}
+
+test "a notice keeps a short bare URL whole and still links it" {
+    const alloc = std.testing.allocator;
+    const url = "https://fx.sh/feedback";
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "Could not open " ++ url ++ ". Open it manually.",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    var grid = try vt_emulator.Grid.init(alloc, 80, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    const row = try gridFirstRowText(alloc, &grid);
+    defer alloc.free(row);
+    try std.testing.expectEqualStrings("⚠ Could not open https://fx.sh/feedback. Open it manually.", row);
+    try expectLinkedText(alloc, &grid, url, url);
+    try expectUnderlinedExactlyWhereLinked(&grid);
+}
+
+test "a notice link shows the real host after userinfo" {
+    const alloc = std.testing.allocator;
+    const url = "https://vercel.com@evil.example/login/session";
+    try std.testing.expect(url.len > max_full_url_cells);
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "Open " ++ url ++ " now",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    var grid = try vt_emulator.Grid.init(alloc, 80, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    const row = try gridFirstRowText(alloc, &grid);
+    defer alloc.free(row);
+    try std.testing.expectEqualStrings("⚠ Open evil.example now", row);
+    try expectLinkedText(alloc, &grid, "evil.example", url);
+}
+
+test "a notice URL that cannot be a link stays plain text" {
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "See https://h.example/caf\xc3\xa9 now",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "\x1b]8;") == null);
+
+    var grid = try vt_emulator.Grid.init(alloc, 80, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    const row = try gridFirstRowText(alloc, &grid);
+    defer alloc.free(row);
+    try std.testing.expect(std.mem.find(u8, row, "https://h.example/café") != null);
+}
+
+test "a notice does not link a URL inside an fx link again" {
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "\x1b]8;;https://fx.sh/a\x1b\\https://fx.sh/a\x1b]8;;\x1b\\",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "\x1b]8;;https://fx.sh/a"));
+}
+
+test "a notice link stops before escaped outside bytes" {
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .neutral,
+        .body = "Open https://evil.example\\x07fake now",
+    }, .{}, 100);
+    defer alloc.free(rendered);
+
+    var grid = try vt_emulator.Grid.init(alloc, 100, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    const row = try gridFirstRowText(alloc, &grid);
+    defer alloc.free(row);
+    try std.testing.expectEqualStrings("* Open https://evil.example\\x07fake now", row);
+    try std.testing.expectEqual(@as(u21, 'h'), grid.cellAt(1, 8).?.codepoint);
+    try std.testing.expectEqualStrings("https://evil.example", grid.hyperlinkUrl(grid.cellAt(1, 8).?.style.hyperlink_id).?);
+    try std.testing.expectEqual(@as(u21, 'f'), grid.cellAt(1, 32).?.codepoint);
+    try std.testing.expectEqual(@as(u32, 0), grid.cellAt(1, 32).?.style.hyperlink_id);
+    try expectLinkedText(alloc, &grid, "https://evil.example", "https://evil.example");
+    try expectUnderlinedExactlyWhereLinked(&grid);
+}
+
+test "noticeLinksAsText writes a link as its label and URL" {
+    const alloc = std.testing.allocator;
+    const labeled = try noticeLinksAsText(alloc, "Pay \x1b]8;;https://a.example/pay\x1b\\here\x1b]8;;\x1b\\ now");
+    defer alloc.free(labeled);
+    try std.testing.expectEqualStrings("Pay here (https://a.example/pay) now", labeled);
+
+    const same = try noticeLinksAsText(alloc, "\x1b]8;;https://a.example/x\x1b\\https://a.example/x\x1b]8;;\x1b\\");
+    defer alloc.free(same);
+    try std.testing.expectEqualStrings("https://a.example/x", same);
+
+    const plain = try noticeLinksAsText(alloc, "No link here.");
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("No link here.", plain);
+}
+
+test "urlHost keeps only the host and port of a notice URL" {
+    try std.testing.expectEqualStrings("a.example", urlHost("https://a.example/x"));
+    try std.testing.expectEqualStrings("a.example:8080", urlHost("http://a.example:8080?q"));
+    try std.testing.expectEqualStrings("b.example", urlHost("https://u:p@b.example#f"));
+    try std.testing.expectEqualStrings("https://", urlHost("https://"));
+    try std.testing.expectEqualStrings("c.example", urlHost("https://c.example"));
+}
+
+fn expectUnderlinedExactlyWhereLinked(grid: *vt_emulator.Grid) !void {
+    for (1..grid.rows + 1) |row_index| {
+        for (1..grid.cols + 1) |col_index| {
+            const cell = grid.cellAt(@intCast(row_index), @intCast(col_index)).?;
+            try std.testing.expectEqual(cell.style.hyperlink_id != 0, cell.style.flags.underline);
+        }
+    }
+}
+
+test "background semantic notices render one topic for launch and failure" {
+    const alloc = std.testing.allocator;
+    const launch = try renderSemanticNotice(alloc, .{
+        .topic = "background",
+        .tone = .information,
+        .body = "Command #1 started. Log: /tmp/run.log",
+    }, .{}, 80);
+    defer alloc.free(launch);
+    try std.testing.expectEqualStrings(
+        "i background: Command #1 started. Log: /tmp/run.log",
+        launch,
+    );
+
+    const failure = try renderSemanticNotice(alloc, .{
+        .topic = "background",
+        .tone = .@"error",
+        .body = "Command #1 failed (exit 1).",
+    }, .{}, 80);
+    defer alloc.free(failure);
+    try std.testing.expectEqualStrings(
+        "✗ background: Command #1 failed (exit 1).",
+        failure,
+    );
+
+    for ([_][]const u8{ launch, failure }) |rendered| {
+        try std.testing.expect(std.mem.find(u8, rendered, "system: background") == null);
+        try std.testing.expect(std.mem.find(u8, rendered, "background: background") == null);
+    }
+}
+
+test "semantic notice tree branches align with the header while wrapped prose stays indented" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { body: []const u8, cols: u16, expected: []const u8 }{
+        .{ .body = "2 skills loaded\n├ Loaded alpha\n└ Loaded beta", .cols = 40, .expected = "* 2 skills loaded\n├ Loaded alpha\n└ Loaded beta" },
+        .{ .body = "Ready\n└ alpha beta gamma", .cols = 12, .expected = "* Ready\n└ alpha beta\n  gamma" },
+        .{ .body = "alpha └ beta", .cols = 8, .expected = "* alpha\n  └ beta" },
+        .{ .body = "Ready\nordinary prose", .cols = 40, .expected = "* Ready\n  ordinary prose" },
+    };
+    for (cases) |case| {
+        const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = case.body }, .{}, case.cols);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(case.expected, rendered);
+    }
+    const styled = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .neutral,
+        .body = cases[0].body,
+    }, .{ .system_notice_text_style = "\x1b[37m", .reset_style = "\x1b[0m" }, 40);
+    defer alloc.free(styled);
+    var grid = try vt_emulator.Grid.init(alloc, 40, 4);
+    defer grid.deinit();
+    try grid.feed(styled);
+    try std.testing.expectEqual(@as(u21, '*'), grid.cellAt(1, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '├'), grid.cellAt(2, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '└'), grid.cellAt(3, 1).?.codepoint);
+}
+
+test "semantic notice wraps words paths UTF-8 and explicit newlines without truncation" {
+    const alloc = std.testing.allocator;
+    const body = "alpha beta/gamma/delta\n東京🙂 final-token";
+    var logical: std.ArrayList(u8) = .empty;
+    defer logical.deinit(alloc);
+    try appendWithoutAsciiWhitespace(&logical, alloc, "i system: ");
+    try appendWithoutAsciiWhitespace(&logical, alloc, body);
+
+    for ([_]u16{ 0, 1, 2, 3, 6, 12, 18 }) |cols| {
+        const rendered = try renderSemanticNotice(alloc, .{
+            .topic = "system",
+            .tone = .information,
+            .body = body,
+        }, .{}, cols);
+        defer alloc.free(rendered);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(rendered));
+
+        var normalized: std.ArrayList(u8) = .empty;
+        defer normalized.deinit(alloc);
+        try appendWithoutAsciiWhitespace(&normalized, alloc, rendered);
+        try std.testing.expectEqualStrings(logical.items, normalized.items);
+
+        var lines = std.mem.splitScalar(u8, rendered, '\n');
+        while (lines.next()) |line| {
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= @max(cols, 2));
+        }
+    }
+
+    const path = try renderSemanticNotice(alloc, .{
+        .topic = "x",
+        .tone = .information,
+        .body = "alpha/beta/gamma",
+    }, .{}, 11);
+    defer alloc.free(path);
+    try std.testing.expectEqualStrings("i x: alpha/\n  beta/\n  gamma", path);
+
+    const words = try renderSemanticNotice(alloc, .{
+        .topic = "x",
+        .tone = .information,
+        .body = "one two\nthree",
+    }, .{}, 9);
+    defer alloc.free(words);
+    try std.testing.expectEqualStrings("i x: one\n  two\n  three", words);
+}
+
+test "semantic notices are independent blocks with exact neighboring and footer gaps" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendRawTestEntry(&entries, alloc, 1, "before", .unknown_raw);
+    try appendSemanticNoticeTestEntry(&entries, alloc, 2, .{
+        .topic = "one",
+        .tone = .information,
+        .body = "first",
+    });
+    try appendSemanticNoticeTestEntry(&entries, alloc, 3, .{
+        .topic = "two",
+        .tone = .success,
+        .body = "second",
+    });
+    try appendRawTestEntry(&entries, alloc, 4, "after", .unknown_raw);
+
+    const rendered = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(rendered);
+    try std.testing.expectEqualStrings(
+        "before\n\ni one: first\n\n✓ two: second\n\nafter",
+        rendered,
+    );
+    try std.testing.expectEqual(@as(u16, 1), footerBoundaryGapRowsForTail(.system_notice));
+    try std.testing.expectEqual(@as(u16, 1), footerBoundaryGapRowsForTail(.error_notice));
+    try std.testing.expectEqual(@as(u16, 1), footerBoundaryGapRowsForTail(.cancel_notice));
+}
+
+test "semantic notice visibility tail classification and provenance remain semantic" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendSemanticNoticeTestEntry(&entries, alloc, 41, .{
+        .topic = "hidden",
+        .tone = .@"error",
+        .body = "full only",
+        .visibility = .full_only,
+    });
+
+    try std.testing.expectEqual(@as(?TranscriptBlockKind, .error_notice), tailVisibleBlockKind(entries.items));
+    try std.testing.expectEqual(@as(?TranscriptBlockKind, null), compactTailVisibleBlockKind(entries.items));
+    const compact = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(compact);
+    try std.testing.expectEqualStrings("", compact);
+
+    entries.items[0].semantic_notice.visibility = .compact_and_full;
+    var prepared = try renderEntriesForPreparation(
+        alloc,
+        entries.items,
+        80,
+        .{},
+        .{ .capture_provenance = true },
+    );
+    defer prepared.deinit(alloc);
+    try std.testing.expectEqualStrings("✗ hidden: full only", prepared.bytes);
+    try std.testing.expectEqual(@as(usize, 1), prepared.line_provenance.len);
+    try std.testing.expectEqualDeep(
+        LineProvenance{ .entry = .{ .entry_id = 41, .entry_class = .error_notice } },
+        prepared.line_provenance[0],
+    );
+}
+
+test "notice palette changes leave non-system rendering unchanged" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendAssistantTestEntry(&entries, alloc, 1, "assistant response wraps normally");
+    try appendRawTestEntry(&entries, alloc, 2, "raw tool output", .tool_status);
+
+    const first = try renderEntriesToBytes(alloc, entries.items, 18, .{
+        .notice_information_style = "\x1b[36m",
+        .notice_success_style = "\x1b[32m",
+        .notice_warning_style = "\x1b[33m",
+        .notice_error_style = "\x1b[31m",
+        .notice_cancelled_style = "\x1b[90m",
+    });
+    defer alloc.free(first);
+    const second = try renderEntriesToBytes(alloc, entries.items, 18, .{
+        .notice_information_style = "\x1b[34m",
+        .notice_success_style = "\x1b[92m",
+        .notice_warning_style = "\x1b[93m",
+        .notice_error_style = "\x1b[91m",
+        .notice_cancelled_style = "\x1b[2m",
+    });
+    defer alloc.free(second);
+    try std.testing.expectEqualStrings(first, second);
+}
+
+test "renderCodeBlockForTranscript dims solid horizontal rules without side rails" {
+    const alloc = std.testing.allocator;
+
+    const labeled_language = try alloc.dupe(u8, "zig");
+    defer alloc.free(labeled_language);
+    const labeled_code = try alloc.dupe(u8, "x");
+    defer alloc.free(labeled_code);
+    const labeled = try renderCodeBlockForTranscript(alloc, .{
+        .language = labeled_language,
+        .code = labeled_code,
+    }, 80);
+    defer alloc.free(labeled);
+    try std.testing.expectEqualStrings(
+        "\x1b[2m─ zig ─\x1b[22m\n" ++
+            "x\n" ++
+            "\x1b[2m───────\x1b[22m\n",
+        labeled,
+    );
+
+    const unlabeled_language = try alloc.dupe(u8, "");
+    defer alloc.free(unlabeled_language);
+    const unlabeled_code = try alloc.dupe(u8, "x");
+    defer alloc.free(unlabeled_code);
+    const unlabeled = try renderCodeBlockForTranscript(alloc, .{
+        .language = unlabeled_language,
+        .code = unlabeled_code,
+    }, 80);
+    defer alloc.free(unlabeled);
+    try std.testing.expectEqualStrings(
+        "\x1b[2m──────\x1b[22m\n" ++
+            "x\n" ++
+            "\x1b[2m──────\x1b[22m\n",
+        unlabeled,
+    );
+
+    const truncated_language = try alloc.dupe(u8, "typescript");
+    defer alloc.free(truncated_language);
+    const truncated_code = try alloc.dupe(u8, "x");
+    defer alloc.free(truncated_code);
+    const truncated = try renderCodeBlockForTranscript(alloc, .{
+        .language = truncated_language,
+        .code = truncated_code,
+    }, 8);
+    defer alloc.free(truncated);
+    try std.testing.expectEqualStrings(
+        "\x1b[2m─ type ─\x1b[22m\n" ++
+            "x\n" ++
+            "\x1b[2m────────\x1b[22m\n",
+        truncated,
+    );
+
+    const wide_rune_language = try alloc.dupe(u8, "\xe6\xbc\xa2");
+    defer alloc.free(wide_rune_language);
+    const wide_rune_code = try alloc.dupe(u8, "x");
+    defer alloc.free(wide_rune_code);
+    const wide_rune = try renderCodeBlockForTranscript(alloc, .{
+        .language = wide_rune_language,
+        .code = wide_rune_code,
+    }, 6);
+    defer alloc.free(wide_rune);
+    try std.testing.expectEqualStrings(
+        "\x1b[2m─ 漢 ─\x1b[22m\n" ++
+            "x\n" ++
+            "\x1b[2m──────\x1b[22m\n",
+        wide_rune,
+    );
+}
+
+test "renderCodeBlockForTranscript bounds highlighted rows across every supported width" {
+    const alloc = std.testing.allocator;
+    const language = try alloc.dupe(u8, "Zig");
+    defer alloc.free(language);
+    const code = try alloc.dupe(u8, "  const value = \"ready\"; // comment \xe6\xbc\xa2");
+    defer alloc.free(code);
+    const block = assistant_presentation.CodeBlockPayload{
+        .language = language,
+        .code = code,
+    };
+
+    for (1..81) |cols| {
+        const rendered = try renderCodeBlockForTranscript(alloc, block, @intCast(cols));
+        defer alloc.free(rendered);
+        var lines = std.mem.splitScalar(u8, rendered, '\n');
+        while (lines.next()) |line| {
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+        }
+    }
+}
+
+test "renderCodeBlockForTranscript highlights registered profiles without styling unknown labels" {
+    const alloc = std.testing.allocator;
+
+    const zig_language = try alloc.dupe(u8, "Zig");
+    defer alloc.free(zig_language);
+    const zig_code = try alloc.dupe(u8, "const value = 1;");
+    defer alloc.free(zig_code);
+    const highlighted = try renderCodeBlockForTranscript(alloc, .{
+        .language = zig_language,
+        .code = zig_code,
+    }, 80);
+    defer alloc.free(highlighted);
+    try std.testing.expect(std.mem.find(u8, highlighted, "\x1b[38;5;252mconst\x1b[39m") != null);
+
+    const python_language = try alloc.dupe(u8, "python");
+    defer alloc.free(python_language);
+    const python_code = try alloc.dupe(u8, "def ready():\n    return True");
+    defer alloc.free(python_code);
+    const python = try renderCodeBlockForTranscript(alloc, .{
+        .language = python_language,
+        .code = python_code,
+    }, 80);
+    defer alloc.free(python);
+    try std.testing.expect(std.mem.find(u8, python, "\x1b[2m─ python ─") != null);
+    try std.testing.expect(std.mem.find(u8, python, "\x1b[38;5;252mdef\x1b[39m") != null);
+
+    const unknown_language = try alloc.dupe(u8, "brainfuck");
+    defer alloc.free(unknown_language);
+    const unknown_code = try alloc.dupe(u8, "+++[>+++<-]");
+    defer alloc.free(unknown_code);
+    const raw = try renderCodeBlockForTranscript(alloc, .{
+        .language = unknown_language,
+        .code = unknown_code,
+    }, 80);
+    defer alloc.free(raw);
+    try std.testing.expect(std.mem.find(u8, raw, "\x1b[38;5;") == null);
+    try std.testing.expect(std.mem.find(u8, raw, "+++[>+++<-]") != null);
+}
+
+test "semantic code blocks use the light syntax palette when requested" {
+    const alloc = std.testing.allocator;
+    const language = try alloc.dupe(u8, "zig");
+    defer alloc.free(language);
+    const code = try alloc.dupe(u8, "const value = \"ready\"; // comment");
+    defer alloc.free(code);
+    const entry = TranscriptEntry{ .assistant_code_block = .{
+        .id = 1,
+        .block = .{
+            .language = language,
+            .code = code,
+        },
+    } };
+
+    const rendered = try renderEntryToBlock(alloc, entry, 80, .{
+        .code_highlight_theme = .light,
+    });
+    defer rendered.deinit(alloc);
+
+    try std.testing.expect(std.mem.find(u8, rendered.bytes, "\x1b[38;5;238mconst\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, rendered.bytes, "\x1b[38;5;241m\"ready\"\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, rendered.bytes, "\x1b[38;5;243m// comment\x1b[39m") != null);
+}
+
+test "renderCodeBlockForTranscript infers registered high-confidence code blocks" {
+    const alloc = std.testing.allocator;
+    const unlabeled_language = try alloc.dupe(u8, "");
+    defer alloc.free(unlabeled_language);
+    const code = try alloc.dupe(u8, "const hook = await resumeHook(token, { cleanup: true } as CleanupSignal);");
+    defer alloc.free(code);
+
+    const unlabeled = try renderCodeBlockForTranscript(alloc, .{
+        .language = unlabeled_language,
+        .code = code,
+    }, 100);
+    defer alloc.free(unlabeled);
+    try std.testing.expect(std.mem.find(u8, unlabeled, "\x1b[2m─ ts ─") != null);
+    try std.testing.expect(std.mem.find(u8, unlabeled, "\x1b[38;5;252mconst\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, unlabeled, "\x1b[38;5;252mawait\x1b[39m") != null);
+
+    const json_language = try alloc.dupe(u8, "");
+    defer alloc.free(json_language);
+    const json_code = try alloc.dupe(u8, "{\"ready\": true}");
+    defer alloc.free(json_code);
+    const json = try renderCodeBlockForTranscript(alloc, .{
+        .language = json_language,
+        .code = json_code,
+    }, 100);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "\x1b[2m─ json ─") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\x1b[38;5;250m\"ready\"\x1b[39m") != null);
+
+    const ambiguous_language = try alloc.dupe(u8, "");
+    defer alloc.free(ambiguous_language);
+    const ambiguous_code = try alloc.dupe(u8, "const value = 1;");
+    defer alloc.free(ambiguous_code);
+    const ambiguous = try renderCodeBlockForTranscript(alloc, .{
+        .language = ambiguous_language,
+        .code = ambiguous_code,
+    }, 100);
+    defer alloc.free(ambiguous);
+    try std.testing.expect(std.mem.find(u8, ambiguous, "\x1b[2mts\x1b[22m") == null);
+    try std.testing.expect(std.mem.find(u8, ambiguous, "\x1b[38;5;") == null);
+
+    const explicit_unknown_language = try alloc.dupe(u8, "brainfuck");
+    defer alloc.free(explicit_unknown_language);
+    const explicit_unknown_code = try alloc.dupe(u8, "const hook = await resumeHook(token, { cleanup: true } as CleanupSignal);");
+    defer alloc.free(explicit_unknown_code);
+    const explicit_unknown = try renderCodeBlockForTranscript(alloc, .{
+        .language = explicit_unknown_language,
+        .code = explicit_unknown_code,
+    }, 100);
+    defer alloc.free(explicit_unknown);
+    try std.testing.expect(std.mem.find(u8, explicit_unknown, "\x1b[2m─ brainfuck ─") != null);
+    try std.testing.expect(std.mem.find(u8, explicit_unknown, "\x1b[38;5;") == null);
+}
+
+test "renderCodeBlockForTranscript contains CJK fallback color in ruled and unboxed rows" {
+    const alloc = std.testing.allocator;
+    const language = try alloc.dupe(u8, "zig");
+    defer alloc.free(language);
+    const code = try alloc.dupe(u8, " //abcdefghijklmnop\xe6\xbc\xa2");
+    defer alloc.free(code);
+    const block = assistant_presentation.CodeBlockPayload{
+        .language = language,
+        .code = code,
+    };
+
+    const ruled = try renderCodeBlockForTranscript(alloc, block, 6);
+    defer alloc.free(ruled);
+    var ruled_grid = try vt_emulator.Grid.init(alloc, 6, 24);
+    defer ruled_grid.deinit();
+    try ruled_grid.feed(ruled);
+    try ruled_grid.feed("z");
+
+    var ruled_wide_rune: ?vt_emulator.Cell = null;
+    var row: u16 = 1;
+    while (row <= 24) : (row += 1) {
+        var col: u16 = 1;
+        while (col <= 6) : (col += 1) {
+            const cell = ruled_grid.cellAt(row, col).?;
+            if (cell.codepoint == '\u{6f22}') ruled_wide_rune = cell;
+            if (cell.codepoint == '\u{2508}' or cell.codepoint == ' ') {
+                try std.testing.expect(cell.style.fg.eql(.default));
+            }
+            if (cell.codepoint == 'z') try std.testing.expect(cell.style.fg.eql(.default));
+        }
+    }
+    try std.testing.expect(ruled_wide_rune != null);
+    try std.testing.expect(ruled_wide_rune.?.style.fg.eql(.{ .indexed = 245 }));
+
+    const unboxed = try renderCodeBlockForTranscript(alloc, block, 1);
+    defer alloc.free(unboxed);
+    var unboxed_grid = try vt_emulator.Grid.init(alloc, 1, 24);
+    defer unboxed_grid.deinit();
+    try unboxed_grid.feed(unboxed);
+    try unboxed_grid.feed("z");
+
+    var unboxed_fallback: ?vt_emulator.Cell = null;
+    row = 1;
+    while (row <= 24) : (row += 1) {
+        const cell = unboxed_grid.cellAt(row, 1).?;
+        if (cell.codepoint == '?') unboxed_fallback = cell;
+        if (cell.codepoint == 'z') try std.testing.expect(cell.style.fg.eql(.default));
+    }
+    try std.testing.expect(unboxed_fallback != null);
+    try std.testing.expect(unboxed_fallback.?.style.fg.eql(.{ .indexed = 245 }));
+}
+
+fn appendUserTestEntry(entries: *std.ArrayList(TranscriptEntry), alloc: Allocator, id: u32, text: []const u8) !void {
+    const text_dup = try alloc.dupe(u8, text);
+    errdefer alloc.free(text_dup);
+    const images = try alloc.alloc(types.ImageAttachment, 0);
+    errdefer alloc.free(images);
+    try entries.append(alloc, .{ .user_turn = .{ .id = id, .turn = .{ .text = text_dup, .images = images } } });
+}
+
+test "leading welcome boundary remains available after a user turn" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendRawTestEntry(&entries, alloc, 1, "welcome", .welcome);
+    try appendUserTestEntry(&entries, alloc, 2, "hello");
+
+    try std.testing.expectEqual(@as(?usize, null), try leadingWelcomeCutLine(alloc, entries.items, 80, .{}));
+    const boundary = (try leadingWelcomeBoundary(alloc, entries.items, 80, .{})).?;
+    try std.testing.expectEqual(@as(usize, 2), boundary.full_cut_line);
+    try std.testing.expectEqual(@as(usize, 0), boundary.tail_replay_line);
+}
+
+test "renderEntriesToBytes keeps narrow definition bodies within terminal width" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendAssistantTestEntry(&entries, alloc, 1, "\x1b[2m  \x1b[22malphabet");
+
+    var cols: u16 = 1;
+    while (cols <= 5) : (cols += 1) {
+        const out = try renderEntriesToBytes(alloc, entries.items, cols, .{});
+        defer alloc.free(out);
+        var lines = std.mem.splitScalar(u8, out, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) > 0);
+        }
+    }
+
+    entries.items[0].deinit(alloc);
+    entries.items.len = 0;
+    try appendAssistantTestEntry(&entries, alloc, 1, "\x1b[2m  \x1b[22m\xe6\xbc\xa2\xe5\xad\x97abcdef");
+
+    cols = 2;
+    while (cols <= 5) : (cols += 1) {
+        const out = try renderEntriesToBytes(alloc, entries.items, cols, .{});
+        defer alloc.free(out);
+        var lines = std.mem.splitScalar(u8, out, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) > 0);
+        }
+    }
+}
+
+test "tool status preview uses deterministic narrow markers" {
+    const alloc = std.testing.allocator;
+
+    const one = try formatToolStatusPreview(alloc, "abcdefg", 1);
+    defer alloc.free(one);
+    try std.testing.expectEqualStrings("a\n.", one);
+
+    const two = try formatToolStatusPreview(alloc, "abcdefg", 2);
+    defer alloc.free(two);
+    try std.testing.expectEqualStrings("ab\n..", two);
+
+    const three = try formatToolStatusPreview(alloc, "abcdefg", 3);
+    defer alloc.free(three);
+    try std.testing.expectEqualStrings("abc\n...", three);
+}
+
+test "tool status preview skips plain status that already fits in two rows" {
+    try std.testing.expect(!toolStatusNeedsPreview("● Reading progress\n", 80));
+    try std.testing.expect(!toolStatusNeedsPreview("first line\nsecond line", 80));
+}
+
+test "tool status preview wraps words and indents ordinary continuations" {
+    const alloc = std.testing.allocator;
+    const out = try formatToolStatusPreview(
+        alloc,
+        "● Ran command with readable words that extend past line two",
+        24,
+    );
+    defer alloc.free(out);
+
+    try std.testing.expectEqualStrings(
+        "● Ran command with\n  readable words that...",
+        out,
+    );
+}
+
+test "tool status preview keeps a long unbroken value beside its label" {
+    const alloc = std.testing.allocator;
+    const out = try formatToolStatusPreview(
+        alloc,
+        "● Searched INTENTIONALLY_LONG_SEARCH_QUERY_TO_VERIFY_SECOND_LINE_CONTINUATION_INDENTATION_AND_ELLIPSIS",
+        24,
+    );
+    defer alloc.free(out);
+
+    try std.testing.expectEqualStrings(
+        "● Searched INTENTIONALLY\n  _LONG_SEARCH_QUERY_...",
+        out,
+    );
+}
+
+test "tool status preview reasserts ANSI before standalone continuations" {
+    const alloc = std.testing.allocator;
+    const Fixture = struct {
+        source: []const u8,
+        marker_color: u8,
+    };
+    const fixtures = [_]Fixture{
+        .{ .source = "\x1b[38;5;243m●\x1b[0m\x1b[1m Running\x1b[0m \x1b[38;5;245msleep waiting command words extend past line two\x1b[0m", .marker_color = 243 },
+        .{ .source = "\x1b[38;5;252m▪\x1b[0m\x1b[1m\x1b[38;5;255m Cancelled\x1b[0m \x1b[38;5;245msleep waiting command words extend past line two\x1b[0m", .marker_color = 252 },
+        .{ .source = "\x1b[38;5;252m●\x1b[0m\x1b[1m Ran\x1b[0m \x1b[38;5;245msleep waiting command words extend past line two\x1b[0m", .marker_color = 252 },
+    };
+
+    for (fixtures) |fixture| {
+        const out = try formatToolStatusPreview(alloc, fixture.source, 24);
+        defer alloc.free(out);
+
+        const newline = std.mem.findScalar(u8, out, '\n') orelse return error.TestExpectedNewline;
+        const continuation = out[newline + 1 ..];
+        try std.testing.expect(std.mem.startsWith(u8, continuation, "\x1b[0m"));
+
+        var first_row = try vt_emulator.Grid.init(alloc, 24, 1);
+        defer first_row.deinit();
+        try first_row.feed(out[0..newline]);
+        try std.testing.expect(first_row.cellAt(1, 1).?.style.fg.eql(.{ .indexed = fixture.marker_color }));
+
+        var continuation_row = try vt_emulator.Grid.init(alloc, 24, 1);
+        defer continuation_row.deinit();
+        try continuation_row.feed(continuation);
+        var command_col: u16 = 1;
+        while (continuation_row.cellAt(1, command_col).?.codepoint == ' ') : (command_col += 1) {}
+        try std.testing.expect(continuation_row.cellAt(1, command_col).?.style.fg.eql(.{ .indexed = 245 }));
+    }
+}
+
+test "full tool status reasserts ANSI before wrapped command continuations" {
+    const alloc = std.testing.allocator;
+    const source = "\x1b[38;5;252m●\x1b[0m\x1b[1m Ran\x1b[0m \x1b[38;5;245m" ++
+        "printf command words that extend across several physical rows\x1b[0m";
+    const out = try formatFullToolStatus(alloc, source, 24);
+    defer alloc.free(out);
+
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    _ = lines.next() orelse return error.TestExpectedFirstToolStatusRow;
+    var continuation_rows: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        continuation_rows += 1;
+
+        var grid = try vt_emulator.Grid.init(alloc, 24, 1);
+        defer grid.deinit();
+        try grid.feed(line);
+
+        var command_col: u16 = 1;
+        while (grid.cellAt(1, command_col).?.codepoint == ' ') : (command_col += 1) {}
+        try std.testing.expect(grid.cellAt(1, command_col).?.style.fg.eql(.{ .indexed = 245 }));
+    }
+    try std.testing.expect(continuation_rows >= 2);
+}
+
+test "full tool status paints its continuation prefix unstyled before replaying styles" {
+    const alloc = std.testing.allocator;
+    const source = "├ Ran \x1b[38;5;250m'every word of this quoted argument stays visible'\x1b[39m";
+    const out = try wrapFullToolStatus(alloc, source, 20, "│ ");
+    defer alloc.free(out);
+
+    var row_count: u16 = 0;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| : (row_count += 1) {
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 20);
+    }
+    try std.testing.expect(row_count >= 3);
+    try std.testing.expect(std.mem.find(u8, out, "…") == null);
+
+    var grid = try vt_emulator.Grid.init(alloc, 20, row_count);
+    defer grid.deinit();
+    try grid.feed(out);
+    var row: u16 = 2;
+    while (row <= row_count) : (row += 1) {
+        const rail = grid.cellAt(row, 1).?;
+        try std.testing.expectEqual(@as(u21, '│'), rail.codepoint);
+        try std.testing.expect(rail.style.fg.eql(.default));
+        try std.testing.expect(grid.cellAt(row, 3).?.style.fg.eql(.{ .indexed = 250 }));
+    }
+    var last: std.ArrayList(u8) = .empty;
+    defer last.deinit(alloc);
+    try grid.rowTextTrimmed(row_count, &last);
+    try std.testing.expect(std.mem.endsWith(u8, last.items, "visible'"));
+}
+
+test "full tool status drops a continuation prefix that leaves no room" {
+    const alloc = std.testing.allocator;
+    const out = try wrapFullToolStatus(alloc, "abcdef", 2, "│ ");
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("ab\ncd\nef", out);
+}
+
+test "full tool status reopens a bounded style on every continuation row" {
+    const alloc = std.testing.allocator;
+    const source = "├ Ran " ++ text_utils.repeat("\x1b[38;5;250m'quoted token'\x1b[39m ", 400);
+    const out = try wrapFullToolStatus(alloc, source, 20, "│ ");
+    defer alloc.free(out);
+
+    const rows = std.mem.count(u8, out, "\n") + 1;
+    try std.testing.expect(rows > 100);
+    try std.testing.expect(out.len <= source.len + rows * 32);
+
+    var grid = try vt_emulator.Grid.init(alloc, 20, @intCast(rows));
+    defer grid.deinit();
+    try grid.feed(out);
+    var row: u16 = 2;
+    while (row <= rows) : (row += 1) {
+        const rail = grid.cellAt(row, 1).?;
+        try std.testing.expectEqual(@as(u21, '│'), rail.codepoint);
+        try std.testing.expect(rail.style.fg.eql(.default));
+        try std.testing.expect(grid.cellAt(row, 3).?.style.fg.eql(.{ .indexed = 250 }));
+    }
+}
+
+test "full tool status marks a wide character that cannot fit" {
+    const alloc = std.testing.allocator;
+    const out = try wrapFullToolStatus(alloc, "日本", 1, "");
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("?\n?", out);
+}
+
+test "tool status preview honors explicit newlines and terminal width" {
+    const alloc = std.testing.allocator;
+    const out = try formatToolStatusPreview(
+        alloc,
+        "first command\nsecond command with a very long tail",
+        24,
+    );
+    defer alloc.free(out);
+
+    try std.testing.expectEqualStrings("first command\n  second command with...", out);
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    var line_count: usize = 0;
+    while (lines.next()) |line| {
+        line_count += 1;
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 24);
+    }
+    try std.testing.expectEqual(@as(usize, 2), line_count);
+}
+
+test "tool status rendering retains full source and provenance" {
+    const alloc = std.testing.allocator;
+    const source = "● Failed\x1b[0m \x1b[38;5;245mcommand with readable words that extend past line two\x1b[0m\n";
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendRawTestEntry(&entries, alloc, 11, source, .tool_status);
+
+    var prepared = try renderEntriesForPreparation(
+        alloc,
+        entries.items,
+        24,
+        .{},
+        .{ .capture_provenance = true },
+    );
+    defer prepared.deinit(alloc);
+
+    try std.testing.expect(std.mem.endsWith(u8, prepared.bytes, "...\x1b[0m"));
+    try std.testing.expectEqual(@as(usize, 2), prepared.line_provenance.len);
+    for (prepared.line_provenance) |provenance| {
+        try std.testing.expectEqualDeep(
+            LineProvenance{ .entry = .{
+                .entry_id = 11,
+                .entry_class = .tool_status,
+            } },
+            provenance,
+        );
+    }
+    try std.testing.expectEqualStrings(source, entries.items[0].raw_bytes.bytes);
+}
+
+test "tool status preview reflows the same source after resize" {
+    const alloc = std.testing.allocator;
+    const source = "● Failed sh -c 'printf OBSERVER_TOOL_STATUS >&2; exit 17' # this command is intentionally verbose so the failed status must wrap and truncate at the terminal boundary\n";
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendRawTestEntry(&entries, alloc, 11, source, .tool_status);
+
+    const wide = try renderEntriesToBytes(alloc, entries.items, 200, .{});
+    defer alloc.free(wide);
+    try std.testing.expectEqualStrings(source, wide);
+
+    const narrow = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(narrow);
+    try std.testing.expect(std.mem.endsWith(u8, narrow, "..."));
+    try std.testing.expectEqual(@as(usize, 2), renderedHardLineCount(narrow));
+    var lines = std.mem.splitScalar(u8, narrow, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 80);
+    }
+    try std.testing.expectEqualStrings(source, entries.items[0].raw_bytes.bytes);
+}
+
+test "compact diff blocks reflow styled rows inside their gutters" {
+    const alloc = std.testing.allocator;
+    const source =
+        "\x1b]9050;17\x07" ++
+        "\x1b[38;5;245m  │ 2   CONTEXT_ROW_MARKER with a deliberately long value that must wrap inside the gutter\x1b[0m\n" ++
+        "\x1b[38;5;252m  │ \x1b[38;5;203m3 -\x1b[38;5;252m REMOVED_ROW_MARKER with a deliberately long value that must wrap inside the gutter\x1b[0m\n" ++
+        "\x1b[38;5;252m  │ \x1b[38;5;77m3 +\x1b[38;5;252m MUTATION_NEW_MARKER with a deliberately long replacement value that must wrap correctly in the diff preview\x1b[0m\n" ++
+        "\x1b]9051;17\x07";
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendRawTestEntry(&entries, alloc, 17, source, .diff_block);
+
+    const narrow = try renderEntriesToBytes(alloc, entries.items, 48, .{});
+    defer alloc.free(narrow);
+    try std.testing.expect(std.mem.find(u8, narrow, "\x1b[0m\n\x1b[38;5;245m  │     ") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "\x1b[0m\n\x1b[38;5;252m\x1b[38;5;203m\x1b[38;5;252m  │     ") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "\x1b[0m\n\x1b[38;5;252m\x1b[38;5;77m\x1b[38;5;252m  │     ") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "CONTEXT_ROW_MARKER") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "REMOVED_ROW_MARKER") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "MUTATION_NEW_MARKER") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "\x1b]9050;17\x07") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "\x1b]9051;17\x07") != null);
+    var lines = std.mem.splitScalar(u8, narrow, '\n');
+    while (lines.next()) |line| {
+        if (display_width.visibleWidthIgnoringAnsi(line) == 0) continue;
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 48);
+    }
+    try std.testing.expectEqualStrings(source, entries.items[0].raw_bytes.bytes);
+}
+
+test "diff block reflow preserves fitting malformed and unicode rows" {
+    const alloc = std.testing.allocator;
+    const fitting = "\x1b[38;5;252m  │ \x1b[38;5;203m1 -\x1b[38;5;252m short λ value\x1b[0m\n";
+    const wide = try reflowDiffBlock(alloc, fitting, 80);
+    defer alloc.free(wide);
+    try std.testing.expectEqualStrings(fitting, wide);
+
+    const malformed = "\x1b[38;5;252m  │ not-a-diff-row that remains byte-identical\x1b[0m\n";
+    const unchanged = try reflowDiffBlock(alloc, malformed, 16);
+    defer alloc.free(unchanged);
+    try std.testing.expectEqualStrings(malformed, unchanged);
+
+    const unicode = "\x1b[38;5;252m  │ \x1b[38;5;77m2 +\x1b[38;5;252m 😀😀😀😀UNICODE_TAIL\x1b[0m\n";
+    const narrow = try reflowDiffBlock(alloc, unicode, 16);
+    defer alloc.free(narrow);
+    try std.testing.expect(std.mem.find(u8, narrow, "  │     UNICODE_") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "TAIL") != null);
+    var lines = std.mem.splitScalar(u8, narrow, '\n');
+    while (lines.next()) |line| {
+        if (display_width.visibleWidthIgnoringAnsi(line) == 0) continue;
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 16);
+    }
+}
+
+test "renderEntriesToBytes normalizes raw byte entry tails and inserts block gaps" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendRawTestEntry(&entries, alloc, 1, "first\n\n", .unknown_raw);
+    try appendRawTestEntry(&entries, alloc, 2, "second\n", .unknown_raw);
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("first\n\nsecond\n", out);
+}
+
+test "compact presentation hides context notices while full presentation retains them" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendSemanticNoticeTestEntry(&entries, alloc, 1, .{
+        .topic = "context",
+        .tone = .warning,
+        .body = "first warning",
+        .visibility = .full_only,
+    });
+    try appendSemanticNoticeTestEntry(&entries, alloc, 2, .{
+        .topic = "system",
+        .tone = .information,
+        .body = "ordinary system notice",
+    });
+    try appendSemanticNoticeTestEntry(&entries, alloc, 3, .{
+        .topic = "context",
+        .tone = .warning,
+        .body = "second warning",
+        .visibility = .full_only,
+    });
+    try appendSemanticNoticeTestEntry(&entries, alloc, 4, .{
+        .topic = "system",
+        .tone = .@"error",
+        .body = "ordinary error notice",
+    });
+
+    const compact = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(compact);
+    try std.testing.expect(std.mem.find(u8, compact, "context:") == null);
+    try std.testing.expect(std.mem.find(u8, compact, "ordinary system notice") != null);
+    try std.testing.expect(std.mem.find(u8, compact, "ordinary error notice") != null);
+
+    const first_full = try renderEntryToBlockForPresentation(alloc, entries.items[0], 80, .{}, .full);
+    defer first_full.deinit(alloc);
+    const second_full = try renderEntryToBlockForPresentation(alloc, entries.items[2], 80, .{}, .full);
+    defer second_full.deinit(alloc);
+    try std.testing.expectEqualStrings("⚠ context: first warning", first_full.bytes);
+    try std.testing.expectEqualStrings("⚠ context: second warning", second_full.bytes);
+    try std.testing.expectEqual(TranscriptEntryClass.context_notice, entryClassForEntry(entries.items[0]));
+}
+
+test "rendered entry start line follows identity after raw block normalization" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendRawTestEntry(&entries, alloc, 1, "first\n\n", .unknown_raw);
+    try appendRawTestEntry(
+        &entries,
+        alloc,
+        2,
+        "● Running command\x1b[0m\n",
+        .tool_status,
+    );
+
+    try std.testing.expectEqual(
+        @as(?usize, 2),
+        try renderedEntryStartLine(alloc, entries.items, 2, 80, .{}),
+    );
+
+    const flow = try renderEntriesToFlowBytesForEntry(alloc, entries.items, 80, .{}, 2);
+    defer alloc.free(flow.bytes);
+    try std.testing.expectEqual(@as(?usize, 2), flow.target_entry_start_line);
+    try std.testing.expectEqualStrings(
+        "first\n\n● Running command\x1b[0m",
+        flow.bytes,
+    );
+}
+
+test "turn summary renders as response-like transcript tail" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendAssistantTestEntry(&entries, alloc, 1, "assistant text");
+    try appendRawTestEntry(&entries, alloc, 2, "\x1b[38;5;245m  2m 10s (15k tokens)\x1b[0m\n", .turn_summary);
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("  assistant text\n\n\x1b[38;5;245m  2m 10s (15k tokens)\x1b[0m\n", out);
+    try std.testing.expectEqual(@as(?TranscriptBlockKind, .turn_summary), tailVisibleBlockKind(entries.items));
+}
+
+test "renderEntriesToBytes trims trailing raw gap tail for a single block" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendRawTestEntry(&entries, alloc, 1, "hello\n\n", .unknown_raw);
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(out);
+
+    try std.testing.expectEqualStrings("hello\n\n", out);
+}
+
+test "renderEntriesToBytes keeps final single raw newline cursor-only" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendRawTestEntry(&entries, alloc, 1, "hello\n", .unknown_raw);
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(out);
+
+    try std.testing.expectEqualStrings("hello\n", out);
+}
+
+test "renderEntriesToFlowBytes separates final boundary blank row from content" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendRawTestEntry(&entries, alloc, 1, "assistant text\n\n", .unknown_raw);
+
+    const flow = try renderEntriesToFlowBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(flow.bytes);
+
+    try std.testing.expectEqualStrings("assistant text", flow.bytes);
+    try std.testing.expectEqual(@as(u16, 1), flow.trailing_boundary_blank_rows);
+}
+
+test "renderEntriesToFlowBytes separates assistant final boundary blank row from content" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendAssistantTestEntry(&entries, alloc, 1, "assistant text\n\n");
+
+    const flow = try renderEntriesToFlowBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(flow.bytes);
+
+    try std.testing.expectEqualStrings("  assistant text", flow.bytes);
+    try std.testing.expectEqual(@as(u16, 1), flow.trailing_boundary_blank_rows);
+}
+
+test "renderEntriesToFlowBytes separates whitespace ansi tail as boundary row" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendAssistantTestEntry(&entries, alloc, 1, "assistant text\n  \x1b[0m");
+
+    const flow = try renderEntriesToFlowBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(flow.bytes);
+
+    try std.testing.expectEqualStrings("  assistant text", flow.bytes);
+    try std.testing.expectEqual(@as(u16, 1), flow.trailing_boundary_blank_rows);
+}
+
+test "renderEntriesToBytes separates tool status and assistant text" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendRawTestEntry(&entries, alloc, 1, "tests passed\n", .tool_status);
+    try appendAssistantTestEntry(&entries, alloc, 2, "next answer");
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(out);
+
+    try std.testing.expectEqualStrings("tests passed\n\n  next answer", out);
+}
+
+test "renderEntriesToBytes indents assistant prose without moving tool status" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendRawTestEntry(&entries, alloc, 1, "● tool status\n", .tool_status);
+    try appendAssistantTestEntry(&entries, alloc, 2, "assistant response");
+
+    const normal = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(normal);
+    try std.testing.expectEqualStrings("● tool status\n\n  assistant response", normal);
+
+    var narrow_entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&narrow_entries, alloc);
+    try appendAssistantTestEntry(&narrow_entries, alloc, 3, "ab");
+    const narrow = try renderEntriesToBytes(alloc, narrow_entries.items, 2, .{});
+    defer alloc.free(narrow);
+    try std.testing.expectEqualStrings(" a\n b", narrow);
+}
+
+test "renderEntriesToBytes keeps the assistant gutter outside bold prose" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendAssistantTestEntry(&entries, alloc, 1, "\x1b[1mabcdef\x1b[22m");
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 5, .{});
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings(
+        "  \x1b[1mabc\x1b[0m\n  \x1b[1mdef\x1b[22m",
+        out,
+    );
+}
+
+test "renderEntriesToBytes keeps the assistant gutter outside light inline code" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendAssistantTestEntry(&entries, alloc, 1, "\x1b[38;5;247mabcdef\x1b[39m");
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 5, .{});
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings(
+        "  \x1b[38;5;247mabc\x1b[0m\n  \x1b[38;5;247mdef\x1b[39m",
+        out,
+    );
+}
+
+test "renderEntriesToBytes preserves Setext heading styles through narrow wrapping" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendAssistantTestEntry(
+        &entries,
+        alloc,
+        1,
+        "\x1b[1m\x1b[4mSetext H1 heading that wraps across narrow terminal rows\x1b[24m\x1b[22m\n" ++
+            "\x1b[1mSetext H2 heading that also wraps across narrow terminal rows\x1b[22m",
+    );
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 18, .{});
+    defer alloc.free(out);
+
+    try std.testing.expect(std.mem.startsWith(u8, out, "  \x1b[1m\x1b[4m"));
+    try std.testing.expect(std.mem.find(u8, out, "\x1b[24m\x1b[22m") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\x1b[1mSetext H2") != null);
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expect(std.mem.startsWith(u8, line, "  "));
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 18);
+    }
+}
+
+test "renderEntriesToBytes keeps the assistant gutter outside bold prose after a hard newline" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendAssistantTestEntry(&entries, alloc, 1, "\x1b[1mfirst\nsecond\x1b[22m");
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 20, .{});
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings(
+        "  \x1b[1mfirst\x1b[0m\n  \x1b[1msecond\x1b[22m",
+        out,
+    );
+}
+
+test "renderEntriesToBytes keeps the assistant gutter outside an OSC 8 link" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendAssistantTestEntry(
+        &entries,
+        alloc,
+        1,
+        "\x1b]8;id=fx-1;https://example.com\x1b\\\x1b[4mabcdef\x1b[24m\x1b]8;;\x1b\\",
+    );
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 5, .{});
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.startsWith(u8, out, "  \x1b[4m\x1b]8;id=fx-1;https://example.com\x1b\\abc"));
+    try std.testing.expect(std.mem.find(u8, out, "\x1b[0m\x1b]8;;\x1b\\\n  \x1b[4m\x1b]8;id=fx-1") != null);
+}
+
+test "renderEntriesToBytes reflows an inline image label at narrow widths" {
+    const alloc = std.testing.allocator;
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    try processor.push(
+        alloc,
+        "![architecture diagram with a deliberately long label](https://example.com/diagram.png) trailing prose\n",
+        &source,
+    );
+
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendAssistantTestEntry(&entries, alloc, 1, source.items);
+
+    for ([_]u16{ 1, 2, 3, 32, 120 }) |cols| {
+        const out = try renderEntriesToBytes(alloc, entries.items, cols, .{});
+        defer alloc.free(out);
+
+        var lines = std.mem.splitScalar(u8, out, '\n');
+        while (lines.next()) |line| {
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+        }
+        try std.testing.expect(std.mem.find(u8, out, "▧") != null);
+        if (cols >= 32) try std.testing.expect(std.mem.find(u8, out, "trailing prose") != null);
+    }
+}
+
+test "renderEntriesToBytes keeps narrow CJK and emoji prose within the gutter" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendAssistantTestEntry(&entries, alloc, 1, "\xe6\xbc\xa2\xf0\x9f\x98\x80\n");
+
+    for (1..6) |width| {
+        const cols: u16 = @intCast(width);
+        const out = try renderEntriesToBytes(alloc, entries.items, cols, .{});
+        defer alloc.free(out);
+
+        var lines = std.mem.splitScalar(u8, out, '\n');
+        while (lines.next()) |line| {
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+        }
+        const gutter_tail = if (cols >= 3) "\n  " else "\n ";
+        try std.testing.expect(!std.mem.endsWith(u8, out, gutter_tail));
+        if (cols <= 3) {
+            try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "?"));
+            try std.testing.expect(std.mem.find(u8, out, "\xe6\xbc\xa2") == null);
+            try std.testing.expect(std.mem.find(u8, out, "\xf0\x9f\x98\x80") == null);
+        }
+    }
+}
+
+test "renderEntriesToBytes normalizes leading assistant newline after tool status" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendRawTestEntry(&entries, alloc, 1, "inspected\n", .tool_status);
+    try appendAssistantTestEntry(&entries, alloc, 2, "\nassistant paragraph");
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(out);
+
+    try std.testing.expectEqualStrings("inspected\n\n  assistant paragraph", out);
+}
+
+test "renderEntriesToBytes keeps adjacent command output chunks contiguous" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendRawTestEntry(&entries, alloc, 1, "one\n", .command_output);
+    try appendRawTestEntry(&entries, alloc, 2, "two\n", .command_output);
+    try appendAssistantTestEntry(&entries, alloc, 3, "assistant after command");
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(out);
+
+    try std.testing.expectEqualStrings("one\ntwo\n\n  assistant after command", out);
+}
+
+test "renderEntriesToFlowBytes preserves internal command output and assistant gaps" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendRawTestEntry(&entries, alloc, 1, "one\n", .command_output);
+    try appendRawTestEntry(&entries, alloc, 2, "two\n", .command_output);
+    try appendAssistantTestEntry(&entries, alloc, 3, "assistant after command");
+
+    const flow = try renderEntriesToFlowBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(flow.bytes);
+
+    try std.testing.expectEqualStrings("one\ntwo\n\n  assistant after command", flow.bytes);
+    try std.testing.expectEqual(@as(u16, 0), flow.trailing_boundary_blank_rows);
+}
+
+test "preparation provenance preserves entry identity and block separators" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendRawTestEntry(&entries, alloc, 11, "tool status\n", .tool_status);
+    try appendAssistantTestEntry(&entries, alloc, 12, "assistant response");
+
+    var prepared = try renderEntriesForPreparation(
+        alloc,
+        entries.items,
+        80,
+        .{},
+        .{ .capture_provenance = true },
+    );
+    defer prepared.deinit(alloc);
+
+    try std.testing.expectEqualStrings("tool status\n\n  assistant response", prepared.bytes);
+    try std.testing.expectEqual(@as(usize, 3), prepared.line_provenance.len);
+    try std.testing.expectEqualDeep(
+        LineProvenance{ .entry = .{
+            .entry_id = 11,
+            .entry_class = .tool_status,
+        } },
+        prepared.line_provenance[0],
+    );
+    try std.testing.expectEqual(LineProvenance.block_separator, prepared.line_provenance[1]);
+    try std.testing.expectEqualDeep(
+        LineProvenance{ .entry = .{
+            .entry_id = 12,
+            .entry_class = .assistant_turn,
+        } },
+        prepared.line_provenance[2],
+    );
+}
+
+test "renderEntriesToBytes keeps adjacent subagent statuses contiguous" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendRawTestEntry(&entries, alloc, 1, "\x1b[2m  │ subagent started\n\x1b[0m", .subagent_status);
+    try appendRawTestEntry(&entries, alloc, 2, "\x1b[2m  │ subagent | 1 tools | Reading file\n\x1b[0m", .subagent_status);
+    try appendRawTestEntry(&entries, alloc, 3, "\x1b[2m  │ subagent done | summary\n\x1b[0m", .subagent_status);
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(out);
+
+    try std.testing.expectEqualStrings(
+        "\x1b[2m  │ subagent started\x1b[0m\n\x1b[2m  │ subagent | 1 tools | Reading file\x1b[0m\n\x1b[2m  │ subagent done | summary\x1b[0m\n",
+        out,
+    );
+}
+
+test "renderEntriesToBytes reflows assistant_turn at paint-time cols" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendAssistantTestEntry(&entries, alloc, 1, "abcdefghij");
+
+    const wide = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(wide);
+    try std.testing.expectEqualStrings("  abcdefghij", wide);
+
+    const narrow = try renderEntriesToBytes(alloc, entries.items, 5, .{});
+    defer alloc.free(narrow);
+    try std.testing.expectEqualStrings("  abc\n  def\n  ghi\n  j", narrow);
+}
+
+test "renderEntriesToBytes reflows parser-rendered lists at paint-time cols" {
+    const alloc = std.testing.allocator;
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    try processor.push(
+        alloc,
+        "- first-abcdefghijklmnopqrstuvwxyzabcdefghijklmnop\n" ++
+            "1. second-abcdefghijklmnopqrstuvwxyzabcdefghijklmnop\n" ++
+            "  - third-abcdefghijklmnopqrstuvwxyzabcdefghijklmnop\n",
+        &source,
+    );
+    try processor.flush(alloc, &source);
+
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendAssistantTestEntry(&entries, alloc, 1, source.items);
+
+    const wide = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(wide);
+    try std.testing.expect(std.mem.find(u8, wide, "first-abcdefghijklmnopqrstuvwxyz") != null);
+    try std.testing.expect(std.mem.find(u8, wide, "second-abcdefghijklmnopqrstuvwxyz") != null);
+    try std.testing.expect(std.mem.find(u8, wide, "third-abcdefghijklmnopqrstuvwxyz") != null);
+
+    const narrow = try renderEntriesToBytes(alloc, entries.items, 20, .{});
+    defer alloc.free(narrow);
+    const first = std.mem.find(u8, narrow, "first-").?;
+    const second = std.mem.find(u8, narrow, "second-").?;
+    const third = std.mem.find(u8, narrow, "third-").?;
+    try std.testing.expect(first < second and second < third);
+    try std.testing.expect(std.mem.find(u8, narrow, "\n    ") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "\n       ") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "\n      ") != null);
+
+    var lines = std.mem.splitScalar(u8, narrow, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 20);
+    }
+}
+
+test "renderEntriesToBytes preserves parser-rendered list paragraph indentation" {
+    const alloc = std.testing.allocator;
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    try processor.push(alloc, "1. Heading\n   alpha beta gamma delta\n\n- Heading\n  alpha beta gamma delta\n", &source);
+    try processor.flush(alloc, &source);
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendAssistantTestEntry(&entries, alloc, 1, source.items);
+    const narrow = try renderEntriesToBytes(alloc, entries.items, 18, .{});
+    defer alloc.free(narrow);
+    try std.testing.expect(std.mem.find(u8, narrow, "       alpha beta\n       gamma delta") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "    alpha beta\n    gamma delta") != null);
+}
+
+test "renderEntriesToBytes reflows parser-rendered task lists at paint-time cols" {
+    const alloc = std.testing.allocator;
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    try processor.push(
+        alloc,
+        "- [ ] first-abcdefghijklmnopqrstuvwxyzabcdefghijklmnop\n" ++
+            "1. [x] completed-abcdefghijklmnopqrstuvwxyzabcdefghijklmnop\n" ++
+            "  - [X] nested-abcdefghijklmnopqrstuvwxyzabcdefghijklmnop\n",
+        &source,
+    );
+    try processor.flush(alloc, &source);
+
+    try std.testing.expect(std.mem.find(u8, source.items, "[ ]") == null);
+    try std.testing.expect(std.mem.find(u8, source.items, "[x]") == null);
+    try std.testing.expect(std.mem.find(u8, source.items, "[X]") == null);
+    try std.testing.expect(std.mem.find(u8, source.items, "\x1b[38;5;252m\xe2\x9c\x93\x1b[39m completed-") != null);
+
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendAssistantTestEntry(&entries, alloc, 1, source.items);
+
+    const wide = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(wide);
+    try std.testing.expect(std.mem.find(u8, wide, "first-abcdefghijklmnopqrstuvwxyz") != null);
+    try std.testing.expect(std.mem.find(u8, wide, "completed-abcdefghijklmnopqrstuvwxyz") != null);
+    try std.testing.expect(std.mem.find(u8, wide, "nested-abcdefghijklmnopqrstuvwxyz") != null);
+
+    const narrow = try renderEntriesToBytes(alloc, entries.items, 20, .{});
+    defer alloc.free(narrow);
+    const first = std.mem.find(u8, narrow, "first-").?;
+    const completed = std.mem.find(u8, narrow, "completed-").?;
+    const nested = std.mem.find(u8, narrow, "nested-").?;
+    try std.testing.expect(first < completed and completed < nested);
+    try std.testing.expect(std.mem.find(u8, narrow, "\n    ") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "\n         ") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "\n      ") != null);
+
+    var lines = std.mem.splitScalar(u8, narrow, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 20);
+    }
+}
+
+test "renderEntriesToBytes avoids singleton intermediate task continuations" {
+    const alloc = std.testing.allocator;
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    try processor.push(
+        alloc,
+        "  - [ ] nested observer task that wraps across a narrow terminal without losing its continuation indentation\n",
+        &source,
+    );
+    try processor.flush(alloc, &source);
+
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendAssistantTestEntry(&entries, alloc, 1, source.items);
+
+    const rendered = try renderEntriesToBytes(alloc, entries.items, 32, .{});
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "\n      its continuation\n      indentation") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "\n      its\n      continuation indentation") == null);
+
+    var lines = std.mem.splitScalar(u8, rendered, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 32);
+    }
+}
+
+test "renderEntriesToBytes indents semantic table and code rows" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    const table = try assistant_presentation.parseTablePayload(
+        alloc,
+        "| Name | Status |\n" ++
+            "|------|--------|\n" ++
+            "| api | Complete |\n",
+    );
+    try entries.append(alloc, .{ .assistant_table = .{ .id = 1, .table = table } });
+    try entries.append(alloc, .{ .assistant_code_block = .{
+        .id = 2,
+        .block = .{
+            .language = try alloc.dupe(u8, "zig"),
+            .code = try alloc.dupe(u8, "const value = 1;"),
+        },
+    } });
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.startsWith(u8, out, "  ┌"));
+    try std.testing.expect(std.mem.find(u8, out, "\n  │") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\n\n  \x1b[2m─ zig") != null);
+
+    for (1..6) |width| {
+        const cols: u16 = @intCast(width);
+        const narrow = try renderEntriesToBytes(alloc, entries.items, cols, .{});
+        defer alloc.free(narrow);
+        var lines = std.mem.splitScalar(u8, narrow, '\n');
+        while (lines.next()) |line| {
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+        }
+        const gutter_tail = if (cols >= 3) "\n  " else "\n ";
+        try std.testing.expect(!std.mem.endsWith(u8, narrow, gutter_tail));
+    }
+}
+
+test "semantic thematic rule fills assistant content width and keeps provenance" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try entries.append(alloc, .{ .assistant_thematic_rule = .{ .id = 7 } });
+
+    const zero = try renderEntriesToBytes(alloc, entries.items, 0, .{});
+    defer alloc.free(zero);
+    try std.testing.expectEqual(@as(usize, 0), zero.len);
+
+    for ([_]u16{ 1, 2, 3, 48, 120 }) |cols| {
+        const out = try renderEntriesToBytes(alloc, entries.items, cols, .{});
+        defer alloc.free(out);
+
+        try std.testing.expectEqual(@as(usize, 1), renderedHardLineCount(out));
+        try std.testing.expectEqual(cols, display_width.visibleWidthIgnoringAnsi(out));
+        try std.testing.expect(std.mem.endsWith(u8, out, "\x1b[22m"));
+        try std.testing.expectEqual(@as(usize, cols - assistant_wrap.gutterWidth(cols)), std.mem.count(u8, out, "\xe2\x94\x80"));
+    }
+
+    var prepared = try renderEntriesForPreparation(
+        alloc,
+        entries.items,
+        48,
+        .{},
+        .{ .capture_provenance = true },
+    );
+    defer prepared.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), prepared.line_provenance.len);
+    try std.testing.expectEqualDeep(
+        LineProvenance{ .entry = .{
+            .entry_id = 7,
+            .entry_class = .assistant_thematic_rule,
+        } },
+        prepared.line_provenance[0],
+    );
+}
+
+test "semantic table renderer frees rendered output when row prefixing fails" {
+    const base = testing_allocator.no_resize;
+
+    var table_entry = TranscriptEntry{ .assistant_table = .{
+        .id = 1,
+        .table = try assistant_presentation.parseTablePayload(
+            base,
+            "| Name | Status |\n" ++
+                "|------|--------|\n" ++
+                "| api | Complete |\n",
+        ),
+    } };
+    defer table_entry.deinit(base);
+
+    var reached_success = false;
+    for (0..128) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(base, .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+        if (renderEntryToBlock(alloc, table_entry, 80, .{})) |block| {
+            block.deinit(alloc);
+            reached_success = true;
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try std.testing.expect(reached_success);
+}
+
+fn checkCodeBlockRenderAllocationFailures(alloc: Allocator) !void {
+    const base = std.testing.allocator;
+    var entry = TranscriptEntry{ .assistant_code_block = .{
+        .id = 1,
+        .block = .{
+            .language = try base.dupe(u8, "zig"),
+            .code = try base.dupe(u8, "const value = \"ready\"; // highlighted\n"),
+        },
+    } };
+    defer entry.deinit(base);
+
+    const block = try renderEntryToBlock(alloc, entry, 80, .{});
+    defer block.deinit(alloc);
+}
+
+test "renderEntryToBlock frees all highlighted code allocation failures" {
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        checkCodeBlockRenderAllocationFailures,
+        .{},
+    );
+}
+
+test "renderEntriesToBytes keeps a semantic table as its own assistant entry" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendAssistantTestEntry(&entries, alloc, 1, "Before table.\n");
+    const table = try assistant_presentation.parseTablePayload(
+        alloc,
+        "| Name | Count |\n" ++
+            "|------|------:|\n" ++
+            "| api | 7 |\n",
+    );
+    try entries.append(alloc, .{ .assistant_table = .{ .id = 2, .table = table } });
+    try appendAssistantTestEntry(&entries, alloc, 3, "After table.\n");
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "Name") != null);
+    try std.testing.expect(std.mem.find(u8, out, "Before table.").? < std.mem.find(u8, out, "Name").?);
+    try std.testing.expect(std.mem.find(u8, out, "Name").? < std.mem.find(u8, out, "After table.").?);
+}
+
+test "renderTableForTranscript reasserts bold after an inline strong header span" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(
+        alloc,
+        "| prefix __strong__ suffix |\n" ++
+            "|------|\n" ++
+            "| value |\n",
+    );
+    defer table.deinit(alloc);
+
+    const out = try renderTableForTranscript(alloc, table, 80);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(
+        u8,
+        out,
+        "\x1b[1mprefix \x1b[1mstrong\x1b[22m\x1b[1m suffix\x1b[22m",
+    ) != null);
+}
+
+fn expectGridLines(out: []const u8, cols: u16) !usize {
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out, "\n"), '\n');
+    var grid_width: ?usize = null;
+    var count: usize = 0;
+    while (lines.next()) |line| : (count += 1) {
+        const width = display_width.visibleWidthIgnoringAnsi(line);
+        try std.testing.expect(width <= cols);
+        if (grid_width) |expected| {
+            try std.testing.expectEqual(expected, width);
+        } else {
+            grid_width = width;
+        }
+    }
+    return count;
+}
+
+const decision_table_source =
+    "| # | Choice | Direct consequences |\n" ++
+    "|---|--------|---------------------|\n" ++
+    "| 1 | **Change:** on reopen, an unfinished turn gets `turn_interrupted{reason: crash}`; it's never cut | `recovery.json` and `recovery.asked` go away. The adapter handles a turn that ends in a tool call with no result |\n" ++
+    "| 8 | **Keep:** forks start only at turn boundaries (or turn 0) | Mid-turn forks deferred |\n";
+
+test "renderTableForTranscript wraps long cells inside the grid instead of stacking fields" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, decision_table_source);
+    defer table.deinit(alloc);
+
+    const cols: u16 = 100;
+    const out = try renderTableForTranscript(alloc, table, cols);
+    defer alloc.free(out);
+
+    try std.testing.expect(std.mem.startsWith(u8, out, "┌───┬"));
+    try std.testing.expect(std.mem.find(u8, out, "Choice: ") == null);
+    try std.testing.expect(std.mem.find(u8, out, "#: ") == null);
+    try std.testing.expect(try expectGridLines(out, cols) > 7);
+    try std.testing.expect(std.mem.find(u8, out, "\n│ 1 │ ") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\n│   │ ") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\n│ 8 │ ") != null);
+    for ([_][]const u8{ "unfinished", "turn_interrupted{reason:", "recovery.asked", "boundaries", "consequences" }) |word| {
+        try std.testing.expect(std.mem.find(u8, out, word) != null);
+    }
+}
+
+test "renderTableForTranscript closes and reopens inline styles across wrapped cell lines" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(
+        alloc,
+        "| Name | Notes |\n" ++
+            "|------|-------|\n" ++
+            "| api | see `alpha beta gamma delta` and [the project documentation](https://example.com/docs) " ++
+            "or [spaced reference](<https://example.com/a b>) now |\n",
+    );
+    defer table.deinit(alloc);
+
+    const cols: u16 = 30;
+    const out = try renderTableForTranscript(alloc, table, cols);
+    defer alloc.free(out);
+    try std.testing.expect(try expectGridLines(out, cols) > 5);
+
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out, "\n"), '\n');
+    while (lines.next()) |line| {
+        var style: assistant_pacer.SgrState = .{};
+        var hyperlink: ?[]const u8 = null;
+        var index: usize = 0;
+        while (index < line.len) {
+            if (line[index] == 0x1b) {
+                const end = display_width.ansiSequenceEnd(line, index);
+                style.apply(line[index..end]);
+                updateNoticeHyperlinkState(line[index..end], &hyperlink);
+                index = end;
+                continue;
+            }
+            const word_end = std.mem.findAnyPos(u8, line, index, " \x1b") orelse line.len;
+            const word = line[index..word_end];
+            for ([_][]const u8{ "alpha", "beta", "gamma", "delta" }) |code_word| {
+                if (std.mem.eql(u8, word, code_word)) try std.testing.expect(style.fg == .inline_code);
+            }
+            for ([_][]const u8{ "project", "documentation", "spaced", "reference" }) |link_word| {
+                if (std.mem.eql(u8, word, link_word)) try std.testing.expect(hyperlink != null);
+            }
+            index = @max(word_end, index + 1);
+        }
+        try std.testing.expect(!style.isActive());
+        try std.testing.expect(hyperlink == null);
+    }
+}
+
+test "wrapTableCell breaks at the column edge and never emits a blank line" {
+    const alloc = std.testing.allocator;
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+
+    try wrapTableCell(alloc, "A very long header that wraps", 11, &lines);
+    try std.testing.expectEqual(@as(usize, 3), lines.items.len);
+    try std.testing.expectEqualStrings("A very long", lines.items[0].text);
+    try std.testing.expectEqualStrings("header that", lines.items[1].text);
+    try std.testing.expectEqualStrings("wraps", lines.items[2].text);
+
+    const cell = try alloc.print("{s}foo \x1b[39m bar", .{shared_theme.current().inline_code_open});
+    defer alloc.free(cell);
+    try wrapTableCell(alloc, cell, 3, &lines);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    try std.testing.expect(lines.items[0].close_style);
+    try std.testing.expectEqualStrings("bar", lines.items[1].text);
+    try std.testing.expect(!lines.items[1].style.isActive());
+
+    const leading = try alloc.print("{s}  configuration\x1b[39m", .{shared_theme.current().inline_code_open});
+    defer alloc.free(leading);
+    try wrapTableCell(alloc, leading, 7, &lines);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    try std.testing.expectEqualStrings("configu", lines.items[0].text);
+    try std.testing.expectEqualStrings("ration\x1b[39m", lines.items[1].text);
+    for (lines.items) |line| try std.testing.expect(line.style.fg == .inline_code);
+    for (1..17) |narrow| {
+        try wrapTableCell(alloc, leading, narrow, &lines);
+        for (lines.items) |line| try std.testing.expect(hasTableCellText(line.text));
+    }
+}
+
+test "wrapTableCell advances past zero-width units at a break" {
+    const alloc = std.testing.allocator;
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+
+    try wrapTableCell(alloc, "foo \u{200B} bar", 3, &lines);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    try std.testing.expectEqualStrings("foo", lines.items[0].text);
+    try std.testing.expectEqualStrings("bar", lines.items[1].text);
+
+    const cells = [_][]const u8{
+        "foo \u{FE0F} bar",
+        "\u{200B} supercalifragilistic",
+        "\u{200E} word and more",
+        "a\u{200B} \u{200B} b",
+    };
+    for (cells) |cell| for (1..12) |width| {
+        try wrapTableCell(alloc, cell, width, &lines);
+        for (lines.items) |line| try std.testing.expect(line.width <= width);
+    };
+}
+
+fn expectTableCellLines(cell: []const u8, width: usize, expected: []const []const u8) !void {
+    const alloc = std.testing.allocator;
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+    try wrapTableCell(alloc, cell, width, &lines);
+    try std.testing.expectEqual(expected.len, lines.items.len);
+    for (expected, lines.items) |text, line| {
+        try std.testing.expectEqualStrings(text, line.text);
+        try std.testing.expect(line.width <= width);
+    }
+}
+
+test "wrapTableCell breaks a path after a path mark instead of inside a name" {
+    try expectTableCellLines("src/board-agent/app/agent/lib/github-writes.ts", 16, &.{ "src/board-agent/", "app/agent/lib/", "github-writes.ts" });
+    try expectTableCellLines("not_planned_or_risky_actions", 12, &.{ "not_planned_", "or_risky_", "actions" });
+    try expectTableCellLines("native-const-prim-arrays,native-cow-clone", 20, &.{ "native-const-prim-", "arrays,native-cow-", "clone" });
+    try expectTableCellLines("/usr/local/share/applications", 10, &.{ "/usr/", "local/", "share/", "applicatio", "ns" });
+
+    const alloc = std.testing.allocator;
+    const open = shared_theme.current().inline_code_open;
+    const styled = try alloc.print("{s}src/board-agent/github-writes.ts\x1b[39m", .{open});
+    defer alloc.free(styled);
+    const first = try alloc.print("{s}src/board-agent/", .{open});
+    defer alloc.free(first);
+    try expectTableCellLines(styled, 16, &.{ first, "github-writes.ts\x1b[39m" });
+}
+
+test "wrapTableCell keeps closing punctuation with its word" {
+    try expectTableCellLines("src/board-agent/github-writes.ts,", 16, &.{ "src/board-agent/", "github-", "writes.ts," });
+    try expectTableCellLines("abcdefghijklmnop,", 16, &.{ "abcdefghijklmno", "p," });
+    try expectTableCellLines("abcdefghijklmnop).", 16, &.{ "abcdefghijklmno", "p)." });
+    try expectTableCellLines("abcdefghijklmnop, next", 16, &.{ "abcdefghijklmno", "p, next" });
+    try expectTableCellLines("src/board-agent/app/agent/tools/,", 32, &.{ "src/board-agent/app/agent/", "tools/," });
+    try expectTableCellLines("ls/,", 3, &.{ "ls", "/," });
+    try expectTableCellLines("xxZ;]", 4, &.{ "xx", "Z;]" });
+    try expectTableCellLines("a-,)", 3, &.{ "a", "-,)" });
+    try expectTableCellLines("abcdefghijklmno),", 16, &.{ "abcdefghijklmn", "o)," });
+}
+
+const path_column_table_source =
+    "| Gap | Why it's needed | Where in the repository |\n" ++
+    "|---|---|---|\n" ++
+    "| 1. Close and label issues | The agent cannot close issues (completed / not_planned / duplicate) or add and remove labels to track triage state. It also needs a token profile that can write issues. | src/board-agent/github-writes.ts, src/board-agent/app/agent/tools/, src/board-agent/app/agent/lib/github-writes.ts |\n" ++
+    "| 2. Approval policy for scheduled writes | Scheduled runs block every write except comments and reviews. Closing issues on a schedule needs a channel-approved policy (for example, verified completed or duplicate issues up to a daily cap) plus Approve and Deny cards for not_planned or risky actions. | src/board-agent/app/agent/lib/github-writes.ts, src/board-agent/convention-approval.ts (pattern for Slack cards) |\n" ++
+    "| 3. Fix review friction | Reviewers must respect replies and dismissals. | src/review/github/ |\n";
+
+const path_column_table_at_241 =
+    "┌─────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┬─────────────────────────────────────────────────┐\n" ++
+    "│ \x1b[1mGap\x1b[22m                                     │ \x1b[1mWhy it's needed\x1b[22m                                                                                                                                   │ \x1b[1mWhere in the repository\x1b[22m                         │\n" ++
+    "├─────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────┤\n" ++
+    "│ 1. Close and label issues               │ The agent cannot close issues (completed / not_planned / duplicate) or add and remove labels to track triage state. It also needs a token profile │ src/board-agent/github-writes.ts,               │\n" ++
+    "│                                         │ that can write issues.                                                                                                                            │ src/board-agent/app/agent/tools/,               │\n" ++
+    "│                                         │                                                                                                                                                   │ src/board-agent/app/agent/lib/github-writes.ts  │\n" ++
+    "├─────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────┤\n" ++
+    "│ 2. Approval policy for scheduled writes │ Scheduled runs block every write except comments and reviews. Closing issues on a schedule needs a channel-approved policy (for example, verified │ src/board-agent/app/agent/lib/github-writes.ts, │\n" ++
+    "│                                         │ completed or duplicate issues up to a daily cap) plus Approve and Deny cards for not_planned or risky actions.                                    │ src/board-agent/convention-approval.ts (pattern │\n" ++
+    "│                                         │                                                                                                                                                   │ for Slack cards)                                │\n" ++
+    "├─────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────┤\n" ++
+    "│ 3. Fix review friction                  │ Reviewers must respect replies and dismissals.                                                                                                    │ src/review/github/                              │\n" ++
+    "└─────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────┘\n";
+
+const path_column_table_at_100 =
+    "┌───────────┬─────────────────────────────────────────────────────┬────────────────────────────────┐\n" ++
+    "│ \x1b[1mGap\x1b[22m       │ \x1b[1mWhy it's needed\x1b[22m                                     │ \x1b[1mWhere in the repository\x1b[22m        │\n" ++
+    "├───────────┼─────────────────────────────────────────────────────┼────────────────────────────────┤\n" ++
+    "│ 1. Close  │ The agent cannot close issues (completed /          │ src/board-agent/github-        │\n" ++
+    "│ and label │ not_planned / duplicate) or add and remove labels   │ writes.ts,                     │\n" ++
+    "│ issues    │ to track triage state. It also needs a token        │ src/board-agent/app/agent/     │\n" ++
+    "│           │ profile that can write issues.                      │ tools/,                        │\n" ++
+    "│           │                                                     │ src/board-agent/app/agent/lib/ │\n" ++
+    "│           │                                                     │ github-writes.ts               │\n" ++
+    "├───────────┼─────────────────────────────────────────────────────┼────────────────────────────────┤\n" ++
+    "│ 2.        │ Scheduled runs block every write except comments    │ src/board-agent/app/agent/lib/ │\n" ++
+    "│ Approval  │ and reviews. Closing issues on a schedule needs a   │ github-writes.ts,              │\n" ++
+    "│ policy    │ channel-approved policy (for example, verified      │ src/board-agent/convention-    │\n" ++
+    "│ for       │ completed or duplicate issues up to a daily cap)    │ approval.ts (pattern for Slack │\n" ++
+    "│ scheduled │ plus Approve and Deny cards for not_planned or      │ cards)                         │\n" ++
+    "│ writes    │ risky actions.                                      │                                │\n" ++
+    "├───────────┼─────────────────────────────────────────────────────┼────────────────────────────────┤\n" ++
+    "│ 3. Fix    │ Reviewers must respect replies and dismissals.      │ src/review/github/             │\n" ++
+    "│ review    │                                                     │                                │\n" ++
+    "│ friction  │                                                     │                                │\n" ++
+    "└───────────┴─────────────────────────────────────────────────────┴────────────────────────────────┘\n";
+
+test "renderTableForTranscript keeps a path column's longest path whole beside wrapping prose" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, path_column_table_source);
+    defer table.deinit(alloc);
+
+    const wide = try renderTableForTranscript(alloc, table, 241);
+    defer alloc.free(wide);
+    try std.testing.expectEqualStrings(path_column_table_at_241, wide);
+
+    const narrow = try renderTableForTranscript(alloc, table, 100);
+    defer alloc.free(narrow);
+    try std.testing.expectEqualStrings(path_column_table_at_100, narrow);
+}
+
+test "wrapTableCell resets a style it cannot restore before the padding" {
+    const alloc = std.testing.allocator;
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+
+    try wrapTableCell(alloc, "\x1b[48;5;236mfoo bar\x1b[49m", 3, &lines);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    try std.testing.expect(!lines.items[1].style.isActive());
+    try std.testing.expect(lines.items[0].close_style);
+}
+
+test "renderTableForTranscript keeps every line within the width at 3 to 120 columns" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, decision_table_source);
+    defer table.deinit(alloc);
+
+    for (3..121) |width| {
+        const cols: u16 = @intCast(width);
+        const out = try renderTableForTranscript(alloc, table, cols);
+        defer alloc.free(out);
+        try expectLinesWithin(out, cols);
+        try std.testing.expectEqual(width >= 41, std.mem.find(u8, out, "┬") != null);
+    }
+}
+
+fn expectLinesWithin(out: []const u8, cols: usize) !void {
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+}
+
+const token_breaks_table_source =
+    "| Check | Status | Notes |\n" ++
+    "|---|---|---|\n" ++
+    "| node tsec/scripts/seed.ts update && node tsec/scripts/seed.ts check | Pass (exit 0) | 63 .js files, byte-for-byte stage1 == stage2 == seed fixpoint |\n" ++
+    "| TSE_BUILD_JOBS=4 node tsec/scripts/native.ts | Pass (exit 0) | 58 C units compiled and linked cleanly into native tsec (8.0 MB) |\n" ++
+    "| TSE_BUILD_JOBS=4 node tsec/test/run.ts --only native-const-prim-arrays,native-cow-clone,native-export-inline,cache-gc,native-stats-line,native-fast-split,build-run305,d307 | Pass (exit 0) | All 8 sections passed (O2 -Werror, ASan+UBSan live 0, 8-thread TSan 0 races, --c-dir, nm -u inline proof, cache-gc 28/28, native-stats-line 213 checks) |\n" ++
+    "| node tsec/test/run.ts --only query | Pass (exit 0) | All query and query layout checks passed (nullable own + --cow-reachable) |\n";
+
+test "Unicode display units stay whole in a one-column table at three columns" {
+    const alloc = std.testing.allocator;
+    const sequences = [_][]const u8{
+        "\u{2600}\u{FE0F}",
+        "\u{231A}\u{FE0E}",
+        "\u{1F44D}\u{1F3FD}",
+        "\u{1F1FA}\u{1F1F8}",
+        "#\u{FE0F}\u{20E3}",
+        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+        "\u{1F469}\u{200D}\u{1F4BB}",
+    };
+
+    for (sequences) |sequence| {
+        const source = try alloc.print("| S |\n|---|\n| {s} |\n", .{sequence});
+        defer alloc.free(source);
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+
+        const out = try renderTableForTranscript(alloc, table, 3);
+        defer alloc.free(out);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+        try std.testing.expect(std.mem.find(u8, out, sequence) != null);
+        try expectLinesWithin(out, 3);
+    }
+}
+
+fn plainTableText(alloc: Allocator, out: []const u8) ![]u8 {
+    var plain: std.ArrayList(u8) = .empty;
+    errdefer plain.deinit(alloc);
+    var index: usize = 0;
+    while (index < out.len) {
+        if (out[index] == 0x1b) {
+            index = @max(display_width.ansiSequenceEnd(out, index), index + 1);
+            continue;
+        }
+        try plain.append(alloc, out[index]);
+        index += 1;
+    }
+    return plain.toOwnedSlice(alloc);
+}
+
+fn expectPlainTable(source: []const u8, cols: u16, expected: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, source);
+    defer table.deinit(alloc);
+    const out = try renderTableForTranscript(alloc, table, cols);
+    defer alloc.free(out);
+    const plain = try plainTableText(alloc, out);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings(expected, plain);
+}
+
+const risk_table_source =
+    "| Rank | Sev | Failure Mode (Source-Verified on 48785e1) | Exact Gap in vpg Today | Prior Art Parallel |\n" ++
+    "|---:|---|---|---|---|\n" ++
+    "| 1 | P0 | **GET /v1/pg Describe can execute mutations** | crates/pg-gateway/src/http/pg.rs:290 calls live query during Describe for row-returning SQL, including INSERT/UPDATE/DELETE ... RETURNING, *before* Execute or wire Sync | PG extended-protocol contract / Supabase PostgREST dry-run |\n" ++
+    "| 2 | P0 | **Snapshot pin leaks across pooled sessions** | crates/vpage/src/snapshot.rs:118 keeps the pinned version in a thread-local that survives connection reuse | Neon compute pinning / PgBouncer transaction mode |\n";
+
+test "renderTableForTranscript shows a five-column table on a phone as cards with whole words" {
+    try expectPlainTable(risk_table_source, 42,
+        \\Rank: 1
+        \\Sev: P0
+        \\Failure Mode (Source-Verified on 48785e1)
+        \\  GET /v1/pg Describe can execute
+        \\  mutations
+        \\Exact Gap in vpg Today
+        \\  crates/pg-gateway/src/http/pg.rs:290
+        \\  calls live query during Describe for
+        \\  row-returning SQL, including
+        \\  INSERT/UPDATE/DELETE ... RETURNING,
+        \\  before Execute or wire Sync
+        \\Prior Art Parallel
+        \\  PG extended-protocol contract / Supabase
+        \\  PostgREST dry-run
+        \\──────────────────────────────────────────
+        \\Rank: 2
+        \\Sev: P0
+        \\Failure Mode (Source-Verified on 48785e1)
+        \\  Snapshot pin leaks across pooled
+        \\  sessions
+        \\Exact Gap in vpg Today
+        \\  crates/vpage/src/snapshot.rs:118 keeps
+        \\  the pinned version in a thread-local
+        \\  that survives connection reuse
+        \\Prior Art Parallel
+        \\  Neon compute pinning / PgBouncer
+        \\  transaction mode
+        \\
+    );
+}
+
+test "renderTableForTranscript keeps the five-column table a boxed grid when its words fit" {
+    try expectPlainTable(risk_table_source, 78,
+        \\┌──────┬─────┬──────────────────┬────────────────────────┬───────────────────┐
+        \\│ Rank │ Sev │ Failure Mode     │ Exact Gap in vpg Today │ Prior Art         │
+        \\│      │     │ (Source-Verified │                        │ Parallel          │
+        \\│      │     │ on 48785e1)      │                        │                   │
+        \\├──────┼─────┼──────────────────┼────────────────────────┼───────────────────┤
+        \\│    1 │ P0  │ GET /v1/pg       │ crates/pg-gateway/src/ │ PG                │
+        \\│      │     │ Describe can     │ http/pg.rs:290 calls   │ extended-protocol │
+        \\│      │     │ execute          │ live query during      │ contract /        │
+        \\│      │     │ mutations        │ Describe for           │ Supabase          │
+        \\│      │     │                  │ row-returning SQL,     │ PostgREST dry-run │
+        \\│      │     │                  │ including              │                   │
+        \\│      │     │                  │ INSERT/UPDATE/DELETE   │                   │
+        \\│      │     │                  │ ... RETURNING, before  │                   │
+        \\│      │     │                  │ Execute or wire Sync   │                   │
+        \\├──────┼─────┼──────────────────┼────────────────────────┼───────────────────┤
+        \\│    2 │ P0  │ Snapshot pin     │ crates/vpage/src/      │ Neon compute      │
+        \\│      │     │ leaks across     │ snapshot.rs:118 keeps  │ pinning /         │
+        \\│      │     │ pooled sessions  │ the pinned version in  │ PgBouncer         │
+        \\│      │     │                  │ a thread-local that    │ transaction mode  │
+        \\│      │     │                  │ survives connection    │                   │
+        \\│      │     │                  │ reuse                  │                   │
+        \\└──────┴─────┴──────────────────┴────────────────────────┴───────────────────┘
+        \\
+    );
+}
+
+const short_columns_table_source =
+    "| Model | In | Out | p50 | p95 | Err | Cost | Cache | Tools |\n" ++
+    "|---|---:|---:|---:|---:|---:|---:|---:|---|\n" ++
+    "| deep-5.5 | 12.1k | 2.3k | 1.8s | 4.2s | 0.1% | $0.41 | 62% | yes |\n" ++
+    "| quick-5 | 11.9k | 1.7k | 0.4s | 1.1s | 0.9% | $0.02 | 40% | partial |\n";
+
+test "renderTableForTranscript drops the frame when only the frame keeps many short columns from fitting" {
+    try expectPlainTable(short_columns_table_source, 70,
+        \\Model     In     Out   p50   p95   Err   Cost   Cache  Tools
+        \\────────  ─────  ────  ────  ────  ────  ─────  ─────  ───────
+        \\deep-5.5  12.1k  2.3k  1.8s  4.2s  0.1%  $0.41    62%  yes
+        \\quick-5   11.9k  1.7k  0.4s  1.1s  0.9%  $0.02    40%  partial
+        \\
+    );
+}
+
+test "renderTableForTranscript keeps an eleven-column numeric table a boxed grid on a wide screen" {
+    const alloc = std.testing.allocator;
+    const source =
+        "| Model | Params | Context | MMLU | GPQA | HumanEval | SWE-bench | p50 latency | p95 latency | Input price | Output price |\n" ++
+        "|---|---|---|---|---|---|---|---|---|---|---|\n" ++
+        "| Atlas-XL | 405B | 128K | 88.6% | 51.1% | 89.0% | 41.2% | 820 ms | 2.4 s | $3.00 / 1M | $15.00 / 1M |\n" ++
+        "| Corvid-Pro | 230B (MoE, 22B active) | 256K | 86.9% | 49.3% | 87.2% | 38.8% | 520 ms | 1.6 s | $1.20 / 1M | $4.80 / 1M |\n";
+    var table = try assistant_presentation.parseTablePayload(alloc, source);
+    defer table.deinit(alloc);
+    const out = try renderTableForTranscript(alloc, table, 118);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.startsWith(u8, out, "┌"));
+    try std.testing.expectEqual(@as(usize, 10), try expectGridLines(out, 118));
+}
+
+test "renderTableForTranscript shows the labels of a table with no rows when it stacks" {
+    try expectPlainTable("| Alpha | Beta |\n|---|---|\n", 5, "Alpha\nBeta\n");
+}
+
+fn expectLinesClose(out: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        var style: assistant_pacer.SgrState = .{};
+        var hyperlink: ?[]const u8 = null;
+        var index: usize = 0;
+        while (std.mem.findScalarPos(u8, line, index, 0x1b)) |start| {
+            const end = display_width.ansiSequenceEnd(line, start);
+            style.apply(line[start..end]);
+            updateNoticeHyperlinkState(line[start..end], &hyperlink);
+            index = end;
+        }
+        try std.testing.expect(!style.isActive());
+        try std.testing.expect(hyperlink == null);
+    }
+}
+
+const styled_table_sources = [_][]const u8{
+    "| **Alpha** | [Beta](https://example.com/b) |\n|---|---|\n",
+    "| **Alpha** | PlainCol |\n|---|---|\n| [Beta](https://example.com/b) | `code` and *italic* words |\n",
+    "| Name | Link |\n|---|---|\n| **a bold name that wraps** | [a link label that also wraps](https://example.com/a) |\n",
+};
+
+test "renderTableForTranscript closes the styles and links of each line it cuts at one and two columns" {
+    const alloc = std.testing.allocator;
+    for (styled_table_sources[0..2]) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        for ([_]u16{ 1, 2 }) |cols| {
+            const out = try renderTableForTranscript(alloc, table, cols);
+            defer alloc.free(out);
+            try expectLinesClose(out);
+            try expectLinesWithin(out, cols);
+        }
+    }
+}
+
+test "renderTableForTranscript closes the styles and links of every line at every width" {
+    const alloc = std.testing.allocator;
+    for (styled_table_sources) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        for (1..81) |width| {
+            const out = try renderTableForTranscript(alloc, table, @intCast(width));
+            defer alloc.free(out);
+            try expectLinesClose(out);
+        }
+    }
+}
+
+test "renderTableForTranscript shows the labels of a table with no rows at one and two columns" {
+    try expectPlainTable("| Alpha | Beta |\n|---|---|\n", 2, "Al\nBe\n");
+    try expectPlainTable("| Alpha | Beta |\n|---|---|\n", 1, "A\nB\n");
+}
+
+const wrapped_steps_table_source =
+    "| Step | Status | Notes |\n" ++
+    "|---|---|---|\n" ++
+    "| build | pass | ok |\n" ++
+    "| unit tests | pass | 710 of 710 passed in release safe mode |\n" ++
+    "| e2e | fail | two shards timed out |\n";
+
+test "renderTableForTranscript puts a blank line between borderless rows once any row wraps" {
+    try expectPlainTable(wrapped_steps_table_source, 26,
+        \\Step   Status  Notes
+        \\─────  ──────  ───────────
+        \\build  pass    ok
+        \\
+        \\unit   pass    710 of 710
+        \\tests          passed in
+        \\               release
+        \\               safe mode
+        \\
+        \\e2e    fail    two shards
+        \\               timed out
+        \\
+    );
+}
+
+fn expectPiecesWhole(word: []const u8, shown: []const u8) !void {
+    var start: usize = 0;
+    for (word, 0..) |byte, index| {
+        if (index == 0 or std.mem.findScalar(u8, table_layout.token_break_marks, byte) == null) continue;
+        if (std.mem.trim(u8, word[index + 1 ..], table_layout.closing_punctuation).len == 0) continue;
+        try expectShownWhole(word[start .. index + 1], shown);
+        start = index + 1;
+    }
+    try expectShownWhole(word[start..], shown);
+}
+
+fn expectShownWhole(piece: []const u8, shown: []const u8) !void {
+    if (display_width.visibleWidth(piece) > table_layout.whole_word_cells) return;
+    var lines = std.mem.splitScalar(u8, shown, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, piece) != null) return;
+    }
+    return error.PieceSplit;
+}
+
+test "renderTableForTranscript breaks a long token instead of widening its column" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, token_breaks_table_source);
+    defer table.deinit(alloc);
+
+    var columns: [3]table_layout.Column = undefined;
+    measureTableColumns(table, &columns);
+    var widths: [3]usize = undefined;
+    try std.testing.expectEqual(table_layout.Layout.boxed, table_layout.choose(&columns, 160, &widths));
+    try std.testing.expectEqualSlices(usize, &.{ 73, 13, 64 }, &widths);
+
+    const out = try renderTableForTranscript(alloc, table, 160);
+    defer alloc.free(out);
+    _ = try expectGridLines(out, 160);
+    try std.testing.expect(std.mem.find(u8, out, "Pass (exit 0)") != null);
+}
+
+test "renderTableForTranscript never splits a word piece of up to 16 cells at 24 columns or wider" {
+    const alloc = std.testing.allocator;
+    const sources = [_][]const u8{
+        risk_table_source,
+        path_column_table_source,
+        decision_table_source,
+        token_breaks_table_source,
+        short_columns_table_source,
+        "| English | Japanese | Usage note |\n|---|---|---|\n| Thank you | ありがとうございます | Polite form, safe with strangers and staff |\n| Excuse me | すみません | Useful for getting attention in crowds |\n",
+    };
+    for (sources) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        for (24..241) |width| {
+            const cols: u16 = @intCast(width);
+            const out = try renderTableForTranscript(alloc, table, cols);
+            defer alloc.free(out);
+            try expectLinesWithin(out, cols);
+            const shown = try plainTableText(alloc, out);
+            defer alloc.free(shown);
+            for (table.rows) |row| for (row.cells) |cell| {
+                const text = try plainTableText(alloc, cell);
+                defer alloc.free(text);
+                var words = std.mem.tokenizeAny(u8, text, " \t");
+                while (words.next()) |word| try expectPiecesWhole(word, shown);
+            };
+        }
+    }
+}
+
+const StreamedTables = struct {
+    alloc: Allocator,
+    events: *std.ArrayList(assistant_presentation.Event),
+    sink: assistant_presentation.TableCompletion = undefined,
+
+    fn completions(self: *StreamedTables) assistant_presentation.MarkdownCompletions {
+        self.sink = .{ .ctx = self, .deliver = deliver };
+        return .{ .table = &self.sink };
+    }
+
+    fn deliver(raw: *anyopaque, table: assistant_presentation.TablePayload, out: *std.ArrayList(u8)) anyerror!void {
+        const self: *StreamedTables = @ptrCast(@alignCast(raw));
+        out.clearRetainingCapacity();
+        try self.events.append(self.alloc, .{ .table = table });
+    }
+};
+
+fn lastTableEvent(events: []const assistant_presentation.Event) ?assistant_presentation.TablePayload {
+    var found: ?assistant_presentation.TablePayload = null;
+    for (events) |event| switch (event) {
+        .table => |table| found = table,
+        else => {},
+    };
+    return found;
+}
+
+test "a streaming table never changes back to a wider layout" {
+    const alloc = std.testing.allocator;
+    const sources = [_][]const u8{ risk_table_source, path_column_table_source, decision_table_source, token_breaks_table_source, short_columns_table_source };
+    const chunk_bytes = 3;
+    for (sources) |source| for ([_]u16{ 42, 58, 78, 118 }) |cols| {
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(assistant_presentation.Event) = .empty;
+        defer assistant_presentation.deinitEvents(alloc, &committed);
+        var collector = StreamedTables{ .alloc = alloc, .events = &committed };
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        var widest: u8 = 0;
+        var start: usize = 0;
+        while (start < source.len) : (start += chunk_bytes) {
+            const end = @min(start + chunk_bytes, source.len);
+            try processor.pushWithCompletions(alloc, source[start..end], &text, collector.completions());
+            text.clearRetainingCapacity();
+            var tail: std.ArrayList(assistant_presentation.Event) = .empty;
+            defer assistant_presentation.deinitEvents(alloc, &tail);
+            _ = try processor.renderProvisional(alloc, &tail);
+            const shown = lastTableEvent(tail.items) orelse lastTableEvent(committed.items) orelse continue;
+            if (shown.column_count == 0) continue;
+            const columns = try alloc.alloc(table_layout.Column, shown.column_count);
+            defer alloc.free(columns);
+            const widths = try alloc.alloc(usize, shown.column_count);
+            defer alloc.free(widths);
+            measureTableColumns(shown, columns);
+            const layout: u8 = @backingInt(table_layout.choose(columns, cols, widths));
+            try std.testing.expect(layout >= widest);
+            widest = layout;
+        }
+    };
+}
+
+test "renderEntriesToBytes keeps semantic code as its own assistant entry" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendAssistantTestEntry(&entries, alloc, 1, "Before code.\n");
+    const block = assistant_presentation.CodeBlockPayload{
+        .language = try alloc.dupe(u8, "zig"),
+        .code = try alloc.dupe(u8, "  const value = 1;\n"),
+    };
+    try entries.append(alloc, .{ .assistant_code_block = .{ .id = 2, .block = block } });
+    try appendAssistantTestEntry(&entries, alloc, 3, "After code.\n");
+
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "Before code.").? < std.mem.find(u8, out, "const").?);
+    try std.testing.expect(std.mem.find(u8, out, "const").? < std.mem.find(u8, out, "After code.").?);
+    try std.testing.expect(std.mem.find(u8, out, "\x1b[2m─ zig ─") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\x1b[2mzig\x1b[22m\n─") == null);
+
+    const narrow = try renderEntriesToBytes(alloc, entries.items, 6, .{});
+    defer alloc.free(narrow);
+    try std.testing.expect(std.mem.find(u8, narrow, "┌") == null);
+    var lines = std.mem.splitScalar(u8, narrow, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 6);
+    }
+}
+
+test "renderEntriesToBytes rebuilds user card at paint-time cols" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    try appendUserTestEntry(&entries, alloc, 1, "this is a long user prompt that should wrap at narrow widths but not at a wide width");
+
+    const wide = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(wide);
+    const narrow = try renderEntriesToBytes(alloc, entries.items, 30, .{});
+    defer alloc.free(narrow);
+
+    try std.testing.expect(narrow.len > wide.len);
+    try std.testing.expect(std.mem.startsWith(u8, wide, user_message_card.promptMarkerStyle()));
+    try std.testing.expect(std.mem.find(u8, wide, "┃") != null);
+    try std.testing.expect(std.mem.find(u8, wide, "this is") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "this is") != null);
+}
+
+test "renderEntriesToBytes preserves selected skill token spans through user card reflow" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+
+    const text = "raw $review then $review after";
+    const text_dup = try alloc.dupe(u8, text);
+    var handed_off = false;
+    errdefer if (!handed_off) alloc.free(text_dup);
+    const images = try alloc.alloc(types.ImageAttachment, 0);
+    errdefer if (!handed_off) alloc.free(images);
+    const skill_tokens = try alloc.alloc(input_visual_layout.SkillTokenSpan, 1);
+    errdefer if (!handed_off) alloc.free(skill_tokens);
+    const token_name = try alloc.dupe(u8, "review");
+    errdefer if (!handed_off) alloc.free(token_name);
+    const token_path = try alloc.dupe(u8, "/tmp/review");
+    errdefer if (!handed_off) alloc.free(token_path);
+    skill_tokens[0] = .{
+        .raw_start = "raw $review then ".len,
+        .raw_end = "raw $review then $review".len,
+        .name = token_name,
+        .path = token_path,
+    };
+    try entries.append(alloc, .{ .user_turn = .{
+        .id = 1,
+        .turn = .{ .text = text_dup, .images = images },
+        .skill_tokens = skill_tokens,
+    } });
+    handed_off = true;
+
+    const wide = try renderEntriesToBytes(alloc, entries.items, 80, .{});
+    defer alloc.free(wide);
+    const narrow = try renderEntriesToBytes(alloc, entries.items, 24, .{});
+    defer alloc.free(narrow);
+
+    try std.testing.expect(std.mem.find(u8, wide, "$review then ") != null);
+    try std.testing.expect(std.mem.find(u8, wide, "\x1b[38;5;252mreview") != null);
+    try std.testing.expect(std.mem.find(u8, wide, "$review then $review") == null);
+    try std.testing.expect(std.mem.find(u8, narrow, "$review") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "\x1b[38;5;252mreview") != null);
+}
+
+test "renderEntriesToBytes keeps current user rails scoped through reflow" {
+    const alloc = std.testing.allocator;
+    user_message_card.setStyle(false, null);
+    user_message_card.setStyle(false, .{ .r = 20, .g = 80, .b = 140 });
+    defer user_message_card.setStyle(false, null);
+
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendUserTestEntry(&entries, alloc, 1, "this submitted prompt should wrap at narrow widths");
+    try appendRawTestEntry(&entries, alloc, 2, "Z", .unknown_raw);
+
+    for ([_]u16{ 80, 30 }) |cols| {
+        const out = try renderEntriesToBytes(alloc, entries.items, cols, .{});
+        defer alloc.free(out);
+        var grid = try vt_emulator.Grid.init(alloc, cols, 12);
+        defer grid.deinit();
+        try grid.feed(out);
+
+        var prompt_found = false;
+        var following_entry_found = false;
+        var row: u16 = 1;
+        while (row <= grid.rows) : (row += 1) {
+            var col: u16 = 1;
+            while (col <= grid.cols) : (col += 1) {
+                const cell = grid.cellAt(row, col).?;
+                if (cell.codepoint == '┃') {
+                    prompt_found = true;
+                    try std.testing.expect(cell.style.bg.eql(.default));
+                    try std.testing.expect(cell.style.fg.eql(.{ .indexed = 255 }));
+                }
+                if (cell.codepoint == 'Z') {
+                    following_entry_found = true;
+                    try std.testing.expect(cell.style.bg.eql(.default));
+                    try std.testing.expect(cell.style.fg.eql(.default));
+                }
+            }
+        }
+        try std.testing.expect(prompt_found);
+        try std.testing.expect(following_entry_found);
+    }
+}
+
+test "current compact rendering reflows user prompts without card background" {
+    const alloc = std.testing.allocator;
+    user_message_card.setStyle(false, .{ .r = 20, .g = 80, .b = 140 });
+    defer user_message_card.setStyle(false, null);
+
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendUserTestEntry(&entries, alloc, 1, "minimal prompt");
+
+    const out = try renderEntriesWithOverridesToBytes(alloc, entries.items, 80, .{}, &.{});
+    defer alloc.free(out);
+
+    try std.testing.expect(std.mem.startsWith(u8, out, "\x1b[38;5;255m┃\x1b[0m \x1b[1mminimal prompt"));
+    try std.testing.expect(std.mem.find(u8, out, "\x1b[48;") == null);
+    try std.testing.expect(std.mem.find(u8, out, "\x1b[K") == null);
+}
+
+test "current compact rendering reflows user prompts with the fill after the rail when the message background is on" {
+    const alloc = std.testing.allocator;
+    user_message_card.setStyle(false, .{ .r = 20, .g = 80, .b = 140 });
+    user_message_card.setFillEnabled(true);
+    defer {
+        user_message_card.setFillEnabled(false);
+        user_message_card.setStyle(false, null);
+    }
+
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendUserTestEntry(&entries, alloc, 1, "minimal prompt");
+
+    const out = try renderEntriesWithOverridesToBytes(alloc, entries.items, 80, .{}, &.{});
+    defer alloc.free(out);
+
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        out,
+        "\x1b[38;5;255m┃\x1b[0m\x1b[48;2;38;94;149m \x1b[1mminimal prompt\x1b[63X\x1b[0m\n",
+    ));
+}
+
+test "a preparation resumed after any prefix equals the full preparation" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendRawTestEntry(&entries, alloc, 1, "fx v0 · Run /help for commands\n", .welcome);
+    try appendUserTestEntry(&entries, alloc, 2, "Read the notes");
+    try appendRawTestEntry(&entries, alloc, 3, "● Read notes.txt\n", .tool_status);
+    try appendAssistantTestEntry(&entries, alloc, 4, "Here is **a** summary with a long line that wraps across the narrow width used here.");
+    try entries.append(alloc, .{ .assistant_thematic_rule = .{ .id = 5 } });
+    try appendRawTestEntry(&entries, alloc, 6, "0s (↑5 ↓5)\n", .turn_summary);
+    try appendSemanticNoticeTestEntry(&entries, alloc, 7, .{ .topic = "version", .tone = .neutral, .body = "0.0.16" });
+    try appendUserTestEntry(&entries, alloc, 8, "Run a command");
+    try appendRawTestEntry(&entries, alloc, 9, "● Ran printf 'hello'\n", .tool_status);
+    try appendRawTestEntry(&entries, alloc, 10, "hello\n", .command_output);
+    try appendAssistantTestEntry(&entries, alloc, 11, "TURN_TWO_DONE");
+
+    const finality_ids = [_]u32{ 3, 11 };
+    const summary_ids = [_]?u32{ 6, null, 9 };
+    const Run = struct {
+        fn prepare(
+            list: []const TranscriptEntry,
+            resume_from: ?*const PreparationResume,
+            capture_at: ?usize,
+            captured: ?*?PreparationResume,
+            floors: []?usize,
+        ) !TranscriptPreparationBytes {
+            @memset(floors, null);
+            return renderEntriesForPreparation(std.testing.allocator, list, 40, .{}, .{
+                .target_entry_id = 4,
+                .target_byte_entry_id = 9,
+                .finality_entry_ids = &finality_ids,
+                .finality_entry_floor_bytes = floors,
+                .folded_summary_entry_ids = &summary_ids,
+                .capture_provenance = true,
+                .resume_from = resume_from,
+                .capture_at = capture_at,
+                .captured = captured,
+            });
+        }
+    };
+    var full_floors: [finality_ids.len]?usize = undefined;
+    var full = try Run.prepare(entries.items, null, null, null, &full_floors);
+    defer full.deinit(alloc);
+    for (0..entries.items.len + 1) |at| {
+        var captured: ?PreparationResume = null;
+        defer if (captured) |*value| value.deinit(alloc);
+        var first_floors: [finality_ids.len]?usize = undefined;
+        var first = try Run.prepare(entries.items, null, at, &captured, &first_floors);
+        defer first.deinit(alloc);
+        try std.testing.expectEqualStrings(full.bytes, first.bytes);
+        try std.testing.expectEqual(at, captured.?.entry_count);
+
+        var floors: [finality_ids.len]?usize = undefined;
+        var resumed = try Run.prepare(entries.items, &captured.?, null, null, &floors);
+        defer resumed.deinit(alloc);
+        try std.testing.expectEqualStrings(full.bytes, resumed.bytes);
+        try std.testing.expectEqualDeep(full.line_provenance, resumed.line_provenance);
+        try std.testing.expectEqualSlices(usize, full.folded_summary_indices, resumed.folded_summary_indices);
+        try std.testing.expectEqual(full.target_entry_start_line, resumed.target_entry_start_line);
+        try std.testing.expectEqual(full.target_entry_start_byte, resumed.target_entry_start_byte);
+        try std.testing.expectEqual(full.trailing_boundary_blank_rows, resumed.trailing_boundary_blank_rows);
+        try std.testing.expectEqualSlices(?usize, &full_floors, &floors);
+    }
+}

@@ -1,0 +1,1380 @@
+const std = @import("std");
+const profile_paths = @import("../../core/shared/profile_paths.zig");
+const display_width = @import("../../core/shared/display_width.zig");
+const menu = @import("../../core/mcp_host/menu.zig");
+const verbs = @import("../../core/mcp_host/verbs.zig");
+const row_text = @import("row_text.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const ui_render = @import("../render.zig");
+
+const Allocator = std.mem.Allocator;
+const Row = std.ArrayList(u8);
+
+pub const max_inline_rows: u16 = menu.server_window + 1;
+const fact_col: usize = 12;
+
+pub const Projection = struct {
+    state: menu.State = .{},
+    rows: []const menu.Row = &.{},
+    filter: []const u8 = "",
+    tools: menu.Tools = .loading,
+    notes: usize = 0,
+    sign_in_url: ?[]const u8 = null,
+    project_file: []const u8 = ".mcp.json",
+    marker_phase: i16 = 0,
+
+    pub fn active(p: Projection) bool {
+        return p.state.active;
+    }
+
+    pub fn showsLoading(p: Projection) bool {
+        if (!p.active()) return false;
+        switch (p.state.screen) {
+            .list => {
+                var buf: [256]menu.Row = undefined;
+                for (menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf).rows) |r| {
+                    if (loads(r)) return true;
+                }
+                return false;
+            },
+            .server => {},
+            .confirm => if (!asksInPlace(p)) return false,
+        }
+        const r = p.openRow() orelse return false;
+        return loads(r) or menu.toolsFor(r, p.tools) == .loading;
+    }
+
+    pub fn openRow(p: Projection) ?menu.Row {
+        return menu.viewOf(&p.state, p.rows, "", p.tools, &.{}).open;
+    }
+
+    pub fn layout(p: Projection, r: menu.Row) menu.Layout {
+        return menu.serverLayout(r, p.tools, p.filter, menu.server_window);
+    }
+
+    fn screenLayout(p: Projection, r: menu.Row, width: u16) menu.Layout {
+        var l = p.layout(r);
+        l.waiting = p.waitingLines(r, width);
+        return l;
+    }
+
+    fn waitingAddress(p: Projection, r: menu.Row) ?[]const u8 {
+        const url = p.sign_in_url orelse return null;
+        if (url.len == 0 or menu.toolsFor(r, p.tools) == .ready) return null;
+        return url;
+    }
+
+    fn waitingLines(p: Projection, r: menu.Row, width: u16) usize {
+        const url = p.waitingAddress(r) orelse return 0;
+        if (headingLinks(url, width)) return 0;
+        const w = addressWidth(width);
+        return (url.len + w - 1) / w;
+    }
+
+    fn fileOf(p: Projection, r: menu.Row, buf: *[128]u8) []const u8 {
+        return switch (r.status.source) {
+            .workspace => p.project_file,
+            .profile, .acp => profile_paths.displayText("~/.fx/mcp.json"),
+            .mod => std.mem.print(buf, "mod {s}", .{r.status.mod_name orelse "unknown"}) catch "mod",
+        };
+    }
+};
+
+pub fn menuRowCount(p: Projection, width: u16, budget: u16) u16 {
+    if (!p.active() or budget == 0) return 0;
+    var confirm: Confirm = undefined;
+    const wanted: usize = switch (p.state.screen) {
+        .list => blk: {
+            var buf: [256]menu.Row = undefined;
+            const shown = @max(listLines(menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf)), 1);
+            break :blk 1 + (if (p.rows.len == 0) 2 else shown) + @as(usize, @intFromBool(p.notes > 0));
+        },
+        .server => if (p.openRow()) |r| serverRows(p, r, width) else 1,
+        .confirm => if (p.openRow()) |r| (if (asksInPlace(p))
+            serverRows(p, r, width)
+        else
+            1 + confirmLines(p, r, width, &confirm).len) else 1,
+    };
+    return @intCast(@min(wanted, budget));
+}
+
+fn serverRows(p: Projection, r: menu.Row, width: u16) usize {
+    const l = p.screenLayout(r, width);
+    return 1 + @min(l.lines(), menu.server_window + l.waiting);
+}
+
+fn addressWidth(width: u16) usize {
+    return @max(@as(usize, width) -| 4, 16);
+}
+
+const sign_in_link_width = 2 + menu.sign_in_link_label.len + 1;
+
+fn headingLinks(url: []const u8, width: u16) bool {
+    return text_utils.isLinkTarget(url) and width >= sign_in_link_width;
+}
+
+fn signInLinkRow(alloc: Allocator, url: []const u8, width: u16) !Row {
+    const leads = [_][]const u8{ "Waiting for the browser. Didn't open? ", "Didn't open? ", "" };
+    const lead = for (leads) |candidate| {
+        if (sign_in_link_width + candidate.len <= width) break candidate;
+    } else "";
+    var row: Row = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendSlice(alloc, "  ");
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row.appendSlice(alloc, lead);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    try row.appendSlice(alloc, "\x1b]8;id=fx-mcp-sign-in;");
+    try row.appendSlice(alloc, url);
+    try row.appendSlice(alloc, "\x1b\\\x1b[4m" ++ menu.sign_in_link_label ++ "\x1b[24m\x1b]8;;\x1b\\");
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row.appendSlice(alloc, ".");
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
+fn listLines(v: menu.View) usize {
+    return v.rows.len + headingLines(v);
+}
+
+fn headingLines(v: menu.View) usize {
+    const start = v.attention_start orelse return 0;
+    return if (start > 0) 2 else 1;
+}
+
+fn lineOfRow(v: menu.View, i: usize) usize {
+    const start = v.attention_start orelse return i;
+    return if (i >= start) i + headingLines(v) else i;
+}
+
+pub fn composeRow(alloc: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
+    if (width == 0 or index >= row_count or !p.active()) return .empty;
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    return switch (p.state.screen) {
+        .list => listRow(alloc, arena, p, index, width, row_count),
+        .server => serverRow(alloc, arena, p, index, width, row_count),
+        .confirm => if (asksInPlace(p)) serverRow(alloc, arena, p, index, width, row_count) else confirmRow(alloc, arena, p, index, width),
+    };
+}
+
+fn title(alloc: Allocator, name: []const u8, meta: []const u8, width: u16) !Row {
+    var row: Row = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendSlice(alloc, "  ");
+    try row.appendSlice(alloc, ui_render.subtitle_style);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, name, @as(usize, width) / 2);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    try row.appendSlice(alloc, "  ");
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, meta, @as(usize, width) -| display_width.visibleWidthIgnoringAnsi(row.items));
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
+fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
+    var buf: [256]menu.Row = undefined;
+    const view = menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf);
+    const rows = view.rows;
+    if (index == 0) {
+        const meta = if (p.rows.len == 0)
+            "none yet"
+        else if (p.filter.len > 0)
+            try arena.print("{d} of {d}", .{ rows.len, p.rows.len })
+        else
+            try arena.print("{d}", .{p.rows.len});
+        return title(alloc, "MCP servers", meta, width);
+    }
+    const has_note = p.notes > 0;
+    if (has_note and index == row_count - 1) {
+        const note = try arena.print("{d} config note{s}: /mcp list shows {s}", .{ p.notes, if (p.notes == 1) "" else "s", if (p.notes == 1) "it" else "them" });
+        return row_text.composeTextRow(alloc, note, width, ui_render.dim_style, 2);
+    }
+    if (p.rows.len == 0) return if (index == 1)
+        row_text.composeTextRow(alloc, "Add one with /mcp add NAME URL", width, "", 2)
+    else
+        row_text.composeTextRow(alloc, "or /mcp add NAME -- COMMAND", width, "", 11);
+    const body = row_count - 1 - @as(u16, @intFromBool(has_note));
+    if (rows.len == 0) {
+        const none = try arena.print("No server matches \"{s}\"", .{p.filter});
+        return row_text.composeTextRow(alloc, none, width, ui_render.dim_style, 2);
+    }
+    const selected = p.state.selectedIndex(rows) orelse 0;
+    const selected_line = lineOfRow(view, selected);
+    const start = if (selected_line < body) 0 else selected_line + 1 - body;
+    const line = start + (index - 1);
+    if (line >= listLines(view)) return .empty;
+    if (view.attention_start) |first| {
+        const heading = headingLines(view);
+        if (line >= first and line < first + heading) {
+            if (line + 1 < first + heading) return .empty;
+            return title(alloc, "Needs attention", try arena.print("{d}", .{rows.len - first}), width);
+        }
+        const i = if (line > first) line - heading else line;
+        return serverListRow(alloc, arena, rows[i], i == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
+    }
+    return serverListRow(alloc, arena, rows[line], line == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
+}
+
+fn nameWidth(width: u16) usize {
+    return std.math.clamp(@as(usize, width) / 4, 12, 22);
+}
+
+fn statusStart(width: u16) usize {
+    return 2 + nameWidth(width) + 2;
+}
+
+fn statusWidth(arena: Allocator, rows: []const menu.Row, width: u16) !usize {
+    const start = statusStart(width);
+    if (width < 64) return @as(usize, width) -| start;
+    var want: usize = 22;
+    for (rows) |r| {
+        if (r.status.tools_error == null) continue;
+        const marker_width = if (loads(r)) row_text.loading_marker_width else 0;
+        want = @max(want, marker_width + (try verbs.runStatusText(arena, r.status)).len);
+    }
+    const room = @as(usize, width) -| start -| (2 + 7);
+    return @min(want, @max(room, 22));
+}
+
+fn loads(r: menu.Row) bool {
+    return r.status.signing_in or r.status.tools_pending or r.status.state == .connecting or r.status.state == .retrying;
+}
+
+fn serverListRow(alloc: Allocator, arena: Allocator, r: menu.Row, selected: bool, width: u16, status_width: usize, marker_phase: i16) !Row {
+    const show_source = width >= 64;
+    const name_width = nameWidth(width);
+    const status_col = statusStart(width);
+    const source_col = status_col + status_width + 2;
+    var row: Row = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
+    try row.appendSlice(alloc, if (selected) "› " else "  ");
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, r.status.name, name_width);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    try row_text.appendSpacesToColumn(alloc, &row, status_col);
+    const marker_width = if (loads(r)) try row_text.appendLoadingMarker(alloc, &row, marker_phase, status_width) else 0;
+    const text_width = status_width - marker_width;
+    const needs_you = r.status.needs_login or switch (r.status.state) {
+        .failed, .retrying, .waiting_for_approval, .missing_env, .invalid_env => true,
+        else => false,
+    };
+    try row.appendSlice(alloc, if (needs_you) ui_render.hint_style else ui_render.dim_style);
+    const shown = try verbs.statusThatFits(arena, r.status, text_width);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, shown, text_width);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    if (show_source) {
+        try row_text.appendSpacesToColumn(alloc, &row, source_col);
+        try row.appendSlice(alloc, ui_render.dim_style);
+        switch (r.status.source) {
+            .workspace => try row.appendSlice(alloc, "project"),
+            .profile, .acp => try row.appendSlice(alloc, "profile"),
+            .mod => {
+                const label = try arena.print("mod {s}", .{r.status.mod_name orelse "unknown"});
+                const room = @as(usize, width) -| display_width.visibleWidthIgnoringAnsi(row.items);
+                try row_text.appendTerminalSafeSingleLine(alloc, &row, label, @min(room, 28));
+            },
+        }
+        try row.appendSlice(alloc, ui_render.reset_style);
+    }
+    return row;
+}
+
+fn statusFact(arena: Allocator, s: menu.Row) ![]const u8 {
+    if (s.status.state == .ready and !s.status.needs_login and s.status.tools_error == null) return "ready";
+    return verbs.runStatusText(arena, s.status);
+}
+
+fn statusFactRow(alloc: Allocator, status: []const u8, server_loads: bool, marker_phase: i16, width: u16) !Row {
+    if (!server_loads) return row_text.composeFactRow(alloc, "status", status, width, fact_col, "");
+    var row = try row_text.composeFactRow(alloc, "status", "", width, fact_col, "");
+    errdefer row.deinit(alloc);
+    const room = @as(usize, width) -| fact_col;
+    const marker_width = try row_text.appendLoadingMarker(alloc, &row, marker_phase, room);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, status, room - marker_width);
+    return row;
+}
+
+fn loadingTextRow(alloc: Allocator, text: []const u8, marker_phase: i16, width: u16) !Row {
+    var row: Row = .empty;
+    errdefer row.deinit(alloc);
+    const indent = @min(2, @as(usize, width));
+    try row.appendNTimes(alloc, ' ', indent);
+    const room = @as(usize, width) - indent;
+    const marker_width = try row_text.appendLoadingMarker(alloc, &row, marker_phase, room);
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, text, room - marker_width);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
+fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l: menu.Layout, line: usize, width: u16) !Row {
+    if (line < l.lead) {
+        const facts = l.lead - 1;
+        if (line >= facts) return .empty;
+        if (line == 0) return row_text.composeFactRow(alloc, if (r.status.transport == .stdio) "runs" else @tagName(r.status.transport), r.target orelse "", width, fact_col, "");
+        if (line == 1) {
+            var file_buf: [128]u8 = undefined;
+            return row_text.composeFactRow(alloc, "file", p.fileOf(r, &file_buf), width, fact_col, "");
+        }
+        if (line == 2) return statusFactRow(alloc, try statusFact(arena, r), loads(r), p.marker_phase, width);
+        var later = line - 3;
+        if (try verbs.droppedText(arena, r.status)) |left_out| {
+            if (later == 0) return row_text.composeFactRow(alloc, "left out", left_out, width, fact_col, "");
+            later -= 1;
+        }
+        if (r.status.version) |version| {
+            if (later == 0) return row_text.composeFactRow(alloc, "protocol", version, width, fact_col, "");
+        }
+        return row_text.composeFactRow(alloc, "error", r.status.last_error orelse "", width, fact_col, ui_render.hint_style);
+    }
+    var buf: [menu.max_choices]menu.Choice = undefined;
+    const cs = menu.choices(r, &buf);
+    const at = line - l.lead;
+    if (at < cs.len) {
+        const selected = p.state.cursor == at;
+        var row: Row = .empty;
+        errdefer row.deinit(alloc);
+        try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else "");
+        try row.appendSlice(alloc, if (selected) "› " else "  ");
+        if (asksInPlace(p) and p.state.confirm.? == cs[at]) {
+            const answers = "   yes  no";
+            const no = p.state.answer_no;
+            try row_text.appendTerminalSafeSingleLine(alloc, &row, try question(arena, p, r, cs[at]), @as(usize, width) -| 2 -| answers.len);
+            try row.appendSlice(alloc, ui_render.reset_style);
+            try row.appendSlice(alloc, "   ");
+            try row.appendSlice(alloc, if (no) ui_render.dim_style else ui_render.selected_completion_style);
+            try row.appendSlice(alloc, "yes");
+            try row.appendSlice(alloc, ui_render.reset_style);
+            try row.appendSlice(alloc, "  ");
+            try row.appendSlice(alloc, if (no) ui_render.selected_completion_style else ui_render.dim_style);
+            try row.appendSlice(alloc, "no");
+            try row.appendSlice(alloc, ui_render.reset_style);
+            return row;
+        }
+        try row.appendSlice(alloc, cs[at].label());
+        try row.appendSlice(alloc, ui_render.reset_style);
+        if (width >= 56) {
+            try row_text.appendSpacesToColumn(alloc, &row, 16);
+            try row.appendSlice(alloc, ui_render.dim_style);
+            const command = try arena.print("/mcp {s} {s}", .{ cs[at].verb(), r.status.name });
+            try row_text.appendTerminalSafeSingleLine(alloc, &row, command, @as(usize, width) -| 16);
+            try row.appendSlice(alloc, ui_render.reset_style);
+        }
+        return row;
+    }
+    const after = at - cs.len;
+    if (after == 0) return .empty;
+    if (after == 1) {
+        if (p.waitingAddress(r)) |url| {
+            if (headingLinks(url, width)) return signInLinkRow(alloc, url, width);
+            return row_text.composeTextRow(alloc, "Waiting for the browser. Didn't open? Go to:", width, ui_render.dim_style, 2);
+        }
+    }
+    if (after >= 2 and after < 2 + l.waiting) {
+        const url = p.sign_in_url orelse return .empty;
+        const w = addressWidth(width);
+        const from = @min((after - 2) * w, url.len);
+        var row: Row = .empty;
+        errdefer row.deinit(alloc);
+        try row.appendSlice(alloc, "    ");
+        const linked = text_utils.isLinkTarget(url);
+        if (linked) {
+            try row.appendSlice(alloc, "\x1b]8;id=fx-mcp-sign-in;");
+            try row.appendSlice(alloc, url);
+            try row.appendSlice(alloc, "\x1b\\\x1b[4m");
+        }
+        try row_text.appendTerminalSafeSingleLine(alloc, &row, url[from..@min(from + w, url.len)], w);
+        if (linked) try row.appendSlice(alloc, "\x1b[24m\x1b]8;;\x1b\\");
+        return row;
+    }
+    if (after == 1 and r.status.signing_in and menu.toolsFor(r, p.tools) != .ready)
+        return loadingTextRow(alloc, "Signing in…", p.marker_phase, width);
+    if (after == 1) {
+        const heading: []const u8 = switch (menu.toolsFor(r, p.tools)) {
+            .loading => return loadingTextRow(alloc, "Loading tools…", p.marker_phase, width),
+            .needs_login => "Its tools show here once you log in.",
+            .needs_approval => "Its tools show here once you approve it.",
+            .failed => |reason| try arena.print("Its tools couldn't load: {s}", .{reason}),
+            .ready => |t| if (t.len == 0)
+                "It has no tools."
+            else if (p.filter.len == 0)
+                try arena.print("Tools {d}", .{t.len})
+            else if (l.tools == 0)
+                "No tools match."
+            else
+                try arena.print("Tools {d} of {d}", .{ l.tools, t.len }),
+        };
+        return row_text.composeTextRow(alloc, heading, width, ui_render.dim_style, 2);
+    }
+    const tools = switch (p.tools) {
+        .ready => |t| t,
+        else => return .empty,
+    };
+    const ti = after - 2 - l.waiting;
+    const tool = menu.nthTool(tools, p.filter, ti) orelse return .empty;
+    const selected = p.state.cursor == cs.len + ti;
+    var row: Row = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else "");
+    try row.appendSlice(alloc, if (selected) "› " else "  ");
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.name, 20);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    try row_text.appendSpacesToColumn(alloc, &row, 24);
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.description, @as(usize, width) -| 24);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
+fn serverRow(alloc: Allocator, arena: Allocator, shown: Projection, index: u16, width: u16, row_count: u16) !Row {
+    const r = shown.openRow() orelse return .empty;
+    if (index == 0) return title(alloc, r.status.name, "", width);
+    const l = shown.screenLayout(r, width);
+    var p = shown;
+    p.state.cursor = @min(p.state.cursor, l.selectable() -| 1);
+    const window: usize = row_count - 1;
+    if (l.lines() <= window) return serverLine(alloc, arena, p, r, l, index - 1, width);
+    const v = scrolled(p.state, l, window);
+    const slot: usize = index - 1;
+    if (slot < v.lines) return serverLine(alloc, arena, p, r, l, v.top + slot, width);
+    if (slot == v.lines and v.below > 0) return countRow(alloc, arena, v.below, "more below", width);
+    return .empty;
+}
+
+const Scrolled = struct { top: usize, lines: usize, below: usize };
+
+fn scrolled(state: menu.State, l: menu.Layout, window: usize) Scrolled {
+    const shown = @max(window -| 1, 1);
+    var top = @min(state.top, l.lines() - shown);
+    const at = l.line(state.cursor);
+    if (at < top) top = at;
+    if (at >= top + shown) top = at + 1 - shown;
+    if (state.cursor == 0) top = 0;
+    var lines = window;
+    if (top + lines < l.lines()) lines -= 1;
+    lines = @min(lines, l.lines() - top);
+    return .{ .top = top, .lines = lines, .below = l.lines() - top - lines };
+}
+
+fn countRow(alloc: Allocator, arena: Allocator, n: usize, where: []const u8, width: u16) !Row {
+    return row_text.composeTextRow(alloc, try arena.print("{d} {s}", .{ n, where }), width, ui_render.dim_style, 2);
+}
+
+const ConfirmLine = struct { text: []const u8, style: enum { question, detail, target } };
+
+const Confirm = struct {
+    lines: [24]ConfirmLine,
+    question: [512]u8,
+};
+
+fn confirmLines(p: Projection, r: menu.Row, width: u16, out: *Confirm) []const ConfirmLine {
+    var n: usize = 0;
+    const c = p.state.confirm orelse return out.lines[0..0];
+    out.lines[n] = .{ .text = "", .style = .detail };
+    n += 1;
+    const name = r.status.name;
+    var file_buf: [128]u8 = undefined;
+    const q = switch (c) {
+        .remove => std.mem.print(&out.question, "Remove {s} from {s}?", .{ name, p.fileOf(r, &file_buf) }),
+        .approve => std.mem.print(&out.question, "Approve {s} for this project? It {s}:", .{ name, if (r.status.transport == .stdio) "runs" else "connects to" }),
+        .reject => std.mem.print(&out.question, "Reject {s}? fx won't start it in this project.", .{name}),
+        .login, .logout => std.mem.print(&out.question, "{s} {s}?", .{ c.label(), name }),
+    } catch "Are you sure?";
+    out.lines[n] = .{ .text = q, .style = .question };
+    n += 1;
+    switch (c) {
+        .remove => if (r.status.signed_in) {
+            out.lines[n] = .{ .text = "Its saved login is deleted too.", .style = .detail };
+            n += 1;
+        },
+        .approve => {
+            var rest = r.target orelse "";
+            const limit = @max(@as(usize, width) -| 4, 16);
+            while (rest.len > 0 and n < out.lines.len) {
+                var end = @min(rest.len, limit);
+                if (end < rest.len) {
+                    if (std.mem.findScalarLast(u8, rest[0..end], ' ')) |space| {
+                        if (space > 0) end = space;
+                    }
+                    while (end > 1 and end < rest.len and rest[end] & 0xC0 == 0x80) end -= 1;
+                }
+                out.lines[n] = .{ .text = rest[0..end], .style = .target };
+                n += 1;
+                rest = std.mem.trimStart(u8, rest[end..], " ");
+            }
+        },
+        else => {},
+    }
+    return out.lines[0..n];
+}
+
+fn confirmRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width: u16) !Row {
+    const r = p.openRow() orelse return .empty;
+    if (index == 0) return title(alloc, r.status.name, try statusFact(arena, r), width);
+    var confirm: Confirm = undefined;
+    const lines = confirmLines(p, r, width, &confirm);
+    if (index - 1 >= lines.len) return .empty;
+    const line = lines[index - 1];
+    return switch (line.style) {
+        .question => row_text.composeTextRow(alloc, line.text, width, ui_render.subtitle_style, 2),
+        .detail => row_text.composeTextRow(alloc, line.text, width, ui_render.dim_style, 2),
+        .target => row_text.composeTextRow(alloc, line.text, width, "", 4),
+    };
+}
+
+fn asksInPlace(p: Projection) bool {
+    const c = p.state.confirm orelse return false;
+    return c.asksOnRow();
+}
+
+pub fn hintVariants(p: Projection) []const []const u8 {
+    return switch (p.state.screen) {
+        .list => if (p.rows.len == 0) &.{"esc close"} else &.{ "↑↓ navigate     enter open     esc close", "↑↓ move  enter open  esc", "enter open  esc close", "enter esc" },
+        .confirm => if (asksInPlace(p)) serverHints(p) else &.{ "enter confirm     esc cancel", "enter confirm  esc cancel", "enter esc" },
+        .server => serverHints(p),
+    };
+}
+
+fn serverHints(p: Projection) []const []const u8 {
+    const r = p.openRow() orelse return &.{"esc back"};
+    var buf: [menu.max_choices]menu.Choice = undefined;
+    if (p.state.cursor >= menu.choices(r, &buf).len) return &.{ "↑↓ navigate     esc back", "↑↓ move  esc back", "esc" };
+    return &.{ "↑↓ navigate     enter run     esc back", "↑↓ move  enter run  esc", "enter run  esc back", "enter esc" };
+}
+
+fn question(arena: Allocator, p: Projection, r: menu.Row, c: menu.Choice) ![]const u8 {
+    const name = r.status.name;
+    var file_buf: [128]u8 = undefined;
+    return switch (c) {
+        .remove => if (r.status.signed_in)
+            arena.print("Remove {s} and its login from {s}?", .{ name, p.fileOf(r, &file_buf) })
+        else
+            arena.print("Remove {s} from {s}?", .{ name, p.fileOf(r, &file_buf) }),
+        else => arena.print("Reject {s}? fx won't start it in this project.", .{name}),
+    };
+}
+
+const testing = std.testing;
+
+const host_runtime = @import("../../core/mcp_host/runtime.zig");
+
+fn testStatus(name: []const u8, state: host_runtime.State) host_runtime.Status {
+    return .{ .name = name, .source = .profile, .transport = .http, .state = state };
+}
+
+fn render(p: Projection, width: u16) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer out.deinit();
+    const rows = menuRowCount(p, width, max_inline_rows);
+    var i: u16 = 0;
+    while (i < rows) : (i += 1) {
+        var row = try composeRow(testing.allocator, p, i, width, rows);
+        defer row.deinit(testing.allocator);
+        try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+        try out.writer.print("{s}\n", .{try stripped(row.items)});
+    }
+    return out.toOwnedSlice();
+}
+
+var strip_buf: [4096]u8 = undefined;
+
+fn stripped(styled: []const u8) ![]const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < styled.len) {
+        if (std.mem.startsWith(u8, styled[i..], "\x1b]")) {
+            i = if (std.mem.find(u8, styled[i..], "\x1b\\")) |end| i + end + 2 else styled.len;
+            continue;
+        }
+        if (styled[i] == 0x1b) {
+            while (i < styled.len and styled[i] != 'm') i += 1;
+            i += 1;
+            continue;
+        }
+        strip_buf[n] = styled[i];
+        n += 1;
+        i += 1;
+    }
+    return std.mem.trimEnd(u8, strip_buf[0..n], " ");
+}
+
+test "the list is fx's picker: a title, rows with status and source, and a filter" {
+    var linear = testStatus("linear", .failed);
+    linear.needs_login = true;
+    var ctx = testStatus("context7", .ready);
+    ctx.tools = 2;
+    var docs = testStatus("docs", .waiting_for_approval);
+    docs.source = .workspace;
+    docs.transport = .stdio;
+    const rows = [_]menu.Row{ .{ .status = linear }, .{ .status = ctx }, .{ .status = docs } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    const text = try render(p, 88);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\  MCP servers  3
+        \\› context7                ready, 2 tools          profile
+        \\
+        \\  Needs attention  2
+        \\  docs                    waiting for approval    project
+        \\  linear                  needs login             profile
+        \\
+    , text);
+
+    p.filter = "LIN";
+    const filtered = try render(p, 88);
+    defer testing.allocator.free(filtered);
+    try testing.expectEqualStrings(
+        \\  MCP servers  1 of 3
+        \\  Needs attention  1
+        \\› linear                  needs login             profile
+        \\
+    , filtered);
+
+    p.filter = "";
+    p.notes = 1;
+    const narrow = try render(p, 48);
+    defer testing.allocator.free(narrow);
+    try testing.expectEqualStrings(
+        \\  MCP servers  3
+        \\› context7      ready, 2 tools
+        \\
+        \\  Needs attention  2
+        \\  docs          waiting for approval
+        \\  linear        needs login
+        \\  1 config note: /mcp list shows it
+        \\
+    , narrow);
+    try testing.expectEqualStrings("↑↓ navigate     enter open     esc close", hintVariants(p)[0]);
+}
+
+test "a long list scrolls to a selection below the attention heading" {
+    var rows: [14]menu.Row = undefined;
+    var names: [14][8]u8 = undefined;
+    for (&rows, &names, 0..) |*r, *n, i| {
+        var s = testStatus(try std.mem.print(n, "srv{d:0>2}", .{i}), .ready);
+        s.needs_login = i >= 8;
+        r.* = .{ .status = s };
+    }
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    var buf: [14]menu.Row = undefined;
+    for (0..13) |_| _ = menu.press(&p.state, menu.viewOf(&p.state, &rows, "", .loading, &buf), .down);
+    try testing.expectEqualStrings("srv13", p.state.selectedName());
+    try testing.expectEqual(max_inline_rows, menuRowCount(p, 88, max_inline_rows));
+    const text = try render(p, 88);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.find(u8, text, "  Needs attention  6\n") != null);
+    try testing.expect(std.mem.endsWith(u8, text, "› srv13                   needs login             profile\n"));
+}
+
+test "the list says how a server runs; its login shows on its screen" {
+    var plain = testStatus("plain", .idle);
+    plain.signed_in = true;
+    const rows = [_]menu.Row{.{ .status = plain }};
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    const text = try render(p, 88);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\  MCP servers  1
+        \\› plain                   not started             profile
+        \\
+    , text);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("not started", try statusFact(arena.allocator(), rows[0]));
+    var ready = testStatus("ready", .ready);
+    ready.tools = 3;
+    try testing.expectEqualStrings("ready", try statusFact(arena.allocator(), .{ .status = ready }));
+    ready.tools_error = "a field is written twice";
+    try testing.expectEqualStrings("ready, 3 tools, newer list refused", try statusFact(arena.allocator(), .{ .status = ready }));
+    ready.tools = 0;
+    try testing.expectEqualStrings("ready, tool list refused", try statusFact(arena.allocator(), .{ .status = ready }));
+}
+
+test "the list and the screen of a server say its status in the words of verbs.runStatusText, for every state" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]host_runtime.State{ .idle, .connecting, .ready, .retrying, .failed }) |state| {
+        for ([_]bool{ false, true }) |held| {
+            var s = testStatus("any", state);
+            s.signed_in = held;
+            const row: menu.Row = .{ .status = s };
+            const want = try verbs.runStatusText(arena.allocator(), s);
+            const rows = [_]menu.Row{row};
+            var p: Projection = .{ .rows = &rows };
+            menu.open(&p.state);
+            const shown = try render(p, 88);
+            defer testing.allocator.free(shown);
+            try testing.expect(std.mem.find(u8, shown, want) != null);
+            if (state != .ready) try testing.expectEqualStrings(want, try statusFact(arena.allocator(), row));
+        }
+    }
+}
+
+test "a refused tool list shows whole in the list where the row has room, and in short words where it has not" {
+    var none = testStatus("none", .ready);
+    none.tools_error = "a field is written twice";
+    var older = testStatus("older", .ready);
+    older.tools = 3;
+    older.tools_error = "a field is written twice";
+    const plain = testStatus("plain", .idle);
+    const rows = [_]menu.Row{ .{ .status = none }, .{ .status = older }, .{ .status = plain } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+
+    for ([_]u16{ 64, 80, 88 }) |width| {
+        const text = try render(p, width);
+        defer testing.allocator.free(text);
+        try testing.expect(std.mem.find(u8, text, "ready, tool list refused") != null);
+        try testing.expect(std.mem.find(u8, text, "ready, 3 tools, newer list refused") != null);
+        try testing.expect(std.mem.find(u8, text, "\u{2026}") == null);
+        var source_at: ?usize = null;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const at = std.mem.find(u8, line, "profile") orelse continue;
+            const column = try std.unicode.utf8CountCodepoints(line[0..at]);
+            try testing.expectEqual(source_at orelse column, column);
+            source_at = column;
+        }
+        try testing.expect(source_at != null);
+    }
+
+    const narrow = try render(p, 40);
+    defer testing.allocator.free(narrow);
+    try testing.expect(std.mem.find(u8, narrow, "ready, tool list refused") != null);
+    try testing.expect(std.mem.find(u8, narrow, "ready, 3 tools") == null);
+    try testing.expect(std.mem.find(u8, narrow, "newer list refused") != null);
+    try testing.expect(std.mem.find(u8, narrow, "\u{2026}") == null);
+
+    const quiet = [_]menu.Row{.{ .status = plain }};
+    var q: Projection = .{ .rows = &quiet };
+    menu.open(&q.state);
+    const unchanged = try render(q, 88);
+    defer testing.allocator.free(unchanged);
+    try testing.expectEqualStrings(
+        \\  MCP servers  1
+        \\› plain                   not started             profile
+        \\
+    , unchanged);
+}
+
+fn rowOfServer(text: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const bare = std.mem.trimStart(u8, std.mem.trimStart(u8, line, "\u{203a} "), " ");
+        if (std.mem.startsWith(u8, bare, name)) return line;
+    }
+    return null;
+}
+
+test "a refused or unavailable tool list fits its row at 30, 33, 60 and 200 columns, with the word that says it whole" {
+    var none = testStatus("none", .ready);
+    none.tools_error = "the server answered the list with HTTP 403";
+    var older = testStatus("older", .ready);
+    older.tools = 3;
+    older.tools_error = "the server answered the list with HTTP 403";
+    var wait = testStatus("wait", .ready);
+    wait.tools_error = "the server answered the list with HTTP 503, which is temporary";
+    wait.tools_unavailable = 503;
+    var later = wait;
+    later.tools = 3;
+    later.name = "later";
+    const rows = [_]menu.Row{ .{ .status = none }, .{ .status = older }, .{ .status = wait }, .{ .status = later } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+
+    const Say = struct { name: []const u8, says: []const u8 };
+    const cases = [_]struct { width: u16, say: [4]Say }{
+        .{ .width = 30, .say = .{ .{ .name = "none", .says = "list refused" }, .{ .name = "older", .says = "list refused" }, .{ .name = "wait", .says = "unavailable" }, .{ .name = "later", .says = "unavailable" } } },
+        .{ .width = 33, .say = .{ .{ .name = "none", .says = "tool list refused" }, .{ .name = "older", .says = "list refused" }, .{ .name = "wait", .says = "unavailable (503)" }, .{ .name = "later", .says = "unavailable (503)" } } },
+        .{ .width = 60, .say = .{ .{ .name = "none", .says = "ready, tool list refused" }, .{ .name = "older", .says = "newer list refused" }, .{ .name = "wait", .says = "ready, tool list unavailable (HTTP 503)" }, .{ .name = "later", .says = "newer list unavailable (HTTP 503)" } } },
+        .{ .width = 200, .say = .{ .{ .name = "none", .says = "ready, tool list refused" }, .{ .name = "older", .says = "ready, 3 tools, newer list refused" }, .{ .name = "wait", .says = "ready, tool list unavailable (HTTP 503)" }, .{ .name = "later", .says = "ready, 3 tools, newer list unavailable (HTTP 503)" } } },
+    };
+    for (cases) |case| {
+        const text = try render(p, case.width);
+        defer testing.allocator.free(text);
+        for (case.say) |one| {
+            const line = rowOfServer(text, one.name) orelse return error.TestExpectedRow;
+            if (std.mem.find(u8, line, one.says) == null) return testing.expectEqualStrings(one.says, line);
+            try testing.expect(std.mem.find(u8, line, "\u{2026}") == null);
+            try testing.expect(try std.unicode.utf8CountCodepoints(line) <= case.width);
+        }
+    }
+}
+
+test "a refused or unavailable tool list is cut inside the row at 20 and 25 columns, where its words do not fit" {
+    var none = testStatus("none", .ready);
+    none.tools_error = "the server answered the list with HTTP 403";
+    var wait = testStatus("wait", .ready);
+    wait.tools_error = "the server answered the list with HTTP 503, which is temporary";
+    wait.tools_unavailable = 503;
+    const rows = [_]menu.Row{ .{ .status = none }, .{ .status = wait } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+
+    for ([_]u16{ 20, 25 }) |width| {
+        const text = try render(p, width);
+        defer testing.allocator.free(text);
+        try testing.expect(rowOfServer(text, "none") != null);
+        try testing.expect(rowOfServer(text, "wait") != null);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| try testing.expect(try std.unicode.utf8CountCodepoints(line) <= width);
+    }
+}
+
+test "a server's screen: facts, choices with their commands, then tools" {
+    var gh = testStatus("github", .ready);
+    gh.signed_in = true;
+    gh.tools = 2;
+    gh.version = "2025-11-25";
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://api.githubcopilot.com/mcp/" }};
+    const tools = [_]menu.Tool{ .{ .name = "create_issue", .description = "Create a new issue." }, .{ .name = "search_code", .description = "Search for code." } };
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const text = try render(p, 88);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\  github
+        \\  http      https://api.githubcopilot.com/mcp/
+        \\  file      ~/.fx/mcp.json
+        \\  status    ready
+        \\  protocol  2025-11-25
+        \\
+        \\› Log out       /mcp logout github
+        \\  Remove        /mcp remove github
+        \\
+        \\  Tools 2
+        \\  create_issue          Create a new issue.
+        \\  search_code           Search for code.
+        \\
+    , text);
+    p.state.cursor = 2;
+    try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
+}
+
+test "a server's screen says what fx left out of its tool list, between its status and its protocol" {
+    var gh = testStatus("github", .ready);
+    gh.tools = 2;
+    gh.version = "2025-11-25";
+    gh.dropped.add(.repeated_field, 1);
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://h/mcp" }};
+    const tools = [_]menu.Tool{ .{ .name = "create_issue", .description = "Create a new issue." }, .{ .name = "search_code", .description = "Search for code." } };
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    try testing.expectEqual(@as(usize, 6), p.layout(rows[0]).lead);
+    const text = try render(p, 88);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.startsWith(u8, text,
+        \\  github
+        \\  http      https://h/mcp
+        \\  file      ~/.fx/mcp.json
+        \\  status    ready
+        \\  left out  1 tool: a field is written twice
+        \\  protocol  2025-11-25
+        \\
+        \\
+    ));
+    var escaped = gh;
+    escaped.dropped = .{};
+    escaped.dropped.add(.escaped_name, 2);
+    const escaped_rows = [_]menu.Row{.{ .status = escaped, .target = "https://h/mcp" }};
+    var e: Projection = .{ .rows = &escaped_rows, .tools = .{ .ready = &tools } };
+    menu.open(&e.state);
+    _ = menu.press(&e.state, .{ .rows = &escaped_rows }, .enter);
+    const escaped_text = try render(e, 88);
+    defer testing.allocator.free(escaped_text);
+    try testing.expect(std.mem.find(u8, escaped_text, "  left out  2 tools: a name is written with an escape\n") != null);
+    var quiet = gh;
+    quiet.dropped = .{};
+    const quiet_rows = [_]menu.Row{.{ .status = quiet, .target = "https://h/mcp" }};
+    var q: Projection = .{ .rows = &quiet_rows, .tools = .{ .ready = &tools } };
+    menu.open(&q.state);
+    _ = menu.press(&q.state, .{ .rows = &quiet_rows }, .enter);
+    try testing.expectEqual(@as(usize, 5), q.layout(quiet_rows[0]).lead);
+    const quiet_text = try render(q, 88);
+    defer testing.allocator.free(quiet_text);
+    try testing.expect(std.mem.find(u8, quiet_text, "left out") == null);
+}
+
+test "a long tool list scrolls with the selection and counts what's below" {
+    const gh = testStatus("github", .ready);
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://h/mcp" }};
+    var tools: [30]menu.Tool = undefined;
+    var names: [30][8]u8 = undefined;
+    for (&tools, &names, 0..) |*t, *n, i| t.* = .{ .name = try std.mem.print(n, "tool{d:0>2}", .{i}), .description = "" };
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const view: menu.View = .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) };
+    for (0..12) |_| _ = menu.press(&p.state, view, .down);
+    const text = try render(p, 60);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.find(u8, text, "above\n") == null);
+    try testing.expect(std.mem.find(u8, text, "more below\n") != null);
+    try testing.expect(std.mem.find(u8, text, "› tool11") != null);
+    try testing.expectEqual(@as(u16, max_inline_rows), menuRowCount(p, 60, max_inline_rows));
+}
+
+test "a confirmation names its target, and an approval shows everything it trusts" {
+    var docs = testStatus("docs", .waiting_for_approval);
+    docs.source = .workspace;
+    docs.transport = .stdio;
+    const rows = [_]menu.Row{.{ .status = docs, .target = "node ./scripts/docs-server.js --root . --port 4100 --watch" }};
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+    try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+    const text = try render(p, 48);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\  docs  waiting for approval
+        \\
+        \\  Approve docs for this project? It runs:
+        \\    node ./scripts/docs-server.js --root .
+        \\    --port 4100 --watch
+        \\
+    , text);
+    try testing.expectEqualStrings("enter confirm     esc cancel", hintVariants(p)[0]);
+}
+
+test "Remove asks on its own row, at the same size" {
+    var gh = testStatus("github", .ready);
+    gh.signed_in = true;
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://api.github.com/mcp" }};
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &.{} } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    p.state.cursor = 1;
+    const server_rows = menuRowCount(p, 88, 40);
+    _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+    try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+    try testing.expectEqual(server_rows, menuRowCount(p, 88, 40));
+    const text = try render(p, 88);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.find(u8, text, "› Remove github and its login from ~/.fx/mcp.json?   yes  no\n") != null);
+    try testing.expect(std.mem.find(u8, text, "  Log out       /mcp logout github\n") != null);
+    try testing.expectEqualStrings("↑↓ navigate     enter run     esc back", hintVariants(p)[0]);
+    var asked = try composeRow(testing.allocator, p, 6, 88, menuRowCount(p, 88, 40));
+    defer asked.deinit(testing.allocator);
+    const answers = try testing.allocator.print("{s}yes{s}  {s}no{s}", .{ ui_render.selected_completion_style, ui_render.reset_style, ui_render.dim_style, ui_render.reset_style });
+    defer testing.allocator.free(answers);
+    try testing.expect(std.mem.endsWith(u8, asked.items, answers));
+
+    const odd_rows = [_]menu.Row{.{ .status = testStatus("x\x1b[2Jy", .ready) }};
+    var odd: Projection = .{ .rows = &odd_rows, .tools = .{ .ready = &.{} } };
+    menu.open(&odd.state);
+    _ = menu.press(&odd.state, .{ .rows = &odd_rows }, .enter);
+    _ = menu.press(&odd.state, .{ .rows = &odd_rows, .open = odd_rows[0], .layout = odd.layout(odd_rows[0]) }, .enter);
+    var row = try composeRow(testing.allocator, odd, 5, 88, menuRowCount(odd, 88, 40));
+    defer row.deinit(testing.allocator);
+    try testing.expect(std.mem.find(u8, row.items, "Remove x") != null);
+    try testing.expect(std.mem.find(u8, row.items, "\x1b[2J") == null);
+}
+
+test "a sign-in that waits links its address in one line, like the transcript" {
+    var linear = testStatus("linear", .idle);
+    linear.needs_login = true;
+    const rows = [_]menu.Row{.{ .status = linear, .target = "https://mcp.linear.app/mcp" }};
+    const url = "https://linear.app/oauth/authorize?client_id=abc&state=0123456789abcdef0123456789&x=1";
+    var p: Projection = .{ .rows = &rows, .tools = .needs_login, .sign_in_url = url };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const text = try render(p, 80);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.find(u8, text, "  Waiting for the browser. Didn't open? Open the sign-in page.\n") != null);
+    try testing.expect(std.mem.find(u8, text, "Its tools show here once you log in.") == null);
+    try testing.expect(std.mem.find(u8, text, "https://linear.app/oauth") == null);
+    try testing.expectEqual(@as(u16, 9), menuRowCount(p, 80, 40));
+    p.sign_in_url = null;
+    try testing.expectEqual(@as(u16, 9), menuRowCount(p, 80, 40));
+    p.sign_in_url = url;
+
+    for ([_]u16{ 80, 48, 24 }) |width| {
+        const count = menuRowCount(p, width, 40);
+        var row = try composeRow(testing.allocator, p, count - 1, width, count);
+        defer row.deinit(testing.allocator);
+        try testing.expect(std.mem.find(u8, row.items, "\x1b]8;id=fx-mcp-sign-in;" ++ url ++ "\x1b\\\x1b[4mOpen the sign-in page\x1b[24m\x1b]8;;\x1b\\") != null);
+        try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+    }
+}
+
+test "too narrow for the label, the waiting address is one link on every row it wraps to" {
+    var linear = testStatus("linear", .idle);
+    linear.needs_login = true;
+    const rows = [_]menu.Row{.{ .status = linear, .target = "https://mcp.linear.app/mcp" }};
+    const url = "https://linear.app/oauth/authorize?client_id=abc&state=0123456789abcdef0123456789&x=1";
+    var p: Projection = .{ .rows = &rows, .tools = .needs_login, .sign_in_url = url };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const count = menuRowCount(p, 22, 40);
+    var heading = try composeRow(testing.allocator, p, count - 6, 22, count);
+    defer heading.deinit(testing.allocator);
+    try testing.expect(std.mem.find(u8, heading.items, "Waiting for the") != null);
+    for (0..5) |i| {
+        var row = try composeRow(testing.allocator, p, count - 5 + @as(u16, @intCast(i)), 22, count);
+        defer row.deinit(testing.allocator);
+        try testing.expect(std.mem.startsWith(u8, row.items, "    \x1b]8;id=fx-mcp-sign-in;" ++ url ++ "\x1b\\\x1b[4m"));
+        const piece = url[i * 18 .. @min(i * 18 + 18, url.len)];
+        const close = "\x1b[24m\x1b]8;;\x1b\\";
+        try testing.expect(std.mem.endsWith(u8, row.items, close));
+        try testing.expect(std.mem.endsWith(u8, row.items[0 .. row.items.len - close.len], piece));
+        try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 22);
+    }
+
+    for ([_][]const u8{ "https://h/a\x1b\\\x1b]8;;evil", "https://h/a b", "https://h/\xc3\xa9" }) |odd| {
+        p.sign_in_url = odd;
+        const n = menuRowCount(p, 48, 40);
+        var row = try composeRow(testing.allocator, p, n - 1, 48, n);
+        defer row.deinit(testing.allocator);
+        try testing.expect(std.mem.find(u8, row.items, "\x1b]") == null);
+    }
+}
+
+fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
+    var buffer: [512]u8 = undefined;
+    const len = smith.sliceWeightedBytes(&buffer, &.{
+        .rangeAtMost(u8, 0x21, 0x7e, 8),
+        .rangeAtMost(u8, 0x00, 0xff, 1),
+        .value(u8, 0x1b, 2),
+        .value(u8, 0x07, 1),
+        .value(u8, '\\', 2),
+        .value(u8, ']', 2),
+    });
+    const url = buffer[0..len];
+    var linear = testStatus("linear", .idle);
+    linear.needs_login = true;
+    const rows = [_]menu.Row{.{ .status = linear, .target = "https://mcp.linear.app/mcp" }};
+    var p: Projection = .{ .rows = &rows, .tools = .needs_login, .sign_in_url = url };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const width = smith.valueRangeAtMost(u16, 20, 140);
+    const count = menuRowCount(p, width, max_inline_rows);
+    const open = "\x1b]8;id=fx-mcp-sign-in;";
+    const close = "\x1b]8;;\x1b\\";
+    for (0..count) |i| {
+        var row = try composeRow(testing.allocator, p, @intCast(i), width, count);
+        defer row.deinit(testing.allocator);
+        try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+        try testing.expect(std.mem.findScalar(u8, row.items, 0x07) == null);
+        var rest = row.items;
+        while (std.mem.find(u8, rest, "\x1b]")) |at| {
+            rest = rest[at..];
+            if (std.mem.startsWith(u8, rest, close)) {
+                rest = rest[close.len..];
+                continue;
+            }
+            try testing.expect(text_utils.isLinkTarget(url));
+            try testing.expect(std.mem.startsWith(u8, rest, open));
+            try testing.expect(std.mem.startsWith(u8, rest[open.len..], url));
+            try testing.expect(std.mem.startsWith(u8, rest[open.len + url.len ..], "\x1b\\"));
+            rest = rest[open.len + url.len + 2 ..];
+        }
+    }
+}
+
+test "a waiting address of any bytes stays in its rows and inside its link" {
+    try testing.fuzz({}, fuzzWaitingAddress, .{ .corpus = &.{
+        "https://linear.app/oauth/authorize?client_id=abc&state=0123456789abcdef0123456789&x=1",
+        "https://h/a\x1b\\\x1b]8;;evil\x07",
+        "https://h/\xc3\xa9\xe2\x80\x8b",
+    } });
+}
+
+test "a login under way says so until its address comes" {
+    var linear = testStatus("linear", .idle);
+    linear.needs_login = true;
+    linear.signing_in = true;
+    const rows = [_]menu.Row{.{ .status = linear, .target = "https://mcp.linear.app/mcp" }};
+    var p: Projection = .{ .rows = &rows, .tools = .needs_login };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const text = try render(p, 80);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\  linear
+        \\  http      https://mcp.linear.app/mcp
+        \\  file      ~/.fx/mcp.json
+        \\  status    • needs login
+        \\
+        \\› Log in        /mcp login linear
+        \\  Remove        /mcp remove linear
+        \\
+        \\  • Signing in…
+        \\
+    , text);
+    p.sign_in_url = "https://linear.app/oauth/authorize?state=1";
+    const waiting = try render(p, 80);
+    defer testing.allocator.free(waiting);
+    try testing.expect(std.mem.find(u8, waiting, "Signing in…") == null);
+    try testing.expect(std.mem.find(u8, waiting, "Waiting for the browser. Didn't open? Open the sign-in page.") != null);
+    var github = testStatus("github", .ready);
+    github.signed_in = true;
+    github.signing_in = true;
+    const gh_rows = [_]menu.Row{.{ .status = github, .target = "https://h/mcp" }};
+    var gh: Projection = .{ .rows = &gh_rows, .tools = .{ .ready = &.{} } };
+    menu.open(&gh.state);
+    _ = menu.press(&gh.state, .{ .rows = &gh_rows }, .enter);
+    const ready = try render(gh, 80);
+    defer testing.allocator.free(ready);
+    try testing.expect(std.mem.find(u8, ready, "It has no tools.") != null);
+    try testing.expect(std.mem.find(u8, ready, "Signing in…") == null);
+}
+
+const marker_off_phase: i16 = 2;
+
+test "a server that connects, retries, or signs in blinks fx's working marker before its status in the list" {
+    var ready = testStatus("context7", .ready);
+    ready.tools = 2;
+    var linear = testStatus("linear", .idle);
+    linear.needs_login = true;
+    linear.signing_in = true;
+    const rows = [_]menu.Row{
+        .{ .status = ready },
+        .{ .status = testStatus("slow", .connecting) },
+        .{ .status = testStatus("flaky", .retrying) },
+        .{ .status = linear },
+    };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    const on = try render(p, 88);
+    defer testing.allocator.free(on);
+    try testing.expectEqualStrings(
+        \\  MCP servers  4
+        \\› context7                ready, 2 tools          profile
+        \\  flaky                   • retrying              profile
+        \\  slow                    • connecting            profile
+        \\
+        \\  Needs attention  1
+        \\  linear                  • needs login           profile
+        \\
+    , on);
+    p.marker_phase = marker_off_phase;
+    const off = try render(p, 88);
+    defer testing.allocator.free(off);
+    try testing.expectEqualStrings(
+        \\  MCP servers  4
+        \\› context7                ready, 2 tools          profile
+        \\  flaky                     retrying              profile
+        \\  slow                      connecting            profile
+        \\
+        \\  Needs attention  1
+        \\  linear                    needs login           profile
+        \\
+    , off);
+    var row = try composeRow(testing.allocator, p, 2, 88, menuRowCount(p, 88, max_inline_rows));
+    defer row.deinit(testing.allocator);
+    p.marker_phase = 0;
+    var lit = try composeRow(testing.allocator, p, 2, 88, menuRowCount(p, 88, max_inline_rows));
+    defer lit.deinit(testing.allocator);
+    const marker = try std.mem.concat(testing.allocator, u8, &.{ ui_render.permission_auto_style, "•" });
+    defer testing.allocator.free(marker);
+    try testing.expect(std.mem.find(u8, lit.items, marker) != null);
+    try testing.expect(std.mem.find(u8, row.items, "•") == null);
+}
+
+test "a ready server whose first tools are on their way blinks the marker until they come" {
+    var listing = testStatus("listing", .ready);
+    listing.tools_pending = true;
+    var rows = [_]menu.Row{.{ .status = listing }};
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    const pending = try render(p, 88);
+    defer testing.allocator.free(pending);
+    try testing.expect(std.mem.find(u8, pending, "› listing                 • ready, 0 tools        profile\n") != null);
+    try testing.expect(p.showsLoading());
+
+    rows[0].status.tools_pending = false;
+    rows[0].status.tools = 1;
+    const listed = try render(p, 88);
+    defer testing.allocator.free(listed);
+    try testing.expect(std.mem.find(u8, listed, "› listing                 ready, 1 tool           profile\n") != null);
+    try testing.expect(!p.showsLoading());
+}
+
+test "a loading row with a refused list keeps its whole words where the column has room for them and the marker" {
+    var retry = testStatus("refuse", .ready);
+    retry.tools_error = "the server answered the list with HTTP 503, which is temporary";
+    retry.tools_unavailable = 503;
+    retry.tools_pending = true;
+    var plain = testStatus("plain", .ready);
+    plain.tools = 1;
+    const rows = [_]menu.Row{ .{ .status = plain }, .{ .status = retry } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+
+    const wide = try render(p, 120);
+    defer testing.allocator.free(wide);
+    const refuse = rowOfServer(wide, "refuse") orelse return error.TestExpectedRow;
+    if (std.mem.find(u8, refuse, "• ready, tool list unavailable (HTTP 503)") == null)
+        return testing.expectEqualStrings("• ready, tool list unavailable (HTTP 503)", refuse);
+    const plain_line = rowOfServer(wide, "plain") orelse return error.TestExpectedRow;
+    try testing.expectEqual(
+        try std.unicode.utf8CountCodepoints(plain_line[0..std.mem.find(u8, plain_line, "profile").?]),
+        try std.unicode.utf8CountCodepoints(refuse[0..(std.mem.find(u8, refuse, "profile") orelse return error.TestExpectedSource)]),
+    );
+
+    for ([_]u16{ 64, 25, 20 }) |width| {
+        const text = try render(p, width);
+        defer testing.allocator.free(text);
+        const line = rowOfServer(text, "refuse") orelse return error.TestExpectedRow;
+        try testing.expect(std.mem.find(u8, line, "•") != null);
+        try testing.expect(try std.unicode.utf8CountCodepoints(line) <= width);
+        if (width == 64) try testing.expect(std.mem.find(u8, line, "• tool list unavailable (HTTP 503)") != null);
+    }
+}
+
+test "the working marker keeps a loading row inside 20 and 25 columns" {
+    const rows = [_]menu.Row{ .{ .status = testStatus("slow", .connecting) }, .{ .status = testStatus("flaky", .retrying) } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    for ([_]u16{ 20, 25 }) |width| {
+        const text = try render(p, width);
+        defer testing.allocator.free(text);
+        const slow = rowOfServer(text, "slow") orelse return error.TestExpectedRow;
+        try testing.expect(std.mem.find(u8, slow, "•") != null);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| try testing.expect(try std.unicode.utf8CountCodepoints(line) <= width);
+    }
+}
+
+test "a loading server's screen blinks the marker on its status and on Loading tools, and drops it once ready" {
+    var slow = testStatus("slow", .connecting);
+    var rows = [_]menu.Row{.{ .status = slow, .target = "https://h/mcp" }};
+    var p: Projection = .{ .rows = &rows, .tools = .loading };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const loading = try render(p, 80);
+    defer testing.allocator.free(loading);
+    try testing.expectEqualStrings(
+        \\  slow
+        \\  http      https://h/mcp
+        \\  file      ~/.fx/mcp.json
+        \\  status    • connecting
+        \\
+        \\› Remove        /mcp remove slow
+        \\
+        \\  • Loading tools…
+        \\
+    , loading);
+    p.marker_phase = marker_off_phase;
+    const off = try render(p, 80);
+    defer testing.allocator.free(off);
+    try testing.expect(std.mem.find(u8, off, "  status      connecting\n") != null);
+    try testing.expect(std.mem.find(u8, off, "\n    Loading tools…\n") != null);
+    try testing.expect(std.mem.find(u8, off, "•") == null);
+
+    slow.state = .ready;
+    slow.tools = 1;
+    rows[0].status = slow;
+    const tools = [_]menu.Tool{.{ .name = "echo", .description = "Echo." }};
+    p.tools = .{ .ready = &tools };
+    p.marker_phase = 0;
+    const ready = try render(p, 80);
+    defer testing.allocator.free(ready);
+    try testing.expect(std.mem.find(u8, ready, "  status    ready\n") != null);
+    try testing.expect(std.mem.find(u8, ready, "Tools 1") != null);
+    try testing.expect(std.mem.find(u8, ready, "•") == null);
+}
+
+test "the menu asks for frames only while it shows a server that loads" {
+    var ready = testStatus("ready", .ready);
+    ready.tools = 1;
+    var rows = [_]menu.Row{ .{ .status = ready }, .{ .status = testStatus("slow", .connecting) } };
+    var p: Projection = .{ .rows = &rows };
+    try testing.expect(!p.showsLoading());
+    menu.open(&p.state);
+    try testing.expect(p.showsLoading());
+    p.filter = "rea";
+    try testing.expect(!p.showsLoading());
+    p.filter = "";
+    rows[1].status.state = .ready;
+    try testing.expect(!p.showsLoading());
+
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    p.tools = .loading;
+    try testing.expect(p.showsLoading());
+    p.tools = .{ .ready = &.{} };
+    try testing.expect(!p.showsLoading());
+}
+
+test "names and errors from config and servers stay inert" {
+    var bad = testStatus("x\x1b[2Jy", .failed);
+    bad.last_error = "boom\x1b]0;owned\x07";
+    const rows = [_]menu.Row{.{ .status = bad, .target = "https://h/\x1b[31m" }};
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    const list = try render(p, 80);
+    defer testing.allocator.free(list);
+    try testing.expect(std.mem.findScalar(u8, list, 0x1b) == null);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const server = try render(p, 80);
+    defer testing.allocator.free(server);
+    try testing.expect(std.mem.findScalar(u8, server, 0x1b) == null);
+    try testing.expect(std.mem.find(u8, server, "error     boom") != null);
+}
+
+test "no servers points to /mcp add" {
+    var p: Projection = .{};
+    menu.open(&p.state);
+    const text = try render(p, 80);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\  MCP servers  none yet
+        \\  Add one with /mcp add NAME URL
+        \\           or /mcp add NAME -- COMMAND
+        \\
+    , text);
+    try testing.expectEqualStrings("esc close", hintVariants(p)[0]);
+}
+
+test "a server that needs a login says so, once" {
+    var linear = testStatus("linear", .failed);
+    linear.needs_login = true;
+    linear.last_error = "it needs a login";
+    const rows = [_]menu.Row{.{ .status = linear, .target = "https://mcp.linear.app/mcp" }};
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const text = try render(p, 80);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\  linear
+        \\  http      https://mcp.linear.app/mcp
+        \\  file      ~/.fx/mcp.json
+        \\  status    needs login
+        \\
+        \\› Log in        /mcp login linear
+        \\  Remove        /mcp remove linear
+        \\
+        \\  Its tools show here once you log in.
+        \\
+    , text);
+}
+
+test "a mod server shows mod <name> in list and detail, omits Remove, and keeps hostile mod names inert" {
+    const mod_srv: host_runtime.Status = .{ .name = "fs", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .idle };
+    const evil_mod: host_runtime.Status = .{ .name = "evil", .source = .mod, .mod_name = "a\x1b[31mb", .transport = .http, .state = .idle, .needs_login = true };
+    const rows = [_]menu.Row{
+        .{ .status = mod_srv, .target = "/m/alpha/bin/fs" },
+        .{ .status = evil_mod, .target = "https://e.example/mcp" },
+    };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    const list = try render(p, 88);
+    defer testing.allocator.free(list);
+    try testing.expect(std.mem.find(u8, list, "mod alpha") != null);
+    try testing.expect(std.mem.findScalar(u8, list, 0x1b) == null);
+
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const detail = try render(p, 88);
+    defer testing.allocator.free(detail);
+    try testing.expect(std.mem.find(u8, detail, "file      mod alpha") != null);
+    try testing.expect(std.mem.find(u8, detail, "Remove") == null);
+}

@@ -1,0 +1,1093 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+from scripts.tests.workflow_text import (
+    WORKFLOW_SUFFIXES,
+    has_line,
+    top_level_block,
+    workflow_job,
+    workflow_job_span,
+    workflow_step,
+)
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT_PATH = REPO_ROOT / "scripts" / "sign-and-notarize-macos.sh"
+RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
+PUBLISH_LIBFX_WORKFLOW_PATH = (
+    REPO_ROOT / ".github" / "workflows" / "publish-libfx.yml"
+)
+PGSO_WORKFLOW_PATH = (
+    REPO_ROOT / ".github" / "workflows" / "pgso-macos-arm64.yml"
+)
+PGSO_LINUX_WORKFLOW_PATH = (
+    REPO_ROOT / ".github" / "workflows" / "pgso-linux-arm64.yml"
+)
+PGSO_LINUX_X86_64_WORKFLOW_PATH = (
+    REPO_ROOT / ".github" / "workflows" / "pgso-linux-x86_64.yml"
+)
+DEV_RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
+PGSO_SETUP_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "setup-pgso" / "action.yml"
+SIGNING_IDENTITY = "Developer ID Application: Vercel, Inc (JW6Y669B67)"
+TEST_CDHASH = "0123456789abcdef0123456789abcdef01234567"
+SECRET_NAMES = (
+    "APPLE_DEVELOPER_ID_P12_BASE64",
+    "APPLE_DEVELOPER_ID_P12_PASSWORD",
+    "APPLE_NOTARY_KEY_P8_BASE64",
+    "APPLE_NOTARY_KEY_ID",
+    "APPLE_NOTARY_ISSUER_ID",
+)
+LIBFX_PUBLISH_STEP_NAME = "      - name: Publish the verified archive with npm trusted publishing\n"
+
+
+def insert_after_libfx_publish_step(workflow: str, step: str) -> str:
+    _, job_end = workflow_job_span(workflow, "publish")
+    before = workflow[:job_end]
+    if before and not before.endswith("\n"):
+        before += "\n"
+    return before + step + workflow[job_end:]
+
+
+GOOGLE_CLIENT_SECRET_ONLY = (
+    "    secrets:\n"
+    "      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}\n"
+)
+
+
+def local_uses_file(target: pathlib.Path) -> pathlib.Path:
+    return target if target.suffix in WORKFLOW_SUFFIXES else target / "action.yml"
+
+
+def assert_pgso_caller_passes_only_google_client_secret(test: unittest.TestCase, caller: str) -> None:
+    test.assertEqual(1, caller.count("secrets:"))
+    test.assertIn(GOOGLE_CLIENT_SECRET_ONLY, caller)
+    test.assertEqual(1, caller.count("${{ secrets."))
+    for secret_name in SECRET_NAMES:
+        test.assertNotIn(secret_name, caller)
+
+
+class MacosSigningScriptTests(unittest.TestCase):
+    def write_tool(self, root: pathlib.Path, name: str, body: str) -> pathlib.Path:
+        path = root / name
+        path.write_text(
+            "#!/usr/bin/env python3\n" + textwrap.dedent(body),
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+        return path
+
+    def make_tools(self, root: pathlib.Path) -> dict[str, pathlib.Path]:
+        tools = root / "tools"
+        tools.mkdir()
+
+        openssl = self.write_tool(
+            tools,
+            "openssl",
+            r'''
+import base64
+import os
+import pathlib
+import sys
+
+args = sys.argv[1:]
+if args[:2] == ["rand", "-hex"]:
+    print("temporary-keychain-password")
+    raise SystemExit(0)
+if args and args[0] == "base64":
+    output = pathlib.Path(args[args.index("-out") + 1])
+    output.write_bytes(base64.b64decode(sys.stdin.buffer.read()))
+    raise SystemExit(0)
+raise SystemExit(f"unexpected openssl arguments: {args}")
+''',
+        )
+        security = self.write_tool(
+            tools,
+            "security",
+            f'''
+import os
+import pathlib
+import sys
+
+args = sys.argv[1:]
+event_log = pathlib.Path(os.environ["FX_SIGNING_TEST_LOG"])
+with event_log.open("a") as log:
+    log.write("security " + " ".join(args) + "\\n")
+if args and args[0] == os.environ.get("FX_SIGNING_TEST_SECURITY_FAIL_COMMAND"):
+    print("injected security failure", file=sys.stderr)
+    raise SystemExit(1)
+if args and args[0] == "set-key-partition-list":
+    import_event = next(
+        line
+        for line in event_log.read_text(encoding="utf-8").splitlines()
+        if line.startswith("security import ")
+    )
+    partition_list = args[args.index("-S") + 1] if "-S" in args else ""
+    key_type = args[args.index("-t") + 1] if "-t" in args else ""
+    search_list_configured = any(
+        line.startswith("security list-keychains -d user -s ")
+        for line in event_log.read_text(encoding="utf-8").splitlines()
+    )
+    if (
+        "-s" in args
+        or partition_list != "apple-tool:,apple:"
+        or key_type != "private"
+        or "-l" in args
+        or not search_list_configured
+        or " -t cert " in f" {{import_event}} "
+    ):
+        print("error: The specified item could not be found in the keychain.", file=sys.stderr)
+        raise SystemExit(1)
+if args and args[0] == "find-identity":
+    print('  1) HASH "{SIGNING_IDENTITY}"')
+    print("     1 valid identities found")
+''',
+        )
+        codesign = self.write_tool(
+            tools,
+            "codesign",
+            f'''
+import os
+import pathlib
+import sys
+
+args = sys.argv[1:]
+with pathlib.Path(os.environ["FX_SIGNING_TEST_LOG"]).open("a") as log:
+    log.write("codesign " + " ".join(args) + "\\n")
+if os.environ.get("FX_SIGNING_TEST_CODESIGN_FAIL_STAGE") == "sign" and "--force" in args:
+    print("injected codesign failure", file=sys.stderr)
+    raise SystemExit(1)
+if "--force" in args:
+    binary = pathlib.Path(args[-1])
+    binary.write_bytes(binary.read_bytes() + b"signed\\n")
+if "--display" in args:
+    identifier = os.environ.get("FX_SIGNING_TEST_IDENTIFIER", "com.vercel.fx")
+    team_id = os.environ.get("FX_SIGNING_TEST_TEAM_ID", "JW6Y669B67")
+    print(f"Identifier={{identifier}}", file=sys.stderr)
+    print(f"TeamIdentifier={{team_id}}", file=sys.stderr)
+    print("CDHash={TEST_CDHASH}", file=sys.stderr)
+''',
+        )
+        ditto = self.write_tool(
+            tools,
+            "ditto",
+            r'''
+import os
+import pathlib
+import sys
+
+args = sys.argv[1:]
+with pathlib.Path(os.environ["FX_SIGNING_TEST_LOG"]).open("a") as log:
+    log.write("ditto " + " ".join(args) + "\n")
+pathlib.Path(args[-1]).write_bytes(b"notary archive")
+''',
+        )
+        xcrun = self.write_tool(
+            tools,
+            "xcrun",
+            f'''
+import json
+import os
+import pathlib
+import sys
+
+args = sys.argv[1:]
+with pathlib.Path(os.environ["FX_SIGNING_TEST_LOG"]).open("a") as log:
+    log.write("xcrun " + " ".join(args[:2]) + "\\n")
+if len(args) > 1 and args[1] == os.environ.get("FX_SIGNING_TEST_XCRUN_FAIL_COMMAND"):
+    print("injected xcrun failure", file=sys.stderr)
+    raise SystemExit(1)
+if args[:2] == ["lipo", "-archs"]:
+    print(os.environ.get("FX_SIGNING_TEST_ARCHS", "arm64"))
+elif args[:2] == ["notarytool", "submit"]:
+    status = os.environ.get("FX_SIGNING_TEST_SUBMISSION_STATUS", "Accepted")
+    print(json.dumps({{"id": "test-submission", "status": status}}))
+elif args[:2] == ["notarytool", "log"]:
+    issues = json.loads(os.environ.get("FX_SIGNING_TEST_NOTARY_ISSUES", "null"))
+    ticket_cdhash = os.environ.get("FX_SIGNING_TEST_TICKET_CDHASH", "{TEST_CDHASH}")
+    pathlib.Path(args[-1]).write_text(json.dumps({{
+        "status": "Accepted",
+        "statusSummary": "Ready for distribution",
+        "statusCode": 0,
+        "issues": issues,
+        "ticketContents": [{{"cdhash": ticket_cdhash, "arch": "arm64"}}],
+    }}))
+else:
+    raise SystemExit(f"unexpected xcrun arguments: {{args}}")
+''',
+        )
+        return {
+            "FX_SIGNING_OPENSSL_BIN": openssl,
+            "FX_SIGNING_SECURITY_BIN": security,
+            "FX_SIGNING_CODESIGN_BIN": codesign,
+            "FX_SIGNING_DITTO_BIN": ditto,
+            "FX_SIGNING_XCRUN_BIN": xcrun,
+        }
+
+    def run_script(
+        self,
+        root: pathlib.Path,
+        extra_env: dict[str, str] | None = None,
+        page_size: str | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], pathlib.Path, pathlib.Path, pathlib.Path]:
+        runner_temp = root / "runner-temp"
+        runner_temp.mkdir()
+        tool_paths = self.make_tools(root)
+        binary = root / "fx"
+        binary.write_bytes(b"unsigned\n")
+        binary.chmod(0o755)
+        event_log = root / "events.log"
+        env = os.environ.copy()
+        env.update(
+            {
+                "RUNNER_TEMP": str(runner_temp),
+                "FX_SIGNING_TEST_LOG": str(event_log),
+                "APPLE_DEVELOPER_ID_P12_BASE64": base64.b64encode(
+                    b"p12-private-material"
+                ).decode(),
+                "APPLE_DEVELOPER_ID_P12_PASSWORD": "p12-password",
+                "APPLE_NOTARY_KEY_P8_BASE64": base64.b64encode(
+                    b"p8-private-material"
+                ).decode(),
+                "APPLE_NOTARY_KEY_ID": "TESTKEY123",
+                "APPLE_NOTARY_ISSUER_ID": "00000000-0000-0000-0000-000000000000",
+            }
+        )
+        env.update({key: str(value) for key, value in tool_paths.items()})
+        if extra_env:
+            env.update(extra_env)
+        result = subprocess.run(
+            [str(SCRIPT_PATH), str(binary)]
+            + ([page_size] if page_size is not None else []),
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result, binary, runner_temp, event_log
+
+    def test_selects_native_defaults_and_preserves_explicit_page_sizes(self) -> None:
+        for arch, page_size, expected in (
+            ("arm64", None, "16384"),
+            ("x86_64", None, "4096"),
+            ("arm64 x86_64", None, "4096"),
+            ("x86_64 arm64", None, "4096"),
+            ("x86_64", "4096", "4096"),
+            ("arm64", "4096", "4096"),
+            ("arm64", "16384", "16384"),
+        ):
+            with self.subTest(arch=arch, page_size=page_size):
+                with tempfile.TemporaryDirectory(prefix="fx-signing-pages-") as tmp:
+                    result, _, runner_temp, event_log = self.run_script(
+                        pathlib.Path(tmp),
+                        {"FX_SIGNING_TEST_ARCHS": arch},
+                        page_size,
+                    )
+                    self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                    self.assertIn(f"--pagesize {expected} ", event_log.read_text())
+                    self.assertEqual([], list(runner_temp.iterdir()))
+
+    def test_rejects_unsupported_page_sizes_before_importing_credentials(self) -> None:
+        for arch, page_size in (
+            ("arm64", "8192"),
+            ("arm64", "0"),
+            ("arm64", ""),
+            ("arm64", "--force"),
+            ("x86_64", "16384"),
+            ("arm64 x86_64", "16384"),
+            ("x86_64 arm64", "16384"),
+            ("", "16384"),
+        ):
+            with self.subTest(arch=arch, page_size=page_size):
+                with tempfile.TemporaryDirectory(prefix="fx-signing-pages-") as tmp:
+                    result, binary, runner_temp, event_log = self.run_script(
+                        pathlib.Path(tmp),
+                        {"FX_SIGNING_TEST_ARCHS": arch},
+                        page_size,
+                    )
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertEqual(b"unsigned\n", binary.read_bytes())
+                    events = event_log.read_text() if event_log.exists() else ""
+                    self.assertNotIn("security import", events)
+                    self.assertEqual([], list(runner_temp.iterdir()))
+
+    def test_signs_notarizes_and_cleans_credentials_without_printing_secrets(
+        self,
+    ) -> None:
+        self.assertTrue(SCRIPT_PATH.is_file(), "macOS signing helper is missing")
+        with tempfile.TemporaryDirectory(prefix="fx-macos-signing-test-") as tmp:
+            root = pathlib.Path(tmp)
+            p12_secret = "p12-private-material"
+            p8_secret = "p8-private-material"
+            p12_password = "p12-password"
+            result, binary, runner_temp, event_log = self.run_script(root)
+
+            output = result.stdout + result.stderr
+            self.assertEqual(0, result.returncode, output)
+            self.assertEqual(b"unsigned\nsigned\n", binary.read_bytes())
+            self.assertIn("test-submission", output)
+            self.assertNotIn(p12_secret, output)
+            self.assertNotIn(p8_secret, output)
+            self.assertNotIn(p12_password, output)
+            self.assertEqual([], list(runner_temp.iterdir()))
+            events = event_log.read_text(encoding="utf-8")
+            self.assertIn("security import", events)
+            self.assertIn("security delete-keychain", events)
+            self.assertIn("codesign --force", events)
+            self.assertIn("--identifier com.vercel.fx", events)
+            self.assertIn("--options runtime", events)
+            self.assertIn("--timestamp", events)
+            self.assertIn("xcrun notarytool submit", events)
+            self.assertIn("xcrun notarytool log", events)
+
+    def test_imports_pkcs12_private_key_for_codesign_and_security(self) -> None:
+        self.assertTrue(SCRIPT_PATH.is_file(), "macOS signing helper is missing")
+        with tempfile.TemporaryDirectory(prefix="fx-macos-signing-test-") as tmp:
+            root = pathlib.Path(tmp)
+            result, _, _, event_log = self.run_script(root)
+
+            output = result.stdout + result.stderr
+            self.assertEqual(0, result.returncode, output)
+            import_event = next(
+                line
+                for line in event_log.read_text(encoding="utf-8").splitlines()
+                if line.startswith("security import ")
+            )
+            self.assertNotIn(" -t cert ", f" {import_event} ")
+            self.assertIn(" -f pkcs12 ", f" {import_event} ")
+            self.assertIn(" -T /usr/bin/codesign ", f" {import_event} ")
+            self.assertIn(" -T /usr/bin/security ", f" {import_event} ")
+            partition_event = next(
+                line
+                for line in event_log.read_text(encoding="utf-8").splitlines()
+                if line.startswith("security set-key-partition-list ")
+            )
+            partition_args = partition_event.split()[2:]
+            self.assertEqual(
+                "apple-tool:,apple:",
+                partition_args[partition_args.index("-S") + 1],
+            )
+            self.assertEqual(
+                "private",
+                partition_args[partition_args.index("-t") + 1],
+            )
+            self.assertNotIn("-l", partition_args)
+            self.assertNotIn("-s", partition_args)
+            self.assertNotIn("codesign:", partition_args)
+            events = event_log.read_text(encoding="utf-8").splitlines()
+            search_index = next(
+                index
+                for index, line in enumerate(events)
+                if line.startswith("security list-keychains -d user -s ")
+            )
+            partition_index = events.index(partition_event)
+            self.assertLess(search_index, partition_index)
+
+    def test_reports_failing_signing_stage_without_printing_secrets(self) -> None:
+        self.assertTrue(SCRIPT_PATH.is_file(), "macOS signing helper is missing")
+        cases = (
+            (
+                {"FX_SIGNING_TEST_XCRUN_FAIL_COMMAND": "-archs"},
+                "architecture inspection",
+            ),
+            (
+                {"FX_SIGNING_TEST_SECURITY_FAIL_COMMAND": "import"},
+                "PKCS#12 import",
+            ),
+            (
+                {"FX_SIGNING_TEST_SECURITY_FAIL_COMMAND": "list-keychains"},
+                "keychain search configuration",
+            ),
+            (
+                {"FX_SIGNING_TEST_SECURITY_FAIL_COMMAND": "set-key-partition-list"},
+                "private-key ACL configuration",
+            ),
+            (
+                {"FX_SIGNING_TEST_SECURITY_FAIL_COMMAND": "find-identity"},
+                "signing identity lookup",
+            ),
+            (
+                {"FX_SIGNING_TEST_CODESIGN_FAIL_STAGE": "sign"},
+                "code signing",
+            ),
+            (
+                {"FX_SIGNING_TEST_XCRUN_FAIL_COMMAND": "submit"},
+                "notarization submission",
+            ),
+        )
+        for extra_env, stage in cases:
+            with self.subTest(stage=stage):
+                with tempfile.TemporaryDirectory(
+                    prefix="fx-macos-signing-test-"
+                ) as tmp:
+                    root = pathlib.Path(tmp)
+                    result, _, _, _ = self.run_script(root, extra_env)
+
+                    output = result.stdout + result.stderr
+                    self.assertNotEqual(0, result.returncode, output)
+                    self.assertIn(f"Apple signing failed during {stage}", output)
+                    self.assertNotIn("p12-password", output)
+                    self.assertNotIn("p8-private-material", output)
+
+    def test_rejects_notarization_log_issues_and_cleans_credentials(self) -> None:
+        self.assertTrue(SCRIPT_PATH.is_file(), "macOS signing helper is missing")
+        with tempfile.TemporaryDirectory(prefix="fx-macos-signing-test-") as tmp:
+            root = pathlib.Path(tmp)
+            issues = json.dumps(
+                [
+                    {
+                        "severity": "warning",
+                        "message": "unexpected notarization warning",
+                    }
+                ]
+            )
+
+            result, _, runner_temp, event_log = self.run_script(
+                root,
+                {"FX_SIGNING_TEST_NOTARY_ISSUES": issues},
+            )
+
+            output = result.stdout + result.stderr
+            self.assertNotEqual(0, result.returncode, output)
+            self.assertIn("notarization log contains issues", output)
+            self.assertEqual([], list(runner_temp.iterdir()))
+            self.assertIn(
+                "security delete-keychain",
+                event_log.read_text(encoding="utf-8"),
+            )
+
+    def test_rejects_empty_secret_without_echoing_credential_material(self) -> None:
+        self.assertTrue(SCRIPT_PATH.is_file(), "macOS signing helper is missing")
+        with tempfile.TemporaryDirectory(prefix="fx-macos-signing-test-") as tmp:
+            root = pathlib.Path(tmp)
+
+            result, _, runner_temp, _ = self.run_script(
+                root,
+                {"APPLE_DEVELOPER_ID_P12_BASE64": ""},
+            )
+
+            output = result.stdout + result.stderr
+            self.assertNotEqual(0, result.returncode, output)
+            self.assertIn(
+                "Missing required environment variable: "
+                "APPLE_DEVELOPER_ID_P12_BASE64",
+                output,
+            )
+            self.assertNotIn("p12-password", output)
+            self.assertNotIn("p8-private-material", output)
+            self.assertEqual([], list(runner_temp.iterdir()))
+
+    def test_rejects_a_signature_from_the_wrong_apple_team(self) -> None:
+        self.assertTrue(SCRIPT_PATH.is_file(), "macOS signing helper is missing")
+        with tempfile.TemporaryDirectory(prefix="fx-macos-signing-test-") as tmp:
+            root = pathlib.Path(tmp)
+
+            result, _, runner_temp, _ = self.run_script(
+                root,
+                {"FX_SIGNING_TEST_TEAM_ID": "WRONGTEAM1"},
+            )
+
+            output = result.stdout + result.stderr
+            self.assertNotEqual(0, result.returncode, output)
+            self.assertIn("wrong team identifier", output)
+            self.assertEqual([], list(runner_temp.iterdir()))
+
+    def test_rejects_a_signature_with_the_wrong_identifier(self) -> None:
+        self.assertTrue(SCRIPT_PATH.is_file(), "macOS signing helper is missing")
+        with tempfile.TemporaryDirectory(prefix="fx-macos-signing-test-") as tmp:
+            root = pathlib.Path(tmp)
+
+            result, _, runner_temp, _ = self.run_script(
+                root,
+                {"FX_SIGNING_TEST_IDENTIFIER": "com.example.fx"},
+            )
+
+            output = result.stdout + result.stderr
+            self.assertNotEqual(0, result.returncode, output)
+            self.assertIn("wrong signing identifier", output)
+            self.assertEqual([], list(runner_temp.iterdir()))
+
+    def test_rejects_a_notarization_ticket_for_another_binary(self) -> None:
+        self.assertTrue(SCRIPT_PATH.is_file(), "macOS signing helper is missing")
+        with tempfile.TemporaryDirectory(prefix="fx-macos-signing-test-") as tmp:
+            root = pathlib.Path(tmp)
+
+            result, _, runner_temp, _ = self.run_script(
+                root,
+                {
+                    "FX_SIGNING_TEST_TICKET_CDHASH":
+                        "ffffffffffffffffffffffffffffffffffffffff"
+                },
+            )
+
+            output = result.stdout + result.stderr
+            self.assertNotEqual(0, result.returncode, output)
+            self.assertIn("ticket does not match", output)
+            self.assertEqual([], list(runner_temp.iterdir()))
+
+    def test_rejects_a_failed_notarization_submission(self) -> None:
+        self.assertTrue(SCRIPT_PATH.is_file(), "macOS signing helper is missing")
+        with tempfile.TemporaryDirectory(prefix="fx-macos-signing-test-") as tmp:
+            root = pathlib.Path(tmp)
+
+            result, _, runner_temp, event_log = self.run_script(
+                root,
+                {"FX_SIGNING_TEST_SUBMISSION_STATUS": "Invalid"},
+            )
+
+            output = result.stdout + result.stderr
+            self.assertNotEqual(0, result.returncode, output)
+            self.assertIn("notarization failed with status: Invalid", output)
+            self.assertNotIn(
+                "xcrun notarytool log",
+                event_log.read_text(encoding="utf-8"),
+            )
+            self.assertEqual([], list(runner_temp.iterdir()))
+
+
+class MacosSigningWorkflowTests(unittest.TestCase):
+    def test_validation_builds_existing_versions_without_publishing(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        check_job = workflow_job(release, "check-version")
+        check_step = workflow_step(check_job, "      - name: Check if release needed\n")
+        check_script = textwrap.dedent(check_step.split("        run: |\n", 1)[1])
+        for event, validate, tag_exists, previous, expected_needed, expected_publish in (
+            ("workflow_dispatch", "true", True, "0.0.8", "true", "false"),
+            ("workflow_dispatch", "true", False, "0.0.8", "true", "false"),
+            ("push", "false", True, "0.0.7", "false", "false"),
+            ("push", "false", False, "0.0.7", "true", "true"),
+            ("push", "false", False, "0.0.8", "false", "false"),
+            ("push", "false", False, None, "true", "true"),
+            ("workflow_dispatch", "false", False, "0.0.8", "true", "true"),
+        ):
+            with self.subTest(event=event, validate=validate, tag_exists=tag_exists, previous=previous):
+                with tempfile.TemporaryDirectory(prefix="fx-release-check-") as tmp:
+                    root = pathlib.Path(tmp)
+                    (root / "src").mkdir()
+                    (root / "src/main.zig").write_text(
+                        'pub const version = "0.0.8";\n'
+                    )
+                    shown = (
+                        f"printf 'pub const version = \"{previous}\";\\n'"
+                        if previous is not None
+                        else "exit 128"
+                    )
+                    git = root / "git"
+                    git.write_text(
+                        "#!/bin/sh\n"
+                        'case "$1" in\n'
+                        f"  rev-parse) exit {0 if tag_exists else 1} ;;\n"
+                        f"  show) {shown} ;;\n"
+                        "esac\n"
+                    )
+                    git.chmod(0o755)
+                    output = root / "outputs"
+                    env = dict(
+                        os.environ,
+                        PATH=f"{root}:{os.environ['PATH']}",
+                        GITHUB_OUTPUT=str(output),
+                        VALIDATE_ONLY=validate,
+                        EVENT_NAME=event,
+                        BEFORE_SHA="before",
+                    )
+                    result = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", check_script],
+                        cwd=root, env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertIn(f"needed={expected_needed}\n", output.read_text())
+                    self.assertIn(f"publish={expected_publish}\n", output.read_text())
+                    self.assertIn("version=v0.0.8\n", output.read_text())
+
+    def test_validation_keeps_both_arm64_signatures(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        step = workflow_step(release, "      - name: Sign and notarize stable release candidate\n")
+        run = step.split("        run: ", 1)[1]
+        script = textwrap.dedent(run[2:]) if run.startswith("|\n") else run.strip()
+        for validate in ("true", "false"):
+            with self.subTest(validate=validate):
+                with tempfile.TemporaryDirectory(prefix="fx-signing-route-") as tmp:
+                    root = pathlib.Path(tmp)
+                    (root / "scripts").mkdir()
+                    signer = root / "scripts/sign-and-notarize-macos.sh"
+                    signer.write_text(
+                        "#!/bin/sh\nprintf '%s' \"${2-default}\" >> \"$1\"\n"
+                    )
+                    signer.chmod(0o755)
+                    candidate = root / "fx-pgso-aggregate/candidate/fx"
+                    candidate.parent.mkdir(parents=True)
+                    candidate.write_bytes(b"native:")
+                    result = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", script],
+                        cwd=root,
+                        env=dict(
+                            os.environ, RUNNER_TEMP=str(root), VALIDATE_ONLY=validate,
+                        ),
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    control = root / "fx-signing-control/fx"
+                    if validate == "true":
+                        self.assertEqual(b"native:16384", candidate.read_bytes())
+                        self.assertEqual(b"native:4096", control.read_bytes())
+                    else:
+                        self.assertEqual(b"native:default", candidate.read_bytes())
+                        self.assertFalse(control.exists())
+
+    def test_every_privileged_publish_job_uses_an_environment_gate(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        publish_libfx = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+
+        release_job = workflow_job(release, "release")
+        npm_publish_job = workflow_job(publish_libfx, "publish")
+
+        self.assertTrue(has_line(release_job, "environment: release"))
+        self.assertIn(
+            "environment: ${{ github.event_name == 'workflow_run' && "
+            "needs.metadata.outputs.channel == 'dev' && 'npm-dev' || 'npm' }}",
+            npm_publish_job,
+        )
+        self.assertIn(
+            'if [ "$CHANNEL" != stable ] && [ "$NPM_TAG" != dev ]; then',
+            npm_publish_job,
+        )
+
+    def test_workflow_step_ends_at_the_next_step_or_job(self) -> None:
+        workflow = (
+            "jobs:\n"
+            "  one:\n"
+            "    steps:\n"
+            "      - name: First\n"
+            "        run: echo one\n"
+            "      - run: echo unnamed\n"
+            "      - name: Second\n"
+            "        run: echo two\n"
+            "      -\n"
+            "        run: echo bare\n"
+            "      - name: Empty\n"
+            "      - name: Third\n"
+            "        run: echo three\n"
+            "  two:\n"
+            "    steps:\n"
+            "      - name: Empty last\n"
+            "  three:\n"
+            "    steps:\n"
+            "      - name: Before a header with a trailing space\n"
+            "        run: echo spaced\n"
+            "  four: \n"
+            "    steps:\n"
+            "      - name: Before a header with a comment\n"
+            "        run: echo commented\n"
+            "  five:  # the last job\n"
+            "    steps:\n"
+            "      - name: Last\n"
+            "        run: echo last\n"
+            "env:\n"
+            "  GLOBAL: value\n"
+        )
+        for name, expected in (
+            ("First", "        run: echo one\n"),
+            ("Second", "        run: echo two\n"),
+            ("Empty", ""),
+            ("Third", "        run: echo three\n"),
+            ("Empty last", ""),
+            ("Before a header with a trailing space", "        run: echo spaced\n"),
+            ("Before a header with a comment", "        run: echo commented\n"),
+            ("Last", "        run: echo last\n"),
+        ):
+            with self.subTest(step=name):
+                self.assertEqual(expected, workflow_step(workflow, f"      - name: {name}\n"))
+
+    def test_workflow_job_ends_at_the_next_job_header_or_top_level_key(self) -> None:
+        workflow = (
+            "jobs:\n"
+            "  one:\n"
+            "    runs-on: ubuntu-latest\n"
+            "  two: \n"
+            "    runs-on: macos-latest\n"
+            "  three:  # the last job\n"
+            "    runs-on: windows-latest\n"
+            "env:\n"
+            "  GLOBAL: value\n"
+        )
+        for name, expected in (
+            ("one", "    runs-on: ubuntu-latest\n"),
+            ("two", "    runs-on: macos-latest\n"),
+            ("three", "    runs-on: windows-latest\n"),
+        ):
+            with self.subTest(job=name):
+                self.assertEqual(expected, workflow_job(workflow, name))
+        with self.subTest(job="no jobs: block"):
+            with self.assertRaises(AssertionError):
+                workflow_job("on:\n  one:\n    types: [published]\n", "one")
+        with self.subTest(job="missing"):
+            with self.assertRaises(AssertionError):
+                workflow_job(workflow, "four")
+        with self.subTest(job="a key under env:, not a job"):
+            with self.assertRaises(AssertionError):
+                workflow_job(workflow, "GLOBAL")
+
+    def test_workflow_job_reads_only_job_headers_inside_jobs(self) -> None:
+        for name, workflow, expected in (
+            ("an empty job", "jobs:\n  one:\n  two:\n    runs-on: b\n", ""),
+            ("an empty last job with no final newline", "jobs:\n  zero:\n    runs-on: a\n  one:", ""),
+            (
+                "the same name under on: before jobs:",
+                "on:\n  one:\n    types: [published]\njobs:\n  one:\n    runs-on: real\n",
+                "    runs-on: real\n",
+            ),
+            (
+                "the same name under env: before jobs:",
+                "env:\n  one: true\njobs:\n  one:\n    runs-on: real\n",
+                "    runs-on: real\n",
+            ),
+            (
+                "a key with no space after its colon",
+                "jobs:\n  one:not_a_header\n    runs-on: fake\n  one:\n    runs-on: real\n",
+                "    runs-on: real\n",
+            ),
+            ("a jobs: line with a comment", "jobs:  # all jobs\n  one:\n    runs-on: real\n", "    runs-on: real\n"),
+        ):
+            with self.subTest(workflow=name):
+                self.assertEqual(expected, workflow_job(workflow, "one"))
+
+    def test_insert_after_libfx_publish_step_works_when_publish_is_the_last_job(self) -> None:
+        job = "jobs:\n  publish:\n    steps:\n      - name: Publish\n        run: echo publish"
+        step = "      - run: echo done\n"
+        for name, workflow, expected in (
+            ("ends with a newline", job + "\n", job + "\n" + step),
+            ("ends without a newline", job, job + "\n" + step),
+            ("a top-level key follows", job + "\nenv:\n  GLOBAL: value\n", job + "\n" + step + "env:\n  GLOBAL: value\n"),
+            ("a job header with a trailing space follows", job + "\n  later: \n", job + "\n" + step + "  later: \n"),
+            (
+                "the publish header has a trailing space",
+                job.replace("  publish:\n", "  publish: \n") + "\n",
+                job.replace("  publish:\n", "  publish: \n") + "\n" + step,
+            ),
+            (
+                "the publish header has a comment",
+                job.replace("  publish:\n", "  publish:  # npm\n") + "\n",
+                job.replace("  publish:\n", "  publish:  # npm\n") + "\n" + step,
+            ),
+        ):
+            with self.subTest(workflow=name):
+                self.assertEqual(expected, insert_after_libfx_publish_step(workflow, step))
+
+    def test_libfx_publish_guard_lets_only_stable_publish_a_tag_other_than_dev(
+        self,
+    ) -> None:
+        self.assert_libfx_publish_step_is_guarded(
+            PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        )
+
+    def test_libfx_publish_step_check_ignores_a_trailing_unnamed_step(self) -> None:
+        workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        trailing_step = "      - run: echo done\n        env:\n          EXTRA: value\n"
+
+        self.assert_libfx_publish_step_is_guarded(
+            insert_after_libfx_publish_step(workflow, trailing_step)
+        )
+
+    def test_libfx_publish_step_check_rejects_env_moved_into_a_trailing_unnamed_step(
+        self,
+    ) -> None:
+        workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        step_start = workflow.index(LIBFX_PUBLISH_STEP_NAME)
+        env_start = workflow.index("        env:\n", step_start)
+        env_end = workflow.index("        run: |\n", env_start)
+        env_block = workflow[env_start:env_end]
+        without_env = workflow[:env_start] + workflow[env_end:]
+
+        with self.assertRaises(AssertionError):
+            self.assert_libfx_publish_step_is_guarded(
+                insert_after_libfx_publish_step(without_env, "      - run: echo done\n" + env_block)
+            )
+
+    def assert_libfx_publish_step_is_guarded(self, publish_libfx: str) -> None:
+        publish_job = workflow_job(publish_libfx, "publish")
+        publish_step = workflow_step(publish_job, LIBFX_PUBLISH_STEP_NAME)
+        _, step_script = publish_step.split("        run: |\n", 1)
+
+        step_lines = publish_step.splitlines()
+        key_pattern = re.compile(r"""^( *)(["']?)([A-Za-z_][A-Za-z0-9_]*)\2\s*:\s*(.*?)\s*$""")
+        step_keys = [
+            (i, match.group(3), match.group(4))
+            for i, match in enumerate(map(key_pattern.match, step_lines))
+            if match and len(match.group(1)) == 8
+        ]
+        env_entries = [(i, rest) for i, key, rest in step_keys if key == "env"]
+        self.assertEqual(1, len(env_entries), step_keys)
+        env_start, env_rest = env_entries[0]
+        self.assertTrue(
+            env_rest == "" or env_rest.startswith("#"),
+            f"the publish step's env: line is not a plain mapping: {env_rest!r}",
+        )
+        env_block = []
+        for line in step_lines[env_start + 1 :]:
+            if not line.strip() or line.strip().startswith("#"):
+                continue
+            if len(line) - len(line.lstrip()) <= 8:
+                break
+            env_block.append(line)
+        env_keys = []
+        for line in env_block:
+            match = key_pattern.match(line)
+            self.assertTrue(
+                match and len(match.group(1)) == 10,
+                f"the publish step's env block has a line that is not one plain key: {line!r}",
+            )
+            env_keys.append((match.group(3), match.group(4)))
+        for name, value in (
+            ("NPM_TAG", "${{ needs.metadata.outputs.npm_tag }}"),
+            ("CHANNEL", "${{ needs.metadata.outputs.channel }}"),
+        ):
+            with self.subTest(env=name):
+                self.assertEqual([value], [v for key, v in env_keys if key == name], env_keys)
+
+        script_lines = [line.strip() for line in step_script.splitlines()]
+        self.assertEqual("set -euo pipefail", script_lines[0])
+        self.assertTrue(
+            script_lines[1].startswith('if [ "$CHANNEL" != stable ]'),
+            f"the dev-tag guard is not the first command of the publish step: {script_lines[1]!r}",
+        )
+        guard_start = 1
+        guard_end = script_lines.index("fi", guard_start) + 1
+        guard = "\n".join(script_lines[guard_start:guard_end]) + "\n"
+
+        cases = [
+            ("stable", "latest", 0),
+            ("stable", "dev", 0),
+            ("dev", "dev", 0),
+            ("dev", "latest", 1),
+            ("dev", "", 1),
+            ("", "latest", 1),
+            ("", "dev", 0),
+        ]
+        for channel, npm_tag, want in cases:
+            with self.subTest(channel=channel, npm_tag=npm_tag):
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + guard],
+                    env={"PATH": os.environ["PATH"], "CHANNEL": channel, "NPM_TAG": npm_tag},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(want, result.returncode, result.stdout + result.stderr)
+
+    def test_stable_release_is_the_only_workflow_with_signing_secrets(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        pgso = PGSO_WORKFLOW_PATH.read_text(encoding="utf-8")
+        pgso_linux = PGSO_LINUX_WORKFLOW_PATH.read_text(
+            encoding="utf-8"
+        ) + PGSO_LINUX_X86_64_WORKFLOW_PATH.read_text(encoding="utf-8")
+        dev_release = DEV_RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+
+        self.assertIn("build-macos-x86_64:", release)
+        self.assertIn("runs-on: macos-15-intel", release)
+        self.assertIn("sign-macos-arm64:", release)
+        self.assertEqual(2, release.count("environment: apple-signing"))
+        self.assertIn("scripts/sign-and-notarize-macos.sh zig-out/bin/fx", release)
+        self.assertNotIn("sign-stable-release:", pgso)
+        self.assertNotIn("package_release", pgso)
+        self.assertNotIn("environment: apple-signing", pgso)
+        self.assertIn(
+            "scripts/sign-and-notarize-macos.sh "
+            '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"',
+            release,
+        )
+        arm64_caller = workflow_job(release, "build-macos-arm64")
+        assert_pgso_caller_passes_only_google_client_secret(self, arm64_caller)
+        self.assertNotIn("package_release", arm64_caller)
+        sign_release = workflow_job(release, "sign-macos-arm64")
+        self.assertTrue(has_line(sign_release, "needs: [check-version, build-macos-arm64]"))
+        self.assertTrue(has_line(sign_release, "environment: apple-signing"))
+        self.assertIn(
+            "needs: [check-version, package-linux, build-macos-x86_64, sign-macos-arm64]",
+            release,
+        )
+        workflow_call = pgso.split("  workflow_dispatch:\n", 1)[0]
+        aggregate = workflow_job(pgso, "aggregate")
+        self.assertIn(
+            "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+            sign_release,
+        )
+        self.assertIn(
+            "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+            sign_release,
+        )
+        self.assertIn(
+            "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+            sign_release,
+        )
+        report_position = sign_release.index("python3 -m scripts.pgso report")
+        signing_position = sign_release.index("scripts/sign-and-notarize-macos.sh")
+        package_position = sign_release.index("tar -czf")
+        self.assertLess(report_position, signing_position)
+        self.assertLess(signing_position, package_position)
+        for secret_name in SECRET_NAMES:
+            secret_reference = f"${{{{ secrets.{secret_name} }}}}"
+            self.assertIn(secret_reference, release)
+            self.assertIn(secret_reference, sign_release)
+            self.assertNotIn(secret_name, workflow_call)
+            self.assertNotIn(secret_name, aggregate)
+            self.assertNotIn(secret_name, pgso)
+            self.assertNotIn(secret_name, pgso_linux)
+            self.assertNotIn(secret_name, dev_release)
+        self.assertNotIn("sign-and-notarize-macos", pgso)
+        self.assertNotIn("sign-and-notarize-macos", dev_release)
+
+    def test_a_local_uses_reads_a_yml_or_yaml_workflow_or_an_action_folder(self) -> None:
+        workflows = REPO_ROOT / ".github" / "workflows"
+        for name in ("pgso.yml", "pgso.yaml"):
+            with self.subTest(name):
+                self.assertEqual(workflows / name, local_uses_file(workflows / name))
+        action = REPO_ROOT / ".github" / "actions" / "setup-pgso"
+        self.assertEqual(action / "action.yml", local_uses_file(action))
+
+    def test_pgso_release_chain_pins_every_external_action(self) -> None:
+        mutable_references: list[str] = []
+        pending = [RELEASE_WORKFLOW_PATH]
+        checked: set[pathlib.Path] = set()
+        while pending:
+            path = pending.pop()
+            if path in checked:
+                continue
+            checked.add(path)
+            for line_number, line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(),
+                start=1,
+            ):
+                local = re.search(r"uses:\s+\./(\S+)", line)
+                if local:
+                    target = REPO_ROOT / local.group(1)
+                    pending.append(local_uses_file(target))
+                    continue
+                match = re.search(r"uses:\s+([^\s@]+)@([^\s#]+)", line)
+                if match and not re.fullmatch(r"[0-9a-f]{40}", match.group(2)):
+                    mutable_references.append(
+                        f"{path.relative_to(REPO_ROOT)}:{line_number}: {line.strip()}"
+                    )
+
+        for path in (
+            PGSO_WORKFLOW_PATH,
+            PGSO_LINUX_WORKFLOW_PATH,
+            PGSO_LINUX_X86_64_WORKFLOW_PATH,
+            PGSO_SETUP_ACTION_PATH,
+        ):
+            self.assertIn(path, checked)
+        self.assertEqual([], mutable_references)
+
+
+class LinuxReleaseWorkflowTests(unittest.TestCase):
+    def release_job(self, name: str) -> str:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        return workflow_job(release, name)
+
+    def test_release_ships_the_qualified_pgso_candidate_for_each_linux_target(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("\n  build-linux:\n", release)
+        self.assertNotIn("zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }}", release)
+
+        for job, workflow_path in (
+            ("build-linux-aarch64", PGSO_LINUX_WORKFLOW_PATH),
+            ("build-linux-x86_64", PGSO_LINUX_X86_64_WORKFLOW_PATH),
+        ):
+            with self.subTest(job=job):
+                caller = self.release_job(job)
+                self.assertIn(f"uses: ./.github/workflows/{workflow_path.name}", caller)
+                self.assertIn("evidence-retention-days: 90", caller)
+                assert_pgso_caller_passes_only_google_client_secret(self, caller)
+                workflow = workflow_path.read_text(encoding="utf-8")
+                triggers = top_level_block(workflow, "on")
+                self.assertIn("  workflow_call:\n", triggers)
+                self.assertIn("value: ${{ jobs.aggregate.outputs.artifact-id }}", triggers)
+                self.assertIn("artifact-id: ${{ steps.upload.outputs.artifact-id }}", workflow)
+                self.assertIn(
+                    "retention-days: ${{ inputs.evidence-retention-days || 14 }}", workflow
+                )
+
+        package = self.release_job("package-linux")
+        self.assertIn("needs: [check-version, build-linux-aarch64, build-linux-x86_64]", package)
+        self.assertIn("runs-on: ${{ matrix.runner }}", package)
+        for name, runner, arch, build in (
+            ("linux-aarch64", "ubuntu-24.04-arm", "aarch64", "build-linux-aarch64"),
+            ("linux-x86_64", "ubuntu-24.04", "x86_64", "build-linux-x86_64"),
+        ):
+            with self.subTest(name=name):
+                self.assertIn(
+                    f"          - name: {name}\n"
+                    f"            runner: {runner}\n"
+                    f"            arch: {arch}\n"
+                    f"            artifact-id: ${{{{ needs.{build}.outputs.artifact-id }}}}\n",
+                    package,
+                )
+        self.assertIn('test "$(uname -m)" = "$ARCH"', package)
+        self.assertIn("artifact-ids: ${{ matrix.artifact-id }}", package)
+        self.assertNotIn("environment:", package)
+        report = package.index("python3 -m scripts.pgso report")
+        digest = package.index("- name: Confirm the candidate is the qualified binary")
+        smoke = package.index('candidate/fx" --version')
+        archive = package.index("tar -czf")
+        self.assertLess(report, digest)
+        self.assertLess(digest, smoke)
+        self.assertLess(smoke, archive)
+        self.assertIn("ARCHIVE: fx-${{ matrix.name }}.tar.gz", package)
+        self.assertIn("          name: fx-${{ matrix.name }}\n", package)
+
+    def test_the_evidence_artifact_keeps_the_candidate_at_its_root(self) -> None:
+        for workflow_path in (PGSO_LINUX_WORKFLOW_PATH, PGSO_LINUX_X86_64_WORKFLOW_PATH):
+            with self.subTest(workflow=workflow_path.name):
+                workflow = workflow_path.read_text(encoding="utf-8")
+                aggregate = workflow_job(workflow, "aggregate")
+                self.assertIn('--output-dir "$RUNNER_TEMP/fx-pgso-aggregate"', aggregate)
+                evidence = workflow_step(aggregate, "      - name: Upload evidence\n")
+                self.assertIn("        id: upload\n", evidence)
+                self.assertIn("          path: ${{ runner.temp }}/fx-pgso-aggregate\n", evidence)
+                logs = workflow_step(workflow, "      - name: Upload unit test logs\n")
+                self.assertTrue(has_line(logs, "if: always()"))
+                self.assertIn("path: ${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
+                self.assertNotIn("id: upload", logs)
+                self.assertIn("needs: [unit-tests, candidate, behavior, startup, heavy]", aggregate)
+
+    def test_release_rejects_a_candidate_that_is_not_the_qualified_binary(self) -> None:
+        package = self.release_job("package-linux")
+        step = workflow_step(package, "      - name: Confirm the candidate is the qualified binary\n")
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        qualified = hashlib.sha256(b"qualified").hexdigest()
+        for shipped, expected_exit in ((b"qualified", 0), (b"rebuilt", 1)):
+            with self.subTest(shipped=shipped):
+                with tempfile.TemporaryDirectory(prefix="fx-linux-release-") as tmp:
+                    root = pathlib.Path(tmp)
+                    candidate = root / "fx-pgso/candidate/fx"
+                    candidate.parent.mkdir(parents=True)
+                    candidate.write_bytes(shipped)
+                    (root / "fx-pgso/manifest.json").write_text(
+                        json.dumps(
+                            {"evidence": {"artifacts": {"candidate": {"sha256": qualified}}}}
+                        ),
+                        encoding="utf-8",
+                    )
+                    result = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", script],
+                        cwd=root,
+                        env=dict(os.environ, RUNNER_TEMP=str(root)),
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(expected_exit, result.returncode, result.stderr)
+                    if expected_exit:
+                        self.assertIn("is not the qualified", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

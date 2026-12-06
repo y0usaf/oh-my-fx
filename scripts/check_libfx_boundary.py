@@ -1,0 +1,131 @@
+"""Fail CI when libfx's import closure reaches the terminal app.
+
+libfx builds fx-core.wasm and the Node addon from src/wasm_core_main.zig and
+src/napi_core_main.zig. Neither may import src/ui/, which draws fx's terminal
+screen, or src/core/app/, which runs the terminal app, even through other
+files: libfx has no terminal, and a host draws its own screen.
+
+The check follows every @import of a .zig path from those two files, the way
+Zig reads the source: it finds them with the reader every repository script
+uses (scripts/zig_imports.py), so an @import inside a comment or a string never
+counts, and one in a test block, in a comptime branch, or with string escapes
+in its path does. Like Zig, it follows a path from the folder of the file as it
+was imported, even when that file is a link, and a file counts as banned when
+that path or the file it really is lies in a banned folder.
+
+It prints each import that crosses into a banned folder, with the chain of
+imports that reaches it from an entry point. A file it cannot follow, such as
+one outside the repository or one that is not UTF-8, fails the check with the
+reason.
+
+Run from the repository root: python3 -m scripts.check_libfx_boundary
+"""
+
+from __future__ import annotations
+
+import argparse
+import posixpath
+import sys
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+
+from scripts.zig_imports import display, import_paths
+
+ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
+BANNED = ("src/ui/", "src/core/app/")
+
+
+@dataclass(frozen=True)
+class Crossing:
+
+    source: str
+    line: int
+    target: str
+    chain: tuple[str, ...]
+    links_to: str | None = None
+
+
+class CheckError(Exception):
+    pass
+
+
+def read_source(repo: Path, source: str) -> str:
+    try:
+        with open(repo / source, encoding="utf-8", newline="") as file:
+            return file.read()
+    except UnicodeDecodeError:
+        raise CheckError(f"{source} is not UTF-8") from None
+    except OSError as error:
+        raise CheckError(f"{source} cannot be read: {error.strerror}") from None
+
+
+def real_path(root: Path, path: str) -> str | None:
+    real = (root / path).resolve()
+    return real.relative_to(root).as_posix() if real.is_relative_to(root) else None
+
+
+def imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
+    found = []
+    for line, name in import_paths(read_source(repo, source)):
+        if not name.endswith(".zig"):
+            continue
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(source), name))
+        if posixpath.isabs(target) or target == ".." or target.startswith("../"):
+            raise CheckError(f"{source}:{line} imports {name}, which is outside the repository")
+        if (repo / target).is_file():
+            found.append((line, target))
+    return found
+
+
+def crossings(repo: Path, roots: tuple[str, ...] = ROOTS, banned: tuple[str, ...] = BANNED) -> list[Crossing]:
+    parent: dict[str, str | None] = {root: None for root in roots}
+    queue = deque(roots)
+    found = []
+    resolved = repo.resolve()
+    while queue:
+        source = queue.popleft()
+        for line, target in imports_of(repo, source):
+            real = real_path(resolved, target)
+            if target.startswith(banned) or (real is not None and real.startswith(banned)):
+                links_to = real if real != target else None
+                found.append(Crossing(source, line, target, chain_to(parent, source), links_to))
+            elif target not in parent:
+                parent[target] = source
+                queue.append(target)
+    return found
+
+
+def chain_to(parent: dict[str, str | None], path: str) -> tuple[str, ...]:
+    chain = []
+    step: str | None = path
+    while step is not None:
+        chain.append(step)
+        step = parent[step]
+    return tuple(reversed(chain))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--repo", type=Path, default=Path("."), help="repository root (default: .)")
+    args = parser.parse_args(argv)
+    try:
+        found = crossings(args.repo)
+    except CheckError as error:
+        print(f"libfx boundary check: {display(str(error))}", file=sys.stderr)
+        return 1
+    if not found:
+        return 0
+    print(
+        f"libfx ({', '.join(ROOTS)}) may not import {' or '.join(BANNED)}, even through other files:",
+        file=sys.stderr,
+    )
+    for crossing in found:
+        link = f", a link to {display(crossing.links_to)}" if crossing.links_to else ""
+        print(f"  {display(crossing.source)}:{crossing.line} imports {display(crossing.target)}{link}", file=sys.stderr)
+        print(f"    reached by {' -> '.join(display(step) for step in crossing.chain)}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

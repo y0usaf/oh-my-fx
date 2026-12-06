@@ -1,0 +1,100 @@
+import type { FxEngine, FxEngineOptions, FxTerminal, FxTerminalOptions, FxWasmSource } from "./libfx.cjs";
+
+export {
+  createMemoryPersistence,
+  encodeXtermKeyEvent,
+  FxFencedError,
+  FxJournalVersionError,
+  fxSdkApiVersion,
+  listModels,
+  supportsJspi,
+  xtermAdapter,
+} from "./libfx.cjs";
+
+export type {
+  FxApiKeyCredentials,
+  FxBytes,
+  FxCheckpointMeta,
+  FxCodexProvider,
+  FxCustomProvider,
+  FxCustomProviderDefinition,
+  FxCustomProviderModel,
+  FxEffort,
+  FxEngine,
+  FxEngineEvent,
+  FxEngineOptions,
+  FxEnginePromptOptions,
+  FxEngineStorage,
+  FxEngineTurn,
+  FxEngineTurnResult,
+  FxErrorSummary,
+  FxFetch,
+  FxFollowUp,
+  FxGatewayProvider,
+  FxGoogleProvider,
+  FxGrokProvider,
+  FxHostTool,
+  FxHooks,
+  FxObserve,
+  FxHookEvent,
+  FxHookMessage,
+  FxHookToolCall,
+  FxImageBlock,
+  FxJsonSchema,
+  FxKeyedTool,
+  FxKeyEventLike,
+  FxListModelsOptions,
+  FxModelCatalogEntry,
+  FxModelChoice,
+  FxModelOptions,
+  FxOnAmbiguous,
+  FxPromptBlock,
+  FxPromptInput,
+  FxProviderCredentials,
+  FxProviderTool,
+  FxResizedImage,
+  FxResourceBlock,
+  FxResumeOptions,
+  FxSharedOptions,
+  FxSteer,
+  FxSteeringInput,
+  FxStopReason,
+  FxTerminal,
+  FxTerminalAdapter,
+  FxTerminalEvent,
+  FxTerminalOptions,
+  FxTextBlock,
+  FxTool,
+  FxToolContext,
+  FxToolObservation,
+  FxWaitRequest,
+  FxWaitResponse,
+  FxToolImage,
+  FxToolResult,
+  FxTools,
+  FxTurnEvent,
+  FxUsage,
+  FxWasmModule,
+  FxWasmSource,
+  FxWorkspace,
+  FxWorkspaceExecResult,
+  FxXtermLike,
+  JournalRecord,
+  JsonObject,
+  JsonValue,
+  MemoryPersistence,
+  Persistence,
+  PersistenceLoadResult,
+} from "./libfx.cjs";
+
+export type FxWasmEngineOptions = FxEngineOptions & {
+  wasm: FxWasmSource;
+};
+
+export type FxWasmTerminalOptions = FxTerminalOptions & {
+  wasm: FxWasmSource;
+};
+
+export declare function createFxEngine(options: FxWasmEngineOptions): Promise<FxEngine>;
+
+export declare function createFxTerminal(options: FxWasmTerminalOptions): Promise<FxTerminal>;

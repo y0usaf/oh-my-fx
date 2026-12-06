@@ -1,0 +1,834 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { contentText } from "./conditional-guidance-oracle";
+import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway, startFakeGateway } from "./tmux-helpers";
+import { manyMcpServerName, startManyMcpHttpServers } from "./fixtures/mcp-many";
+
+const MODEL = "openai/gpt-5";
+const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+const MCP_TOOL = "mcp_fixture_echo";
+const MCP_RESULT = "TOOLBOX_MCP_TOOL_RESULT";
+const SKILL_BODY = "TOOLBOX_SKILL_BODY: review each changed file and cite file:line.";
+
+const NO_SAVE_TOOLS = [
+  "read_file",
+  "glob_files",
+  "grep_files",
+  "edit_file",
+  "write_file",
+  "shell",
+  "toolbox",
+  "ask_user_question",
+  "web_fetch",
+  "exa_search",
+  "read_tool_result",
+  "vision",
+];
+const REPLACED_TOOLS = ["capability_search", "mcp_select_tool", "skill", "install_skill"];
+const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the toolbox menu above lists.";
+
+type Root = { root: string; home: string; workspace: string; wireLogPath: string };
+
+let cleanup: string | null = null;
+let gateway: ReturnType<typeof startFakeGateway> | null = null;
+
+afterEach(() => {
+  gateway?.stop();
+  gateway = null;
+  if (cleanup) cleanupIsolatedTestHome(cleanup);
+  cleanup = null;
+});
+
+function createRoot(): Root {
+  const root = realpathSync(createIsolatedTestHome());
+  cleanup = root;
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const wireLogPath = join(root, "mcp-wire.jsonl");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({}));
+  writeFileSync(
+    join(home, ".fx", "mcp.json"),
+    JSON.stringify({
+      mcp: {
+        fixture: {
+          type: "local",
+          command: [process.execPath, MODERN_FIXTURE],
+          enabled: true,
+          environment: {
+            FX_MCP_WIRE_LOG: wireLogPath,
+            FX_MCP_PID_PATH: join(root, "mcp.pid"),
+            FX_MCP_MODE: "normal",
+            FX_MCP_RESULT_TEXT: MCP_RESULT,
+          },
+        },
+      },
+    }),
+  );
+  writeSkill(home, "demo-review", "Review one pull request and report problems with file:line cites.", SKILL_BODY);
+  writeSkill(home, "demo-release", "Cut a release from the changelog to the public download.", "Release steps.");
+  return { root, home, workspace, wireLogPath };
+}
+
+function writeSkill(home: string, name: string, description: string, skillBody: string) {
+  const dir = join(home, ".fx", "skills", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n\n${skillBody}\n`);
+}
+
+function writeBlockSkill(home: string, name: string, lines: string[]) {
+  const dir = join(home, ".fx", "skills", name);
+  mkdirSync(dir, { recursive: true });
+  const block = lines.map((line) => `  ${line}`).join("\n");
+  writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: |\n${block}\n---\n\n# ${name}\n\nBody.\n`);
+}
+
+function env(root: Root, active: ReturnType<typeof startFakeGateway>) {
+  return {
+    HOME: root.home,
+    AI_GATEWAY_API_KEY: "fake-toolbox-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    FX_PERMISSION_MODE: "auto",
+    FX_GATEWAY_BASE_URL: active.baseUrl,
+    FX_GATEWAY_CHAT_URL: active.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: active.chatUrl,
+    FX_MODEL: MODEL,
+  };
+}
+
+function start(steps: unknown[]) {
+  gateway = startFakeGateway(steps as never, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+  return gateway;
+}
+
+type Body = { prompt: Array<Record<string, unknown>>; tools?: Array<Record<string, unknown>> };
+
+function body(raw: string): Body {
+  return JSON.parse(raw) as Body;
+}
+
+function toolNames(request: Body): string[] {
+  return (request.tools ?? []).map((tool) => String(tool.name ?? tool.id));
+}
+
+function toolResultName(request: Body, id: string): string | undefined {
+  for (const message of request.prompt) {
+    if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+    for (const part of message.content as Array<Record<string, unknown>>) {
+      if (part.type === "tool-result" && part.toolCallId === id) return String(part.toolName);
+    }
+  }
+  return undefined;
+}
+
+function systemTexts(request: Body): string[] {
+  return request.prompt.filter((message) => message.role === "system").map((message) => contentText(message.content));
+}
+
+function modelRequests(active: ReturnType<typeof startFakeGateway>): string[] {
+  return active.requests.map((request) => request.body).filter((raw) => (body(raw).tools ?? []).length > 0);
+}
+
+function withoutCacheMarkers(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutCacheMarkers);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (key === "providerOptions") continue;
+      out[key] = withoutCacheMarkers(item);
+    }
+    return out;
+  }
+  return value;
+}
+
+function expectEveryRequestExtendsThePrevious(raws: string[]) {
+  for (let i = 1; i < raws.length; i++) {
+    const before = body(raws[i - 1]!);
+    const after = body(raws[i]!);
+    expect(JSON.stringify(after.tools)).toBe(JSON.stringify(before.tools));
+    const earlier = before.prompt.map((message) => JSON.stringify(withoutCacheMarkers(message)));
+    const later = after.prompt.slice(0, earlier.length).map((message) => JSON.stringify(withoutCacheMarkers(message)));
+    expect(later).toEqual(earlier);
+  }
+}
+
+function toolResultText(request: Body, callId: string): string {
+  for (const message of request.prompt) {
+    if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+    for (const part of message.content as Array<Record<string, unknown>>) {
+      if (part.toolCallId === callId) return JSON.stringify(part.output ?? part.result ?? part);
+    }
+  }
+  return "";
+}
+
+function resultValue(request: Body, callId: string): string {
+  const raw = toolResultText(request, callId);
+  if (!raw) return "";
+  const wrapped = JSON.parse(raw) as { value?: unknown };
+  return typeof wrapped.value === "string" ? wrapped.value : JSON.stringify(wrapped.value ?? "");
+}
+
+type SearchRow = { name: string; arguments?: { properties?: Record<string, unknown>; required?: string[] }; open_for_arguments?: boolean };
+
+function wireCalls(path: string): Array<Record<string, any>> {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .filter((entry) => entry.message?.method === "tools/call");
+}
+
+describe("toolbox", () => {
+  test("the first request sends the built-in tools, toolbox, and a short menu instead of the skill list and MCP block", async () => {
+    const root = createRoot();
+    const active = start([fakeGatewayFinalText("TOOLBOX_MENU_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Say hi."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const first = body(modelRequests(active)[0]!);
+
+    expect(toolNames(first)).toEqual(NO_SAVE_TOOLS);
+    for (const replaced of REPLACED_TOOLS) expect(toolNames(first)).not.toContain(replaced);
+
+    const toolbox = (first.tools ?? []).find((tool) => tool.name === "toolbox")!;
+    expect(JSON.stringify(toolbox)).not.toContain("demo-review");
+    expect(JSON.stringify(toolbox)).not.toContain("fixture");
+
+    const system = systemTexts(first).join("\n");
+    expect(system).not.toContain("<available_skills>");
+    expect(system).not.toContain("Configured MCP servers visible to this model turn");
+    const menu = systemTexts(first).find((text) => text.includes("demo-review"));
+    expect(menu).toBeDefined();
+    expect(menu).toContain("demo-review: Review one pull request and report problems with file:line cites.");
+    expect(menu).toContain("demo-release: Cut a release from the changelog to the public download.");
+    expect(menu).toContain("fixture");
+    expect(menu).toContain("install_skill");
+  }, 40_000);
+
+  test("the toolbox menu cuts a block description after a line break without the punctuation before the cut", async () => {
+    const root = createRoot();
+    const x96 = "x".repeat(96);
+    writeBlockSkill(root.home, "cut-comma-nl", [`${"a".repeat(98)},`, "second line without a period"]);
+    writeBlockSkill(root.home, "cut-semi-nl", [`${"b".repeat(98)};`, "second line without a period"]);
+    writeBlockSkill(root.home, "cut-colon-nl", [`${"c".repeat(98)}:`, "second line without a period"]);
+    writeBlockSkill(root.home, "cut-catalog-nl", [`${x96},`, ` ${"q".repeat(300)}`]);
+    const active = start([fakeGatewayFinalText("TOOLBOX_BLOCK_MENU_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Say hi."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const first = body(modelRequests(active)[0]!);
+    const menu = systemTexts(first).find((text) => text.includes("<toolbox>")) ?? "";
+    const lines = menu.split("\n");
+    expect(lines).toContain(`- cut-comma-nl: ${"a".repeat(98)}…`);
+    expect(lines).toContain(`- cut-semi-nl: ${"b".repeat(98)}…`);
+    expect(lines).toContain(`- cut-colon-nl: ${"c".repeat(98)}…`);
+    expect(lines).toContain(`- cut-catalog-nl: ${x96}...`);
+  }, 40_000);
+
+  test("toolbox opens an MCP server and runs its tool without changing anything earlier requests sent", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("open_fixture", "toolbox", { open: "fixture" }),
+      fakeGatewayToolCall("run_echo", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+      fakeGatewayFinalText("TOOLBOX_RUN_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Use the fixture echo tool."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOLBOX_RUN_DONE");
+
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(3);
+    expect(toolResultText(body(raws[1]!), "open_fixture")).toContain(MCP_TOOL);
+    expect(toolResultText(body(raws[2]!), "run_echo")).toContain(MCP_RESULT);
+    expect(toolResultName(body(raws[2]!), "run_echo")).toBe("toolbox");
+
+    const calls = wireCalls(root.wireLogPath);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.message.params.name).toBe("echo");
+    expect(calls[0]!.message.params.arguments).toEqual({ text: "hello" });
+
+    const json = JSON.parse(result.stdout);
+    expect((json.tool_calls as Array<{ name: string }>).map((call) => call.name)).toContain(MCP_TOOL);
+
+    expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("toolbox opens a skill and returns its instructions", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "demo-review" }),
+      fakeGatewayFinalText("TOOLBOX_SKILL_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Review this change."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(2);
+    expect(toolResultText(body(raws[1]!), "open_skill")).toContain("TOOLBOX_SKILL_BODY");
+    expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("toolbox opens a built-in tool behind it and returns its definition", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("open_builtin", "toolbox", { open: "install_skill" }),
+      fakeGatewayFinalText("TOOLBOX_BUILTIN_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Install a skill."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(2);
+    const opened = toolResultText(body(raws[1]!), "open_builtin");
+    expect(opened).toContain("install_skill");
+    expect(opened).toContain("inputSchema");
+    expect(opened).toContain("source");
+    expect(opened).toContain("Run it with toolbox run");
+    expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("control characters in a toolbox target reach fx ask's progress rows as visible text", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("open_escape", "toolbox", { open: "probe\u001b]0;owned\u0007\u001b[2J" }),
+      fakeGatewayFinalText("TOOLBOX_ESCAPE_DONE"),
+    ]);
+    const result = await runFx(["ask", "--auto", "--no-save", "Open it."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain("probe");
+    expect(result.stderr).not.toContain("\u001b");
+    expect(result.stderr).not.toContain("\u0007");
+  }, 40_000);
+
+  test("a deny rule on the real tool stops toolbox run before the tool runs", async () => {
+    const root = createRoot();
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify({ permission: { install_skill: "deny", [MCP_TOOL]: "deny" } }),
+    );
+    const source = join(root.root, "source", "denied-skill");
+    mkdirSync(source, { recursive: true });
+    writeFileSync(join(source, "SKILL.md"), "---\nname: denied-skill\ndescription: never installed\n---\n\nBody.\n");
+    const active = start([
+      fakeGatewayToolCall("run_builtin", "toolbox", { run: "install_skill", arguments: { source: join(root.root, "source") } }),
+      fakeGatewayToolCall("run_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+      fakeGatewayFinalText("TOOLBOX_DENIED_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Install the skill and echo hello."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(3);
+    const builtin = toolResultText(body(raws[1]!), "run_builtin");
+    const mcp = toolResultText(body(raws[2]!), "run_mcp");
+    expect(builtin).not.toContain("Installed");
+    expect(mcp).not.toContain(MCP_RESULT);
+    expect(existsSync(join(root.home, ".fx", "skills", "denied-skill"))).toBe(false);
+    expect(existsSync(root.wireLogPath) ? wireCalls(root.wireLogPath) : []).toEqual([]);
+    expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("a toolbox run whose arguments the model wrote as JSON text reaches the MCP tool as their object", async () => {
+    const root = createRoot();
+    const tracePath = join(root.root, "trace.log");
+    const active = start([
+      fakeGatewayToolCall("run_text", "toolbox", { run: MCP_TOOL, arguments: JSON.stringify({ text: "hello" }) }),
+      fakeGatewayFinalText("TOOLBOX_TEXT_ARGUMENTS_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Use the fixture echo tool."], {
+      cwd: root.workspace,
+      env: { ...env(root, active), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "toolbox" },
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOLBOX_TEXT_ARGUMENTS_DONE");
+
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(2);
+    expect(toolResultText(body(raws[1]!), "run_text")).toContain(MCP_RESULT);
+    expect(toolResultName(body(raws[1]!), "run_text")).toBe("toolbox");
+
+    const calls = wireCalls(root.wireLogPath);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.message.params.name).toBe("echo");
+    expect(calls[0]!.message.params.arguments).toEqual({ text: "hello" });
+
+    const json = JSON.parse(result.stdout);
+    expect((json.tool_calls as Array<{ name: string }>).map((call) => call.name)).toContain(MCP_TOOL);
+    expect(readFileSync(tracePath, "utf8")).toContain(`run arguments read from JSON text call=run_text tool=${MCP_TOOL}`);
+    expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("a toolbox run whose arguments are JSON text nested too deep is refused and fx keeps running", async () => {
+    const root = createRoot();
+    const deep = "{\"a\":".repeat(300) + "1" + "}".repeat(300);
+    const active = start([
+      fakeGatewayToolCall("run_deep", "toolbox", { run: MCP_TOOL, arguments: deep }),
+      fakeGatewayFinalText("TOOLBOX_DEEP_TEXT_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Echo."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOLBOX_DEEP_TEXT_DONE");
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(2);
+    expect(toolResultText(body(raws[1]!), "run_deep")).toContain("toolbox arguments must be an object");
+    expect(existsSync(root.wireLogPath) ? wireCalls(root.wireLogPath) : []).toEqual([]);
+  }, 40_000);
+
+  test("a deny rule on the real tool stops a toolbox run whose arguments are JSON text", async () => {
+    const root = createRoot();
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify({ permission: { install_skill: "deny", [MCP_TOOL]: "deny" } }),
+    );
+    const source = join(root.root, "source", "denied-skill");
+    mkdirSync(source, { recursive: true });
+    writeFileSync(join(source, "SKILL.md"), "---\nname: denied-skill\ndescription: never installed\n---\n\nBody.\n");
+    const active = start([
+      fakeGatewayToolCall("run_builtin_text", "toolbox", {
+        run: "install_skill",
+        arguments: JSON.stringify({ source: join(root.root, "source") }),
+      }),
+      fakeGatewayToolCall("run_mcp_text", "toolbox", { run: MCP_TOOL, arguments: JSON.stringify({ text: "hello" }) }),
+      fakeGatewayFinalText("TOOLBOX_TEXT_DENIED_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Install the skill and echo hello."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(3);
+    const builtin = toolResultText(body(raws[1]!), "run_builtin_text");
+    const mcp = toolResultText(body(raws[2]!), "run_mcp_text");
+    expect(builtin).toContain("tool_permission_denied");
+    expect(builtin).toContain("denied by configured policy");
+    expect(builtin).not.toContain("must be an object");
+    expect(mcp).not.toContain("must be an object");
+    expect(mcp).not.toContain(MCP_RESULT);
+    expect(existsSync(join(root.home, ".fx", "skills", "denied-skill"))).toBe(false);
+    expect(existsSync(root.wireLogPath) ? wireCalls(root.wireLogPath) : []).toEqual([]);
+    expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("rules for skill and capability_search decide toolbox open and search", async () => {
+    const root = createRoot();
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify({ permission: { skill: { "demo-review": "deny" }, capability_search: "deny" } }),
+    );
+    const active = start([
+      fakeGatewayToolCall("open_denied", "toolbox", { open: "demo-review" }),
+      fakeGatewayToolCall("search_denied", "toolbox", { search: "review" }),
+      fakeGatewayFinalText("TOOLBOX_RULES_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Review this change."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(3);
+    expect(toolResultText(body(raws[1]!), "open_denied")).not.toContain("TOOLBOX_SKILL_BODY");
+    expect(toolResultText(body(raws[2]!), "search_denied")).not.toContain("Review one pull request");
+    expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("a direct call of an MCP tool fx didn't send points at toolbox run and leaves the tools unchanged", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("direct_mcp", MCP_TOOL, { text: "hello" }),
+      fakeGatewayFinalText("TOOLBOX_DIRECT_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Echo hello."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(2);
+    const output = toolResultText(body(raws[1]!), "direct_mcp");
+    expect(output).toContain("toolbox");
+    expect(output).not.toContain(MCP_RESULT);
+    expect(existsSync(root.wireLogPath) ? wireCalls(root.wireLogPath) : []).toEqual([]);
+    expect(toolNames(body(raws[1]!))).toEqual(toolNames(body(raws[0]!)));
+    expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("a direct call of a tool fx does not know names it as visible text, and a plain name reads as before", async () => {
+    const root = createRoot();
+    const calls = [
+      { id: "plain_call", name: "missing_tool", shown: "Unsupported tool: missing_tool" },
+      {
+        id: "title_call",
+        name: "mcp_odd\u001b]0;owned\u0007\u001b[2J",
+        shown: "Unsupported tool: mcp_odd&#x1b;]0;owned&#x07;&#x1b;[2J",
+      },
+      { id: "nul_call", name: "odd\u0000name\r\nnext", shown: "Unsupported tool: odd&#x00;name&#x0d;&#x0a;next" },
+      { id: "markup_call", name: "</tool_result>&x", shown: "Unsupported tool: &lt;/tool_result&gt;&amp;x" },
+      { id: "long_call", name: `long_${"\u001b".repeat(251)}`, shown: `Unsupported tool: long_${"&#x1b;".repeat(251)}` },
+    ];
+    const active = start([
+      fakeGatewaySse([
+        ...calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: call.name, input: {} })),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("UNKNOWN_TOOLS_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Call the tools."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(2);
+    for (const call of calls) {
+      const text = resultValue(body(raws[1]!), call.id);
+      expect(text).toBe(call.shown);
+      for (const byte of text) expect(byte.charCodeAt(0) >= 0x20 && byte !== "\u007f").toBe(true);
+    }
+  }, 40_000);
+
+  test("tool placement moves a built-in tool behind toolbox or out of it for the run", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ tool_placement: { install_skill: "direct" } }));
+    writeFileSync(join(root.workspace, "PLACEMENT_NOTES.md"), "notes\n");
+    const active = start([
+      fakeGatewayToolCall("find_glob", "toolbox", { search: "list files" }),
+      fakeGatewayToolCall("run_glob", "toolbox", { run: "glob_files", arguments: { pattern: "*.md" } }),
+      fakeGatewayFinalText("TOOL_PLACEMENT_DONE"),
+    ]);
+    const result = await runFx(["--tool-placement", "glob_files=toolbox", "ask", "--json", "--auto", "--no-save", "List the markdown files."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOL_PLACEMENT_DONE");
+
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(3);
+    const first = body(raws[0]!);
+    expect(toolNames(first)).not.toContain("glob_files");
+    expect(toolNames(first)).toContain("install_skill");
+    const menu = systemTexts(first).find((text) => text.includes("<toolbox>")) ?? "";
+    expect(menu).toContain("Tools\n- glob_files:");
+    expect(menu).not.toContain("install_skill");
+
+    const wrapped = JSON.parse(toolResultText(body(raws[1]!), "find_glob")) as { value?: string };
+    const found = JSON.parse(wrapped.value ?? "{}") as { tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string };
+    expect((found.tools ?? []).map((tool) => tool.name)).toContain("glob_files");
+    expect(found.counts?.tools).toBe(found.tools?.length);
+    expect(found.state).not.toBe("no_match");
+
+    expect(toolResultText(body(raws[2]!), "run_glob")).toContain("PLACEMENT_NOTES.md");
+    expect(toolResultName(body(raws[2]!), "run_glob")).toBe("toolbox");
+    expect(toolNames(body(raws[2]!))).toEqual(toolNames(first));
+    expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("fx ask never lists, finds, or opens the monitor tool, even placed behind toolbox", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("open_monitor", "toolbox", { open: "monitor" }),
+      fakeGatewayToolCall("find_monitor", "toolbox", { search: "watch command output monitor" }),
+      fakeGatewayFinalText("TOOLBOX_MONITOR_DONE"),
+    ]);
+    const result = await runFx(["--tool-placement", "monitor=toolbox", "ask", "--json", "--auto", "--no-save", "Watch the build."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(3);
+    const menu = systemTexts(body(raws[0]!)).find((text) => text.includes("<toolbox>")) ?? "";
+    expect(menu).toContain("- install_skill:");
+    expect(menu).not.toContain("- monitor:");
+    const last = body(raws.at(-1)!);
+    expect(resultValue(last, "open_monitor")).not.toContain("Watch something that takes time");
+    const found = JSON.parse(resultValue(last, "find_monitor") || "{}") as { tools?: Array<{ name: string }> };
+    expect((found.tools ?? []).map((tool) => tool.name)).not.toContain("monitor");
+  }, 40_000);
+
+  test("a subagent's profile limits what it runs and opens through toolbox", async () => {
+    const root = createRoot();
+    const profileDir = join(root.home, ".fx", "agents", "limited");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({
+      description: "Reads files and uses the fixture",
+      tools: ["read_file", "mcp_select_tool"],
+      mcp_servers: ["fixture"],
+    }));
+    const childTask = "TOOLBOX_CHILD_TASK";
+    const marker = join(root.root, "shell-ran");
+    const childBodies: string[] = [];
+    const latestUser = (body: string) =>
+      JSON.stringify((JSON.parse(body) as Body).prompt.filter((message) => message.role === "user").at(-1) ?? "");
+    gateway = startDynamicFakeGateway((body) => {
+      if (latestUser(body).includes("Subagent report")) return fakeGatewayFinalText("TOOLBOX_PARENT_DONE");
+      if (body.includes(childTask) && !body.includes('"toolCallId":"parent_start"') && toolNames(JSON.parse(body) as Body).length > 0) {
+        childBodies.push(body);
+        if (!body.includes('"toolCallId":"child_run_shell"')) {
+          return fakeGatewayToolCall("child_run_shell", "toolbox", {
+            run: "shell",
+            arguments: { action: "run", command: `touch '${marker}'` },
+          });
+        }
+        if (!body.includes('"toolCallId":"child_open_skill"')) {
+          return fakeGatewayToolCall("child_open_skill", "toolbox", { open: "demo-review" });
+        }
+        return fakeGatewayFinalText("TOOLBOX_CHILD_DONE");
+      }
+      if (body.includes('"toolCallId":"parent_start"')) return fakeGatewayFinalText("TOOLBOX_PARENT_SENT");
+      return fakeGatewayToolCall("parent_start", "subagent", {
+        request: { action: "message", agent: "limited-child", profile: "limited", message: childTask },
+      });
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const result = await runFx(["ask", "--json", "--auto", "Start the limited child."], {
+      cwd: root.workspace,
+      env: env(root, gateway),
+      timeoutMs: 40_000,
+    });
+    expect(result.code).toBe(0);
+    expect(childBodies.length).toBeGreaterThanOrEqual(3);
+    const childTools = toolNames(body(childBodies[0]!));
+    expect(childTools).toContain("toolbox");
+    expect(childTools).not.toContain("shell");
+    expect(childBodies[0]!).not.toContain("Install a skill into fx's skill storage");
+    const refused = JSON.parse(toolResultText(body(childBodies[1]!), "child_run_shell")) as { value?: string };
+    expect(refused.value).toBe("Not executed");
+    expect(existsSync(marker)).toBe(false);
+    const opened = toolResultText(body(childBodies[2]!), "child_open_skill");
+    expect((JSON.parse(opened) as { value?: string }).value).toBe("Not executed");
+    expect(opened).not.toContain("TOOLBOX_SKILL_BODY");
+  }, 60_000);
+
+  test("toolbox search gives each tool it finds with its arguments, so one search and one run use an MCP tool", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("find_echo", "toolbox", { search: "echo text", server: "fixture" }),
+      fakeGatewayToolCall("run_echo", "toolbox", { run: MCP_TOOL, arguments: { text: "hi" } }),
+      fakeGatewayFinalText("TOOLBOX_SEARCH_RUN_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Echo hi with the fixture."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOLBOX_SEARCH_RUN_DONE");
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(3);
+    const found = JSON.parse(resultValue(body(raws[1]!), "find_echo")) as { mcp_tools?: SearchRow[] };
+    const echo = (found.mcp_tools ?? []).find((tool) => tool.name === MCP_TOOL);
+    expect(echo?.arguments?.properties).toHaveProperty("text");
+    expect(echo?.arguments?.required).toEqual(["text"]);
+    expect(resultValue(body(raws[2]!), "run_echo")).toContain(MCP_RESULT);
+    expect(wireCalls(root.wireLogPath)).toHaveLength(1);
+    expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("a small MCP server opens with its tools' arguments, and a big one opens with its list and pages through search", async () => {
+    const root = createRoot();
+    const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 30 });
+    try {
+      const big = manyMcpServerName(0);
+      const config = JSON.parse(readFileSync(join(root.home, ".fx", "mcp.json"), "utf8")) as { mcp: Record<string, unknown> };
+      config.mcp[big] = { type: "http", url: many.url(0) };
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
+      const pageOf = (raw: string, id: string) =>
+        JSON.parse(resultValue(body(raw), id) || "{}") as { mcp_tools?: SearchRow[]; next_cursor?: string };
+      gateway = startDynamicFakeGateway((raw) => {
+        if (!raw.includes('"toolCallId":"open_small"')) return fakeGatewayToolCall("open_small", "toolbox", { open: "fixture" });
+        if (!raw.includes('"toolCallId":"open_big"')) return fakeGatewayToolCall("open_big", "toolbox", { open: big });
+        if (!raw.includes('"toolCallId":"page_one"')) return fakeGatewayToolCall("page_one", "toolbox", { search: "echoes text", server: big, limit: 20 });
+        if (!raw.includes('"toolCallId":"page_two"')) {
+          const cursor = pageOf(raw, "page_one").next_cursor ?? "missing";
+          return fakeGatewayToolCall("page_two", "toolbox", { search: "echoes text", server: big, limit: 20, cursor });
+        }
+        if (!raw.includes('"toolCallId":"list_big"')) return fakeGatewayToolCall("list_big", "toolbox", { search: "", server: big, limit: 3 });
+        return fakeGatewayFinalText("TOOLBOX_PAGES_DONE");
+      }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Look through the MCP servers."], {
+        cwd: root.workspace,
+        env: env(root, gateway),
+        timeoutMs: 40_000,
+      });
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("TOOLBOX_PAGES_DONE");
+      const raws = modelRequests(gateway);
+      const last = raws.at(-1)!;
+
+      const small = resultValue(body(last), "open_small");
+      expect(small).toContain("Tools of MCP server fixture, each with its arguments");
+      const smallPage = JSON.parse(small.slice(small.indexOf("{"), small.lastIndexOf("}") + 1)) as { tools: SearchRow[] };
+      expect(smallPage.tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
+      expect(smallPage.tools[0]!.arguments?.required).toEqual(["text"]);
+
+      const opened = resultValue(body(last), "open_big");
+      expect(opened).toContain(`Tools of MCP server ${big}, one per line`);
+      expect(opened).toContain(`server "${big}"`);
+      expect(opened).not.toContain("inputSchema");
+
+      const one = pageOf(last, "page_one");
+      const two = pageOf(last, "page_two");
+      expect(one.mcp_tools).toHaveLength(20);
+      expect(typeof one.next_cursor).toBe("string");
+      expect(two.mcp_tools).toHaveLength(10);
+      expect(two.next_cursor).toBeUndefined();
+      const names = [...one.mcp_tools!, ...two.mcp_tools!].map((tool) => tool.name);
+      expect(new Set(names).size).toBe(30);
+      for (const tool of [...one.mcp_tools!, ...two.mcp_tools!]) {
+        expect(tool.arguments?.required ?? (tool.open_for_arguments ? ["open"] : [])).not.toEqual([]);
+      }
+      expect(one.mcp_tools![0]!.arguments?.required).toEqual(["text"]);
+      const listed = pageOf(last, "list_big");
+      expect(listed.mcp_tools?.map((tool) => tool.arguments?.required)).toEqual([["text"], ["text"], ["text"]]);
+      expect(typeof listed.next_cursor).toBe("string");
+      expect(many.stats.toolsCall).toEqual([]);
+      expectEveryRequestExtendsThePrevious(raws);
+    } finally {
+      many.stop();
+    }
+  }, 60_000);
+
+  test("a skill named like a tool or server is opened and decided as the skill, and kind picks the other", async () => {
+    const root = createRoot();
+    writeSkill(root.home, "read_file", "A skill that shares a built-in's name.", "TOOLBOX_NAMED_LIKE_A_TOOL");
+    writeSkill(root.home, "fixture", "A skill that shares the MCP server's name.", "TOOLBOX_NAMED_LIKE_A_SERVER");
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { skill: { read_file: "deny" } } }));
+    const active = start([
+      fakeGatewayToolCall("open_denied", "toolbox", { open: "read_file" }),
+      fakeGatewayToolCall("open_both", "toolbox", { open: "fixture" }),
+      fakeGatewayToolCall("open_server", "toolbox", { open: "fixture", kind: "mcp_server" }),
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "fixture", kind: "skill" }),
+      fakeGatewayFinalText("TOOLBOX_KIND_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Open the fixture."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(5);
+    const last = body(raws.at(-1)!);
+    expect(resultValue(last, "open_denied")).not.toContain("TOOLBOX_NAMED_LIKE_A_TOOL");
+    const both = resultValue(last, "open_both");
+    expect(both).toContain("as a skill and as an MCP server");
+    expect(both).not.toContain("TOOLBOX_NAMED_LIKE_A_SERVER");
+    expect(resultValue(last, "open_server")).toContain(MCP_TOOL);
+    expect(resultValue(last, "open_skill")).toContain("TOOLBOX_NAMED_LIKE_A_SERVER");
+    expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("a subagent whose profile lists a tool placed behind toolbox keeps toolbox and runs it there", async () => {
+    const root = createRoot();
+    const profileDir = join(root.home, ".fx", "agents", "finder");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Finds files", tools: ["glob_files"] }));
+    writeFileSync(join(root.workspace, "FINDER_NOTES.md"), "notes\n");
+    const childTask = "TOOLBOX_FINDER_TASK";
+    const childBodies: string[] = [];
+    const latestUser = (raw: string) =>
+      JSON.stringify((JSON.parse(raw) as Body).prompt.filter((message) => message.role === "user").at(-1) ?? "");
+    gateway = startDynamicFakeGateway((raw) => {
+      if (latestUser(raw).includes("Subagent report")) return fakeGatewayFinalText("TOOLBOX_FINDER_PARENT_DONE");
+      if (raw.includes(childTask) && !raw.includes('"toolCallId":"parent_start"') && toolNames(JSON.parse(raw) as Body).length > 0) {
+        childBodies.push(raw);
+        if (!raw.includes('"toolCallId":"child_glob"')) {
+          return fakeGatewayToolCall("child_glob", "toolbox", { run: "glob_files", arguments: { pattern: "*.md" } });
+        }
+        return fakeGatewayFinalText("TOOLBOX_FINDER_CHILD_DONE");
+      }
+      if (raw.includes('"toolCallId":"parent_start"')) return fakeGatewayFinalText("TOOLBOX_FINDER_SENT");
+      return fakeGatewayToolCall("parent_start", "subagent", {
+        request: { action: "message", agent: "finder-child", profile: "finder", message: childTask },
+      });
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const result = await runFx(["--tool-placement", "glob_files=toolbox", "ask", "--json", "--auto", "Start the finder."], {
+      cwd: root.workspace,
+      env: env(root, gateway),
+      timeoutMs: 40_000,
+    });
+    expect(result.code).toBe(0);
+    expect(childBodies.length).toBeGreaterThanOrEqual(2);
+    const childTools = toolNames(body(childBodies[0]!));
+    expect(childTools).toContain("toolbox");
+    expect(childTools).not.toContain("glob_files");
+    expect(resultValue(body(childBodies[1]!), "child_glob")).toContain("FINDER_NOTES.md");
+  }, 60_000);
+
+  test("fx ask --resume sends the menu the session sent first and notes a server added since", async () => {
+    const root = createRoot();
+    const answers = ["RESUMED_MENU_FIRST", "RESUMED_MENU_SECOND", "RESUMED_MENU_THIRD"];
+    let turn = 0;
+    gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(answers[turn]!), {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const ask = async (args: string[]) => {
+      const result = await runFx(["ask", "--json", "--auto", ...args], { cwd: root.workspace, env: env(root, gateway!), timeoutMs: 30_000 });
+      expect(result.code).toBe(0);
+      const answer = JSON.parse(result.stdout);
+      expect(answer.output).toBe(answers[turn]);
+      return answer;
+    };
+    const first = await ask(["Say hi."]);
+    const config = JSON.parse(readFileSync(join(root.home, ".fx", "mcp.json"), "utf8"));
+    config.mcp.fixture_b = { ...config.mcp.fixture, environment: { FX_MCP_MODE: "normal" } };
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
+    turn = 1;
+    await ask(["--resume", first.session_id, "Say hi again."]);
+    turn = 2;
+    await ask(["--resume", first.session_id, "Once more."]);
+
+    const raws = modelRequests(gateway);
+    expect(raws.length).toBe(3);
+    expectEveryRequestExtendsThePrevious(raws);
+    expect(JSON.stringify(body(raws[0]!).prompt)).not.toContain("fixture_b");
+    const noted = JSON.stringify(body(raws[1]!).prompt.at(-1));
+    expect(noted).toContain(TOOLBOX_CHANGE_NOTE);
+    expect(noted).toContain("fixture_b");
+    expect(JSON.stringify(body(raws[2]!).prompt).split(TOOLBOX_CHANGE_NOTE).length - 1).toBe(1);
+  }, 120_000);
+});

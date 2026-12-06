@@ -1,0 +1,915 @@
+const std = @import("std");
+const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
+const poll_once = @import("../shared/poll_once.zig");
+const signal_storm = @import("../shared/testing_signal_storm.zig");
+const secret = @import("secret.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
+
+const Allocator = std.mem.Allocator;
+
+const poll_ms: i32 = 100;
+const socket_timeout_seconds: i64 = 30;
+const silence_ms: i64 = 250;
+const max_accepts_per_poll: usize = 16;
+
+pub const Response = enum {
+    ok,
+    failed,
+    unrelated,
+};
+
+pub fn ParseResult(comptime Callback: type) type {
+    return union(enum) {
+        accepted: Callback,
+        unrelated,
+        failed: anyerror,
+    };
+}
+
+pub fn Accepted(comptime Callback: type) type {
+    return struct {
+        stream: std.Io.net.Stream,
+        callback: Callback,
+        cors_origin: ?[]const u8 = null,
+
+        pub fn deinit(self: *@This()) void {
+            self.stream.close(io_mod.getIo());
+            self.* = undefined;
+        }
+
+        pub fn respond(self: *@This(), outcome: Response) !void {
+            try writeResponse(self.stream, outcome, self.cors_origin);
+        }
+    };
+}
+
+pub fn await(
+    comptime Callback: type,
+    comptime parse: fn (?*anyopaque, Allocator, []const u8) ParseResult(Callback),
+    alloc: Allocator,
+    listener: *std.Io.net.Server,
+    parser_context: ?*anyopaque,
+    cancel_flag: *std.atomic.Value(bool),
+    allowed_cors_origin: ?[]const u8,
+) !?Accepted(Callback) {
+    return await_request(Callback, parse, alloc, listener, parser_context, .{ .caller = cancel_flag }, allowed_cors_origin, null);
+}
+
+pub fn await_form(
+    comptime Callback: type,
+    comptime parse: fn (?*anyopaque, Allocator, []const u8) ParseResult(Callback),
+    alloc: Allocator,
+    listener: *std.Io.net.Server,
+    parser_context: ?*anyopaque,
+    cancel_flag: ?*const std.atomic.Value(bool),
+    lifecycle_cancel_flag: ?*const std.atomic.Value(bool),
+    origin: []const u8,
+) !?Accepted(Callback) {
+    return await_request(Callback, parse, alloc, listener, parser_context, .{ .caller = cancel_flag, .runtime = lifecycle_cancel_flag }, null, origin);
+}
+
+const Cancellation = struct {
+    caller: ?*const std.atomic.Value(bool) = null,
+    runtime: ?*const std.atomic.Value(bool) = null,
+
+    fn cancelled(self: Cancellation) bool {
+        return (if (self.caller) |flag| flag.load(.acquire) else false) or
+            (if (self.runtime) |flag| flag.load(.acquire) else false);
+    }
+};
+
+fn await_request(
+    comptime Callback: type,
+    comptime parse: fn (?*anyopaque, Allocator, []const u8) ParseResult(Callback),
+    alloc: Allocator,
+    listener: *std.Io.net.Server,
+    parser_context: ?*anyopaque,
+    cancel_flag: Cancellation,
+    allowed_cors_origin: ?[]const u8,
+    form_origin: ?[]const u8,
+) !?Accepted(Callback) {
+    var accepts: usize = 0;
+    while (accepts < max_accepts_per_poll) : (accepts += 1) {
+        if (!try listenerReady(listener, cancel_flag)) return null;
+        var stream = listener.accept(io_mod.getIo()) catch |err| switch (err) {
+            error.ConnectionAborted, error.WouldBlock => continue,
+            else => return err,
+        };
+        var handed_off = false;
+        defer if (!handed_off) stream.close(io_mod.getIo());
+        setSocketTimeouts(stream.socket.handle);
+
+        const maybe_request = readRequest(alloc, stream, cancel_flag, allowed_cors_origin, form_origin, listener.socket.address.getPort()) catch |err| switch (err) {
+            error.Cancelled => return err,
+            error.InvalidOAuthCallbackRequest, error.OAuthCallbackRequestTooLarge => {
+                writeResponse(stream, .unrelated, null) catch {};
+                continue;
+            },
+            else => return err,
+        };
+        var request = maybe_request orelse continue;
+        defer request.deinit(alloc);
+        switch (request.kind) {
+            .preflight => {
+                writePreflightResponse(stream, allowed_cors_origin.?) catch {};
+                continue;
+            },
+            .unrelated => {
+                writeResponse(stream, .unrelated, null) catch {};
+                continue;
+            },
+            .callback => {},
+        }
+
+        const parsed = parse(parser_context, alloc, request.target);
+        switch (parsed) {
+            .accepted => |callback| {
+                handed_off = true;
+                return .{
+                    .stream = stream,
+                    .callback = callback,
+                    .cors_origin = request.cors_origin,
+                };
+            },
+            .unrelated => {
+                writeResponse(stream, .unrelated, request.cors_origin) catch {};
+                continue;
+            },
+            .failed => |err| {
+                writeResponse(stream, .failed, request.cors_origin) catch {};
+                return err;
+            },
+        }
+    }
+    return null;
+}
+
+const RequestKind = enum {
+    callback,
+    preflight,
+    unrelated,
+};
+
+const Request = struct {
+    kind: RequestKind,
+    target: []u8,
+    cors_origin: ?[]const u8 = null,
+
+    fn deinit(self: *Request, alloc: Allocator) void {
+        secret.zeroAndFree(alloc, self.target);
+        self.* = undefined;
+    }
+};
+
+fn listenerReady(
+    listener: *std.Io.net.Server,
+    cancel_flag: Cancellation,
+) !bool {
+    if (cancel_flag.cancelled()) return error.Cancelled;
+    var fds = [_]std.posix.pollfd{.{
+        .fd = listener.socket.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const ready = try std.posix.poll(&fds, poll_ms);
+    if (cancel_flag.cancelled()) return error.Cancelled;
+    if (ready == 0) return false;
+    if ((fds[0].revents & std.posix.POLL.IN) == 0) {
+        return error.OAuthCallbackListenerFailed;
+    }
+    return true;
+}
+
+fn requestReadable(
+    socket: std.posix.socket_t,
+    cancel_flag: Cancellation,
+    deadline_ms: i64,
+) !bool {
+    while (true) {
+        if (cancel_flag.cancelled()) return error.Cancelled;
+        const remaining_ms = deadline_ms - io_mod.milliTimestamp();
+        const wait_ms: i32 = if (remaining_ms <= 0)
+            0
+        else
+            @intCast(@min(remaining_ms, poll_ms));
+        var fds = [_]std.posix.pollfd{.{
+            .fd = socket,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const outcome = try poll_once.pollOnce(&fds, wait_ms);
+        if (cancel_flag.cancelled()) return error.Cancelled;
+        switch (outcome) {
+            .ready => return true,
+            .interrupted => continue,
+            .timed_out => if (remaining_ms <= 0) return false,
+        }
+    }
+}
+
+fn readRequest(
+    alloc: Allocator,
+    stream: std.Io.net.Stream,
+    cancel_flag: Cancellation,
+    allowed_cors_origin: ?[]const u8,
+    form_origin: ?[]const u8,
+    port: u16,
+) !?Request {
+    const deadline_ms = io_mod.milliTimestamp() + silence_ms;
+    var socket_buffer: [4096]u8 = undefined;
+    var reader = stream.reader(io_mod.getIo(), &socket_buffer);
+    var request_bytes: [16 * 1024]u8 = undefined;
+    var request_len: usize = 0;
+    var found_terminator = false;
+    while (request_len < request_bytes.len) {
+        if (reader.interface.bufferedLen() == 0 and
+            !try requestReadable(stream.socket.handle, cancel_flag, deadline_ms))
+        {
+            return null;
+        }
+        request_bytes[request_len] = reader.interface.takeByte() catch |err| switch (err) {
+            error.EndOfStream => return if (request_len == 0)
+                null
+            else
+                error.InvalidOAuthCallbackRequest,
+            error.ReadFailed => switch (reader.err orelse return error.ReadFailed) {
+                error.ConnectionResetByPeer => return null,
+                else => |read_err| return read_err,
+            },
+        };
+        request_len += 1;
+        if (std.mem.endsWith(u8, request_bytes[0..request_len], "\r\n\r\n")) {
+            found_terminator = true;
+            break;
+        }
+    }
+    if (!found_terminator) return error.OAuthCallbackRequestTooLarge;
+    const line_end = std.mem.find(u8, request_bytes[0..request_len], "\r\n") orelse
+        return error.InvalidOAuthCallbackRequest;
+    const request_line = request_bytes[0..line_end];
+    const method_end = std.mem.findScalar(u8, request_line, ' ') orelse
+        return error.InvalidOAuthCallbackRequest;
+    const target_start = method_end + 1;
+    const target_end = std.mem.findScalarPos(u8, request_line, target_start, ' ') orelse
+        return error.InvalidOAuthCallbackRequest;
+    const method = request_line[0..method_end];
+    const target = request_line[target_start..target_end];
+    const origin = requestHeaderValue(request_bytes[line_end + 2 .. request_len], "origin");
+    if (form_origin) |required_origin| {
+        var host_buf: [32]u8 = undefined;
+        const expected_host = try std.mem.print(&host_buf, "127.0.0.1:{d}", .{port});
+        const headers = request_bytes[line_end + 2 .. request_len];
+        const content_type = unique_header(headers, "content-type") orelse return error.InvalidOAuthCallbackRequest;
+        const host_header = unique_header(headers, "host") orelse return error.InvalidOAuthCallbackRequest;
+        const form_request_origin = unique_header(headers, "origin") orelse return error.InvalidOAuthCallbackRequest;
+        if (!std.mem.eql(u8, method, "POST") or !std.mem.eql(u8, target, "/slack/oauth/callback") or
+            !std.mem.eql(u8, form_request_origin, required_origin) or !std.mem.eql(u8, host_header, expected_host) or
+            !std.mem.eql(u8, std.mem.trim(u8, std.mem.sliceTo(content_type, ';'), " "), "application/x-www-form-urlencoded") or
+            requestHeaderValue(headers, "transfer-encoding") != null) return error.InvalidOAuthCallbackRequest;
+        const length_header = unique_header(headers, "content-length") orelse return error.InvalidOAuthCallbackRequest;
+        const length = std.fmt.parseInt(usize, length_header, 10) catch return error.InvalidOAuthCallbackRequest;
+        if (length == 0 or length > 8192) return error.OAuthCallbackRequestTooLarge;
+        const body = try alloc.alloc(u8, length);
+        defer secret.zeroAndFree(alloc, body);
+        for (body) |*byte| {
+            if (reader.interface.bufferedLen() == 0 and !try requestReadable(stream.socket.handle, cancel_flag, deadline_ms)) return null;
+            byte.* = reader.interface.takeByte() catch return error.InvalidOAuthCallbackRequest;
+        }
+        return .{ .kind = .callback, .target = try alloc.dupe(u8, body) };
+    }
+    const cors_origin = allowed_cors_origin orelse {
+        if (!std.mem.eql(u8, method, "GET")) return error.InvalidOAuthCallbackRequest;
+        return .{
+            .kind = .callback,
+            .target = try alloc.dupe(u8, target),
+        };
+    };
+    const origin_allowed = if (origin) |value| std.mem.eql(u8, value, cors_origin) else false;
+
+    if (std.mem.eql(u8, method, "OPTIONS")) {
+        const requested_method = requestHeaderValue(
+            request_bytes[line_end + 2 .. request_len],
+            "access-control-request-method",
+        );
+        const callback_path = std.mem.eql(u8, target, "/callback") or
+            std.mem.startsWith(u8, target, "/callback?");
+        const valid = origin_allowed and
+            requested_method != null and
+            std.ascii.eqlIgnoreCase(requested_method.?, "GET") and
+            callback_path;
+        return .{
+            .kind = if (valid) .preflight else .unrelated,
+            .target = try alloc.dupe(u8, target),
+        };
+    }
+    if (!std.mem.eql(u8, method, "GET")) return error.InvalidOAuthCallbackRequest;
+    return .{
+        .kind = if (origin == null or origin_allowed) .callback else .unrelated,
+        .target = try alloc.dupe(u8, target),
+        .cors_origin = if (origin_allowed) cors_origin else null,
+    };
+}
+
+fn unique_header(headers: []const u8, name: []const u8) ?[]const u8 {
+    var result: ?[]const u8 = null;
+    var lines = std.mem.splitSequence(u8, headers, "\r\n");
+    while (lines.next()) |line| {
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(line[0..colon], name)) continue;
+        if (result != null) return null;
+        result = std.mem.trim(u8, line[colon + 1 ..], " \t");
+    }
+    return result;
+}
+
+fn requestHeaderValue(headers: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitSequence(u8, headers, "\r\n");
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(line[0..colon], name)) continue;
+        return std.mem.trim(u8, line[colon + 1 ..], " \t");
+    }
+    return null;
+}
+
+const logo_shapes = "<rect width=\"180\" height=\"180\" rx=\"37\" fill=\"#000\"/>" ++
+    "<g transform=\"translate(34 33.95) scale(0.7186) translate(-166.241 0)\"><path fill=\"#fff\" d=\"" ++
+    "M237.892 0C243.178 0 249.383 1.419 253.025 3.074L255.093 4.014L250.076 18.63L247.677 17.746" ++
+    "C244.901 16.723 241.938 15.8 238.491 15.8C234.984 15.8 232.787 16.56 231.08 18.321" ++
+    "C229.231 20.23 227.629 23.64 226.229 29.758L225.136 34.851H241.669L260.432 34.95L260.694 34.951" ++
+    "L260.842 35.169L278.854 61.633L296.736 34.95H320.866L291.676 76.74L322.102 119.75H299.331" ++
+    "L299.182 119.546L241.144 40.478L239.35 49.4H222.069L205.688 127.208C203.927 135.709 201.185 142.838 196.777 147.866" ++
+    "C192.27 153.008 186.201 155.75 178.342 155.75C174.181 155.75 170.746 155.109 167.909 154.107L166.241 153.519V137.182" ++
+    "L166.899 137.4L169.531 138.278C172.182 139.162 174.414 139.8 177.142 139.8C178.528 139.8 179.703 139.526 180.732 138.98" ++
+    "C181.764 138.434 182.677 137.6 183.52 136.442C185.304 133.989 186.716 130.135 187.897 124.672L203.76 49.4H189.874" ++
+    "L191.759 39.438L192.039 39.346L206.818 34.467L208.154 28.642C210.516 18.207 213.772 10.938 218.708 6.318" ++
+    "C223.737 1.612 230.127 0 237.892 0ZM273.987 99.084L260.073 120.25H234.541L261.003 82.022L273.987 99.084Z" ++
+    "\"/></g>";
+
+const callback_icon_svg_prefix = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 180 180\">";
+const callback_svg_suffix = "</svg>";
+
+const callback_page_before_icon = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" ++
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
+    "<meta name=\"theme-color\" content=\"#000000\">" ++
+    "<link rel=\"icon\" href=\"data:image/svg+xml;base64,";
+
+const callback_page_after_icon = "\">" ++
+    "<title>fx</title><style>" ++
+    ":root{color-scheme:dark;font-family:\"Geist Mono\",ui-monospace,SFMono-Regular,Menlo,monospace;" ++
+    "font-size:15px;line-height:1.75}" ++
+    "*{box-sizing:border-box}" ++
+    "::selection{background:#ededed;color:#000}" ++
+    "body{margin:0;min-height:100vh;min-height:100svh;display:flex;flex-direction:column;" ++
+    "background:#000;color:#ededed;-webkit-font-smoothing:antialiased}" ++
+    "main{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 24px;text-align:center}" ++
+    ".brand{display:block;width:56px;height:56px;margin:0 auto 24px}" ++
+    "h1{margin:0 0 2px;font-size:17px;font-weight:700}" ++
+    "p{margin:0;color:#a1a1a1}" ++
+    "footer{display:flex;justify-content:flex-end;padding:32px 32px 40px;font-size:14px;color:#a1a1a1}" ++
+    "footer a{color:inherit;text-decoration:none;transition:color .15s}" ++
+    "footer a:hover,footer a:focus-visible{color:#ededed}" ++
+    "</style></head><body><main>" ++
+    "<svg class=\"brand\" width=\"64\" height=\"64\" viewBox=\"0 0 180 180\" fill=\"none\" " ++
+    "xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"fx\">";
+
+const callback_page_after_logo = "</svg><h1>";
+const callback_page_mid_heading = "</h1><p>";
+const callback_page_tail = "</p></main><footer><a href=\"https://vercel.com/labs\">Vercel Labs</a></footer></body></html>";
+
+const callback_icon_raw_len = callback_icon_svg_prefix.len + logo_shapes.len + callback_svg_suffix.len;
+const callback_icon_b64_len = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(callback_icon_raw_len);
+
+fn encodeCallbackIcon(out: *[callback_icon_b64_len]u8) []const u8 {
+    var raw: [callback_icon_raw_len]u8 = undefined;
+    @memcpy(raw[0..callback_icon_svg_prefix.len], callback_icon_svg_prefix);
+    @memcpy(raw[callback_icon_svg_prefix.len..][0..logo_shapes.len], logo_shapes);
+    @memcpy(raw[callback_icon_svg_prefix.len + logo_shapes.len ..], callback_svg_suffix);
+    const encoder = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=');
+    return encoder.encode(out, &raw);
+}
+
+pub fn writeResponse(stream: std.Io.net.Stream, outcome: Response, cors_origin: ?[]const u8) !void {
+    const status: []const u8 = switch (outcome) {
+        .ok => "200 OK",
+        .failed => "400 Bad Request",
+        .unrelated => "404 Not Found",
+    };
+    var buffer: [4096]u8 = undefined;
+    var writer = stream.writer(io_mod.getIo(), &buffer);
+    try writer.interface.print("HTTP/1.1 {s}\r\n", .{status});
+    if (cors_origin) |origin| {
+        try writer.interface.print("Access-Control-Allow-Origin: {s}\r\nVary: Origin\r\n", .{origin});
+    }
+    const headers =
+        "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n";
+    if (outcome == .unrelated) {
+        const body = "<!doctype html><title>Not found</title>Not found.";
+        try writer.interface.print(headers ++ "{s}", .{ body.len, body });
+    } else {
+        const title: []const u8 = if (outcome == .ok) "Authorization complete" else "Authorization failed";
+        const detail: []const u8 = if (outcome == .ok) "You can close this tab and return to fx." else "Return to fx for details.";
+        var icon_buf: [callback_icon_b64_len]u8 = undefined;
+        const icon = encodeCallbackIcon(&icon_buf);
+        const body_len = callback_page_before_icon.len + icon.len + callback_page_after_icon.len +
+            logo_shapes.len + callback_page_after_logo.len + title.len + callback_page_mid_heading.len +
+            detail.len + callback_page_tail.len;
+        try writer.interface.print(headers, .{body_len});
+        try writer.interface.writeAll(callback_page_before_icon);
+        try writer.interface.writeAll(icon);
+        try writer.interface.writeAll(callback_page_after_icon);
+        try writer.interface.writeAll(logo_shapes);
+        try writer.interface.writeAll(callback_page_after_logo);
+        try writer.interface.writeAll(title);
+        try writer.interface.writeAll(callback_page_mid_heading);
+        try writer.interface.writeAll(detail);
+        try writer.interface.writeAll(callback_page_tail);
+    }
+    try writer.interface.flush();
+}
+
+fn writePreflightResponse(stream: std.Io.net.Stream, origin: []const u8) !void {
+    var buffer: [1024]u8 = undefined;
+    var writer = stream.writer(io_mod.getIo(), &buffer);
+    try writer.interface.print(
+        "HTTP/1.1 204 No Content\r\n" ++
+            "Access-Control-Allow-Origin: {s}\r\n" ++
+            "Access-Control-Allow-Methods: GET\r\n",
+        .{origin},
+    );
+    try writer.interface.writeAll(
+        "Access-Control-Allow-Private-Network: true\r\n" ++
+            "Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Private-Network\r\n" ++
+            "Content-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    try writer.interface.flush();
+}
+
+fn setSocketTimeouts(socket: std.posix.socket_t) void {
+    const timeout = std.posix.timeval{ .sec = socket_timeout_seconds, .usec = 0 };
+    const receive_rc = std.c.setsockopt(
+        socket,
+        std.c.SOL.SOCKET,
+        std.c.SO.RCVTIMEO,
+        &timeout,
+        @sizeOf(std.posix.timeval),
+    );
+    if (receive_rc != 0) {
+        const err = std.posix.errno(receive_rc);
+        debug_trace.logf("auth", "OAuth callback receive timeout setup failed errno={s}", .{@tagName(err)});
+    }
+    const send_rc = std.c.setsockopt(
+        socket,
+        std.c.SOL.SOCKET,
+        std.c.SO.SNDTIMEO,
+        &timeout,
+        @sizeOf(std.posix.timeval),
+    );
+    if (send_rc != 0) {
+        const err = std.posix.errno(send_rc);
+        debug_trace.logf("auth", "OAuth callback send timeout setup failed errno={s}", .{@tagName(err)});
+    }
+}
+
+test "callback tab icon decodes to the fx logo" {
+    var icon_buf: [callback_icon_b64_len]u8 = undefined;
+    const encoded = encodeCallbackIcon(&icon_buf);
+    const decoder = std.base64.standard.Decoder;
+    var svg: [4096]u8 = undefined;
+    const len = try decoder.calcSizeForSlice(encoded);
+    try decoder.decode(svg[0..len], encoded);
+    try std.testing.expect(std.mem.startsWith(u8, svg[0..len], "<svg xmlns=\"http://www.w3.org/2000/svg\""));
+    try std.testing.expect(std.mem.find(u8, svg[0..len], logo_shapes) != null);
+}
+
+fn bindTestListener() !std.Io.net.Server {
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    return address.listen(io_mod.getIo(), .{ .reuse_address = true });
+}
+
+const TestCallback = struct {
+    code: []const u8,
+};
+
+fn parseTestCallback(
+    _: ?*anyopaque,
+    _: Allocator,
+    target: []const u8,
+) ParseResult(TestCallback) {
+    if (std.mem.eql(u8, target, "/callback?code=granted")) {
+        return .{ .accepted = .{ .code = "granted" } };
+    }
+    return .unrelated;
+}
+
+const CallbackProbe = struct {
+    port: u16,
+    requests: []const []const u8,
+
+    fn run(self: CallbackProbe) void {
+        const io = io_mod.getIo();
+        for (self.requests) |request| {
+            var address = std.Io.net.IpAddress.parse("127.0.0.1", self.port) catch return;
+            var stream = address.connect(io, .{ .mode = .stream }) catch return;
+            defer stream.close(io);
+            if (request.len == 0) continue;
+            var buffer: [512]u8 = undefined;
+            var writer = stream.writer(io, &buffer);
+            writer.interface.writeAll(request) catch return;
+            writer.interface.flush() catch return;
+            var read_buffer: [512]u8 = undefined;
+            var reader = stream.reader(io, &read_buffer);
+            _ = reader.interface.discardRemaining() catch {};
+        }
+    }
+};
+
+const ResetPreconnectProbe = struct {
+    port: u16,
+    request: []const u8,
+    hold_ms: u64,
+    connected: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ResetPreconnectProbe) void {
+        const io = io_mod.getIo();
+        var address = std.Io.net.IpAddress.parse("127.0.0.1", self.port) catch
+            return self.finish(true);
+        {
+            var reset_stream = address.connect(io, .{ .mode = .stream }) catch
+                return self.finish(true);
+            defer reset_stream.close(io);
+            const reset_on_close: std.posix.linger = .{
+                .onoff = 1,
+                .linger = 0,
+            };
+            std.posix.setsockopt(
+                reset_stream.socket.handle,
+                std.posix.SOL.SOCKET,
+                std.posix.SO.LINGER,
+                std.mem.asBytes(&reset_on_close),
+            ) catch return self.finish(true);
+            self.finish(false);
+            io_mod.sleep(self.hold_ms * std.time.ns_per_ms);
+        }
+
+        var stream = address.connect(io, .{ .mode = .stream }) catch return;
+        defer stream.close(io);
+        var buffer: [512]u8 = undefined;
+        var writer = stream.writer(io, &buffer);
+        writer.interface.writeAll(self.request) catch return;
+        writer.interface.flush() catch return;
+    }
+
+    fn finish(self: *ResetPreconnectProbe, failed: bool) void {
+        self.failed.store(failed, .release);
+        self.connected.store(true, .release);
+    }
+
+    fn waitUntilConnected(self: *ResetPreconnectProbe) !void {
+        while (!self.connected.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        try std.testing.expect(!self.failed.load(.acquire));
+    }
+};
+
+const HeldPreconnectProbe = struct {
+    port: u16,
+    request: []const u8 = "",
+    delivered: std.atomic.Value(bool) = .init(false),
+    release: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *HeldPreconnectProbe) void {
+        const io = io_mod.getIo();
+        var address = std.Io.net.IpAddress.parse("127.0.0.1", self.port) catch
+            return self.finish(true);
+        var idle = address.connect(io, .{ .mode = .stream }) catch
+            return self.finish(true);
+        defer idle.close(io);
+        if (self.request.len == 0) {
+            self.finish(false);
+            return self.wait();
+        }
+        var stream = address.connect(io, .{ .mode = .stream }) catch
+            return self.finish(true);
+        defer stream.close(io);
+        var buffer: [512]u8 = undefined;
+        var writer = stream.writer(io, &buffer);
+        writer.interface.writeAll(self.request) catch return self.finish(true);
+        writer.interface.flush() catch return self.finish(true);
+        self.finish(false);
+        self.wait();
+    }
+
+    fn finish(self: *HeldPreconnectProbe, failed: bool) void {
+        self.failed.store(failed, .release);
+        self.delivered.store(true, .release);
+    }
+
+    fn wait(self: *HeldPreconnectProbe) void {
+        while (!self.release.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+    }
+
+    fn waitUntilDelivered(self: *HeldPreconnectProbe) !void {
+        while (!self.delivered.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        try std.testing.expect(!self.failed.load(.acquire));
+    }
+};
+
+test "an idle callback connection keeps its deadline while signals interrupt the wait" {
+    var handles: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) return error.SocketPairFailed;
+    defer for (handles) |fd| {
+        _ = std.c.close(fd);
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+    const started_ms = io_mod.milliTimestamp();
+    try std.testing.expect(!try requestReadable(handles[0], .{ .caller = &cancel_flag }, started_ms + 300));
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    std.testing.expect(elapsed_ms < 1_000) catch |err| {
+        std.debug.print("the request wait took {d} ms against its 300 ms deadline\n", .{elapsed_ms});
+        return err;
+    };
+}
+
+test "browser callback outruns an idle preconnect held open" {
+    var listener = try bindTestListener();
+    defer listener.deinit(io_mod.getIo());
+
+    var probe = HeldPreconnectProbe{
+        .port = listener.socket.address.getPort(),
+        .request = "GET /callback?code=granted HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    };
+    const thread = try std.Thread.spawn(.{}, HeldPreconnectProbe.run, .{&probe});
+    defer thread.join();
+    defer probe.release.store(true, .release);
+    try probe.waitUntilDelivered();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const started_ms = io_mod.milliTimestamp();
+    var accepted = (try await(
+        TestCallback,
+        parseTestCallback,
+        std.testing.allocator,
+        &listener,
+        null,
+        &cancel_flag,
+        null,
+    )) orelse return error.CallbackNeverArrived;
+    defer accepted.deinit();
+    try std.testing.expectEqualStrings("granted", accepted.callback.code);
+    try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
+}
+
+test "browser callback cancels while an idle preconnect is open" {
+    var listener = try bindTestListener();
+    defer listener.deinit(io_mod.getIo());
+
+    var probe = HeldPreconnectProbe{ .port = listener.socket.address.getPort() };
+    const thread = try std.Thread.spawn(.{}, HeldPreconnectProbe.run, .{&probe});
+    defer thread.join();
+    defer probe.release.store(true, .release);
+    try probe.waitUntilDelivered();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const Flip = struct {
+        fn run(flag: *std.atomic.Value(bool)) void {
+            io_mod.sleep(20 * std.time.ns_per_ms);
+            flag.store(true, .seq_cst);
+        }
+    };
+    const flip = try std.Thread.spawn(.{}, Flip.run, .{&cancel_flag});
+    defer flip.join();
+
+    const started_ms = io_mod.milliTimestamp();
+    try std.testing.expectError(
+        error.Cancelled,
+        await(
+            TestCallback,
+            parseTestCallback,
+            std.testing.allocator,
+            &listener,
+            null,
+            &cancel_flag,
+            null,
+        ),
+    );
+    try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
+}
+
+test "browser callback survives unrelated requests before the redirect" {
+    var listener = try bindTestListener();
+    var listener_open = true;
+    defer if (listener_open) listener.deinit(io_mod.getIo());
+    const port = listener.socket.address.getPort();
+
+    const requests = [_][]const u8{
+        "",
+        "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "GET /unrelated?code=nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "GET /callback?code=granted HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    };
+    const probe = CallbackProbe{ .port = port, .requests = &requests };
+    const thread = try std.Thread.spawn(.{}, CallbackProbe.run, .{probe});
+    defer {
+        listener.deinit(io_mod.getIo());
+        listener_open = false;
+        thread.join();
+    }
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var accepted = (try await(
+        TestCallback,
+        parseTestCallback,
+        std.testing.allocator,
+        &listener,
+        null,
+        &cancel_flag,
+        null,
+    )) orelse return error.CallbackNeverArrived;
+    defer accepted.deinit();
+    try accepted.respond(.ok);
+    try std.testing.expectEqualStrings("granted", accepted.callback.code);
+}
+
+fn expectResetPreconnectSurvives(hold_ms: u64) !void {
+    var listener = try bindTestListener();
+    defer listener.deinit(io_mod.getIo());
+
+    var probe = ResetPreconnectProbe{
+        .port = listener.socket.address.getPort(),
+        .request = "GET /callback?code=granted HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        .hold_ms = hold_ms,
+    };
+    const thread = try std.Thread.spawn(.{}, ResetPreconnectProbe.run, .{&probe});
+    defer thread.join();
+    try probe.waitUntilConnected();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var accepted = (try await(
+        TestCallback,
+        parseTestCallback,
+        std.testing.allocator,
+        &listener,
+        null,
+        &cancel_flag,
+        null,
+    )) orelse return error.CallbackNeverArrived;
+    defer accepted.deinit();
+    try std.testing.expectEqualStrings("granted", accepted.callback.code);
+}
+
+test "browser callback survives a reset preconnect before the redirect" {
+    try expectResetPreconnectSurvives(100);
+}
+
+test "browser callback survives a reset queued before accept" {
+    try expectResetPreconnectSurvives(0);
+}
+
+const CorsCallbackProbe = struct {
+    port: u16,
+    preflight_response: [1024]u8 = undefined,
+    preflight_len: usize = 0,
+    callback_response: [16384]u8 = undefined,
+    callback_len: usize = 0,
+    failed: bool = false,
+
+    fn run(self: *CorsCallbackProbe) void {
+        self.preflight_len = self.exchange(
+            "OPTIONS /callback HTTP/1.1\r\n" ++
+                "Host: 127.0.0.1\r\n" ++
+                "Origin: https://accounts.x.ai\r\n" ++
+                "Access-Control-Request-Method: GET\r\n" ++
+                "Access-Control-Request-Private-Network: true\r\n\r\n",
+            &self.preflight_response,
+        ) orelse return self.markFailed();
+        self.callback_len = self.exchange(
+            "GET /callback?code=granted HTTP/1.1\r\n" ++
+                "Host: 127.0.0.1\r\n" ++
+                "Origin: https://accounts.x.ai\r\n\r\n",
+            &self.callback_response,
+        ) orelse return self.markFailed();
+    }
+
+    fn exchange(self: *CorsCallbackProbe, request: []const u8, response: []u8) ?usize {
+        const io = io_mod.getIo();
+        var address = std.Io.net.IpAddress.parse("127.0.0.1", self.port) catch return null;
+        var stream = address.connect(io, .{ .mode = .stream }) catch return null;
+        defer stream.close(io);
+        var write_buffer: [1024]u8 = undefined;
+        var writer = stream.writer(io, &write_buffer);
+        writer.interface.writeAll(request) catch return null;
+        writer.interface.flush() catch return null;
+
+        var read_buffer: [1024]u8 = undefined;
+        var reader = stream.reader(io, &read_buffer);
+        return reader.interface.readSliceShort(response) catch return null;
+    }
+
+    fn markFailed(self: *CorsCallbackProbe) void {
+        self.failed = true;
+    }
+};
+
+test "browser callback permits the xAI CORS private-network preflight" {
+    var listener = try bindTestListener();
+    var listener_open = true;
+    defer if (listener_open) listener.deinit(io_mod.getIo());
+
+    var probe = CorsCallbackProbe{ .port = listener.socket.address.getPort() };
+    {
+        const thread = try std.Thread.spawn(.{}, CorsCallbackProbe.run, .{&probe});
+        defer {
+            listener.deinit(io_mod.getIo());
+            listener_open = false;
+            thread.join();
+        }
+
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var accepted = (try await(
+            TestCallback,
+            parseTestCallback,
+            std.testing.allocator,
+            &listener,
+            null,
+            &cancel_flag,
+            "https://accounts.x.ai",
+        )) orelse return error.CallbackNeverArrived;
+        defer accepted.deinit();
+        try accepted.respond(.ok);
+    }
+
+    try std.testing.expect(!probe.failed);
+    const preflight = probe.preflight_response[0..probe.preflight_len];
+    try std.testing.expect(std.mem.startsWith(u8, preflight, "HTTP/1.1 204 No Content\r\n"));
+    try std.testing.expect(std.mem.find(u8, preflight, "Access-Control-Allow-Origin: https://accounts.x.ai\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, preflight, "Access-Control-Allow-Methods: GET\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, preflight, "Access-Control-Allow-Private-Network: true\r\n") != null);
+    const callback = probe.callback_response[0..probe.callback_len];
+    try std.testing.expect(std.mem.startsWith(u8, callback, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.find(u8, callback, "Access-Control-Allow-Origin: https://accounts.x.ai\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, callback, "Content-Type: text/html; charset=utf-8\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, callback, "<h1>Authorization complete</h1>") != null);
+    try std.testing.expect(std.mem.find(u8, callback, "background:#000") != null);
+    try std.testing.expect(std.mem.find(u8, callback, "Content-Security-Policy: default-src 'none'; img-src data:;") != null);
+    try std.testing.expect(std.mem.find(u8, callback, "<link rel=\"icon\" href=\"data:image/svg+xml;base64,") != null);
+    try std.testing.expect(std.mem.find(u8, callback, "<svg class=\"brand\"") != null);
+    try std.testing.expect(std.mem.find(u8, callback, "</p></main><footer>") != null);
+    try std.testing.expect(std.mem.endsWith(u8, callback, "<a href=\"https://vercel.com/labs\">Vercel Labs</a></footer></body></html>"));
+}
+
+test "a callback request gives its target back without the authorization code" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "AUTH_CODE_MARK" };
+    const alloc = scan.allocator();
+    var request: Request = .{
+        .kind = .callback,
+        .target = try alloc.dupe(u8, "/callback?code=AUTH_CODE_MARK&state=s"),
+    };
+    request.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "a form callback gives back no block that still holds the authorization code" {
+    const oauth = @import("oauth.zig");
+    var listener = try bindTestListener();
+    var listener_open = true;
+    defer if (listener_open) listener.deinit(io_mod.getIo());
+    const port = listener.socket.address.getPort();
+    const origin = "https://fx.sh";
+    const body = "state=S1&code=AUTH_CODE_MARK%2Bplus";
+    var request_buf: [512]u8 = undefined;
+    const request = try std.mem.print(&request_buf, "POST /slack/oauth/callback HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: {s}\r\n" ++
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ port, origin, body.len, body });
+    const requests = [_][]const u8{request};
+    const probe = CallbackProbe{ .port = port, .requests = &requests };
+    const thread = try std.Thread.spawn(.{}, CallbackProbe.run, .{probe});
+    defer {
+        listener.deinit(io_mod.getIo());
+        listener_open = false;
+        thread.join();
+    }
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "AUTH_CODE_MARK" };
+    const alloc = scan.allocator();
+    var context: oauth.FormCallbackContext = .{
+        .expected_state = "S1",
+        .invalid_error = error.InvalidTestFormCallback,
+        .max_value_bytes = 256,
+    };
+    {
+        var accepted = (try await_form(oauth.FormCallback, oauth.parseFormCallback, alloc, &listener, &context, null, null, origin)) orelse
+            return error.CallbackNeverArrived;
+        defer accepted.deinit();
+        defer accepted.callback.deinit(alloc);
+        try accepted.respond(.ok);
+        try std.testing.expectEqualStrings("AUTH_CODE_MARK+plus", accepted.callback.code.?);
+    }
+    try scan.expectWiped();
+}

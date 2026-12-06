@@ -1,0 +1,1203 @@
+const std = @import("std");
+const core = @import("../core/auth.zig");
+const discovery = @import("discovery.zig");
+const oauth = @import("oauth.zig");
+const http = @import("../io/http.zig");
+const trace = @import("../io/trace.zig");
+const wire = @import("../protocol/wire.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const Options = struct {
+    client_id: ?[]const u8 = null,
+    client_secret: ?[]const u8 = null,
+    client_metadata_url: ?[]const u8 = null,
+    client_name: []const u8 = "fx",
+    flow: core.FlowConfig = .{},
+    saved: ?[]const u8 = null,
+    resource: ?[]const u8 = null,
+    scopes: ?[]const u8 = null,
+    refresh_via_host: bool = false,
+};
+
+pub const Failure = enum {
+    discovery,
+    registration,
+    response,
+    mismatch,
+    redemption,
+    cancelled,
+    refused,
+    insecure_endpoint,
+    internal_endpoint,
+    metadata_not_json,
+};
+
+pub const Rejected = struct {
+    status: u16,
+    code: ?[]const u8 = null,
+    description: ?[]const u8 = null,
+};
+
+pub const Action = union(enum) {
+    post: struct { key: u64, token: u32 },
+    give_up: struct { key: u64, why: core.GiveUp },
+    needs_sign_in: struct { step_up: bool, refused: ?oauth.Refusal = null, rejected: ?Rejected = null },
+    authorize: []const u8,
+    signed_in,
+    sign_in_failed: struct { why: Failure, message: ?[]const u8 = null },
+    save,
+    refresh_due,
+    refresh_ended,
+};
+
+pub const Ending = union(enum) {
+    answered,
+    rejected: struct { status: u16, challenge: []const u8 },
+    forgotten,
+};
+
+pub const fetch_base: u64 = 3 << 62;
+
+const Stage = enum { idle, probe, resource_metadata, server_metadata, registration, token };
+
+const Credential = struct {
+    token_endpoint: []const u8,
+    revocation_endpoint: ?[]const u8 = null,
+    resource: []const u8,
+    client: oauth.Client,
+};
+
+pub const Auth = struct {
+    gpa: Allocator,
+    io: std.Io,
+    options: Options,
+    client: *http.Client,
+    server_url: []const u8,
+    trace: ?*trace.Writer,
+    gate: core.Gate = .{},
+    flow: core.Flow,
+    keep: std.heap.ArenaAllocator,
+    flow_arena: std.heap.ArenaAllocator,
+    cred_arena: std.heap.ArenaAllocator,
+    issuers: [core.max_issuers][]const u8 = undefined,
+    issuer_count: u8 = 0,
+    registrations: [core.max_issuers]?oauth.Registration = @splat(null),
+    scopes: oauth.ScopeSet = .{},
+    access: ?[]u8 = null,
+    refresh_token: ?[]u8 = null,
+    bearer: ?[]u8 = null,
+    expires_at_ms: ?i64 = null,
+    skew_ms: i64 = 30_000,
+    cred: ?Credential = null,
+    challenge_url: ?[]u8 = null,
+    announced: bool = false,
+    stage: Stage = .idle,
+    redirect_uri: []const u8 = "",
+    candidates: []const []const u8 = &.{},
+    candidate: usize = 0,
+    prm: ?discovery.ResourceMetadata = null,
+    meta: ?discovery.ServerMetadata = null,
+    pkce: oauth.Pkce = undefined,
+    state: [43]u8 = undefined,
+    authorization_url: []const u8 = "",
+    response_error: ?[]const u8 = null,
+    token_error: ?[]const u8 = null,
+    discovery_refusal: ?enum { insecure, internal, not_json } = null,
+    refused_media: []const u8 = "",
+    pending_code: ?[]const u8 = null,
+    flow_key: u64 = 0,
+    refresh_key: u64 = 0,
+    refresh_due: bool = false,
+    refusal: ?oauth.Refusal = null,
+    rejection_status: u16 = 0,
+    rejection_code: [discovery.max_error_bytes]u8 = undefined,
+    rejection_code_len: u8 = 0,
+    rejection_text: [discovery.max_description_bytes]u8 = undefined,
+    rejection_text_len: u16 = 0,
+    revoke_key: u64 = 0,
+    revoke_answer: ?u16 = null,
+    next_key: u64 = fetch_base,
+    actions: std.ArrayList(Action) = .empty,
+
+    pub fn init(io: std.Io, gpa: Allocator, client: *http.Client, server_url: []const u8, options: Options, tracer: ?*trace.Writer) Auth {
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .options = options,
+            .client = client,
+            .server_url = server_url,
+            .trace = tracer,
+            .flow = .{ .config = options.flow },
+            .keep = .init(gpa),
+            .flow_arena = .init(gpa),
+            .cred_arena = .init(gpa),
+        };
+    }
+
+    pub fn deinit(a: *Auth) void {
+        a.dropTokens();
+        if (a.challenge_url) |u| a.gpa.free(u);
+        a.keep.deinit();
+        a.flow_arena.deinit();
+        a.cred_arena.deinit();
+        a.actions.deinit(a.gpa);
+    }
+
+    pub fn drain(a: *Auth) []const Action {
+        defer a.actions.clearRetainingCapacity();
+        return a.actions.items;
+    }
+
+    pub fn authorization(a: *const Auth, token: u32) ?[]const u8 {
+        return if (token != 0 and token == a.gate.gen and a.gate.held) a.bearer else null;
+    }
+
+    pub fn beforeSend(a: *Auth, key: u64) Error!void {
+        const expiring = if (a.expires_at_ms) |at| a.now() +| a.skew_ms >= at else false;
+        try a.stepGate(.{ .send = .{ .key = key, .expiring = expiring } });
+    }
+
+    pub fn ended(a: *Auth, key: u64, how: Ending) Error!bool {
+        switch (how) {
+            .answered => {
+                a.rejection_status = 0;
+                try a.stepGate(.{ .accepted = key });
+                if (a.flow.auths > 0 and a.flow.token_issuer != 0) try a.stepFlow(.accepted);
+            },
+            .forgotten => try a.stepGate(.{ .forget = key }),
+            .rejected => |r| {
+                const c = try a.takeChallenge(r.challenge);
+                if (r.status == 401) if (a.gate.find(key)) |sent| if (sent.g > 0 and sent.g == a.gate.token()) a.keepRejection(r.status, c);
+                if (r.status == 403) {
+                    if (!c.insufficient_scope) {
+                        try a.stepGate(.{ .accepted = key });
+                        return false;
+                    }
+                    try a.stepFlow(.{ .challenged = try a.challengeScopes(c.scope) });
+                    try a.stepGate(.{ .accepted = key });
+                    try a.actions.append(a.gpa, .save);
+                    try a.announce(true);
+                    try a.actions.append(a.gpa, .{ .give_up = .{ .key = key, .why = .needs_sign_in } });
+                    return true;
+                }
+                try a.stepFlow(.{ .challenged = try a.challengeScopes(c.scope) });
+                try a.stepGate(.{ .rejected = key });
+            },
+        }
+        return true;
+    }
+
+    fn takeChallenge(a: *Auth, raw: []const u8) Error!discovery.Challenge {
+        const c = (try discovery.parseChallenge(a.flow_arena.allocator(), raw)) orelse discovery.Challenge{};
+        if (c.resource_metadata) |url| {
+            if (a.challenge_url) |old| a.gpa.free(old);
+            a.challenge_url = try a.gpa.dupe(u8, url);
+        }
+        return c;
+    }
+
+    fn challengeScopes(a: *Auth, list: ?[]const u8) Allocator.Error!u32 {
+        const configured = a.options.scopes orelse return a.scopeBits(list);
+        return try a.scopeBits(configured) | try a.scopeBits(list);
+    }
+
+    fn scopeBits(a: *Auth, list: ?[]const u8) Allocator.Error!u32 {
+        return a.scopes.ofList(a.keep.allocator(), list orelse return 0);
+    }
+
+    fn stepGate(a: *Auth, event: core.GateEvent) Error!void {
+        var out: core.GateOutput = .{};
+        a.gate.step(event, &out);
+        if (trace.on(a.trace)) |t| try core.writeGateTrace(t, "remote", &a.gate, &out);
+        for (out.effects()) |effect| switch (effect) {
+            .post => |p| try a.actions.append(a.gpa, .{ .post = .{ .key = p.key, .token = p.token } }),
+            .refresh => try a.startRefresh(),
+            .give_up => |g| {
+                if (g.why == .needs_sign_in) try a.announce(false);
+                try a.actions.append(a.gpa, .{ .give_up = .{ .key = g.key, .why = g.why } });
+            },
+        };
+        if (a.refresh_due and !a.gate.refreshing) {
+            a.refresh_due = false;
+            try a.actions.append(a.gpa, .refresh_ended);
+        }
+    }
+
+    fn announce(a: *Auth, step_up: bool) Allocator.Error!void {
+        if (a.announced) return;
+        a.announced = true;
+        try a.actions.append(a.gpa, .{
+            .needs_sign_in = .{
+                .step_up = step_up,
+                .refused = if (step_up) null else a.refusal,
+                .rejected = if (step_up or a.refusal != null) null else a.rejection(),
+            },
+        });
+    }
+
+    fn keepRejection(a: *Auth, status: u16, c: discovery.Challenge) void {
+        a.rejection_status = status;
+        a.rejection_code_len = 0;
+        a.rejection_text_len = 0;
+        if (c.error_code) |code| {
+            a.rejection_code_len = @intCast(@min(code.len, a.rejection_code.len));
+            @memcpy(a.rejection_code[0..a.rejection_code_len], code[0..a.rejection_code_len]);
+        }
+        if (c.description) |text| {
+            a.rejection_text_len = @intCast(@min(text.len, a.rejection_text.len));
+            @memcpy(a.rejection_text[0..a.rejection_text_len], text[0..a.rejection_text_len]);
+        }
+    }
+
+    pub fn rejection(a: *const Auth) ?Rejected {
+        if (a.rejection_status == 0) return null;
+        return .{
+            .status = a.rejection_status,
+            .code = if (a.rejection_code_len > 0) a.rejection_code[0..a.rejection_code_len] else null,
+            .description = if (a.rejection_text_len > 0) a.rejection_text[0..a.rejection_text_len] else null,
+        };
+    }
+
+    fn startRefresh(a: *Auth) Error!void {
+        if (!a.options.refresh_via_host) return a.sendRefresh();
+        a.refresh_due = true;
+        try a.actions.append(a.gpa, .refresh_due);
+    }
+
+    pub fn refreshNow(a: *Auth) Error!void {
+        if (!a.refresh_due) return;
+        a.refresh_due = false;
+        try a.sendRefresh();
+    }
+
+    fn sendRefresh(a: *Auth) Error!void {
+        const cred = a.cred orelse return a.refreshEnded(.failed);
+        const token = a.refresh_token orelse return a.refreshEnded(.failed);
+        var body: std.Io.Writer.Allocating = .init(a.gpa);
+        defer body.deinit();
+        try oauth.writeTokenRequest(&body.writer, .{ .refresh = token }, cred.resource, cred.client);
+        a.refresh_key = a.newKey();
+        a.post(a.refresh_key, cred.token_endpoint, body.written(), "application/x-www-form-urlencoded", try oauth.basicAuthorization(a.flow_arena.allocator(), cred.client)) catch
+            return a.refreshEnded(.failed);
+    }
+
+    fn refreshEnded(a: *Auth, how: core.Refreshed) Error!void {
+        a.refresh_key = 0;
+        if (how == .refused) {
+            a.dropTokens();
+            try a.actions.append(a.gpa, .save);
+        }
+        try a.stepGate(.{ .refreshed = how });
+        if (a.options.refresh_via_host) try a.actions.append(a.gpa, .refresh_ended);
+    }
+
+    pub fn signIn(a: *Auth, redirect_uri: []const u8) Error!void {
+        if (!discovery.secureOrLoopback(redirect_uri)) return error.InvalidRedirect;
+        if (a.flow.phase == .idle) {
+            if (a.stage == .probe) return;
+            _ = a.flow_arena.reset(.retain_capacity);
+            a.token_error = null;
+            a.redirect_uri = try a.flow_arena.allocator().dupe(u8, redirect_uri);
+            if (a.challenge_url == null) {
+                a.stage = .probe;
+                a.flow_key = a.newKey();
+                a.client.fetch(a.flow_key, .post, a.server_url, probe_body, "application/json", &.{.{ .name = "accept", .value = "application/json, text/event-stream" }}) catch {
+                    a.stage = .idle;
+                    return a.stepFlow(.sign_in);
+                };
+                return;
+            }
+        }
+        try a.stepFlow(.sign_in);
+    }
+
+    const probe_body = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"server/discover\",\"params\":{}}";
+
+    pub fn finishSignIn(a: *Auth, callback: []const u8) Error!void {
+        if (a.flow.phase != .authorizing) return;
+        const issuer = a.issuers[a.flow.flow_issuer - 1];
+        const fa = a.flow_arena.allocator();
+        const r = oauth.parseResponse(fa, callback, a.redirect_uri) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => oauth.Response{},
+        };
+        a.response_error = if (r.err_description) |d| oauth.descriptionText(d) orelse r.err else r.err;
+        a.pending_code = r.code;
+        try a.stepFlow(.{ .responded = oauth.checkResponse(r, &a.state, issuer, a.meta.?.iss_supported) });
+    }
+
+    pub fn cancelSignIn(a: *Auth) Error!void {
+        if (a.stage == .probe) {
+            a.client.cancel(a.flow_key);
+            a.flow_key = 0;
+            a.stage = .idle;
+            return a.actions.append(a.gpa, .{ .sign_in_failed = .{ .why = .cancelled } });
+        }
+        if (a.flow.phase != .idle) try a.stepFlow(.cancel);
+    }
+
+    pub fn signOut(a: *Auth) Error!void {
+        if (a.cred) |cred| if (cred.revocation_endpoint) |endpoint| if (a.refresh_token orelse a.access) |token| {
+            var body: std.Io.Writer.Allocating = .init(a.gpa);
+            defer body.deinit();
+            const hint = if (a.refresh_token != null) "refresh_token" else "access_token";
+            try oauth.writeTokenRequest(&body.writer, .{ .revoke = .{ .token = token, .hint = hint } }, "", cred.client);
+            const key = a.newKey();
+            a.revoke_key = key;
+            a.revoke_answer = null;
+            a.post(key, endpoint, body.written(), "application/x-www-form-urlencoded", try oauth.basicAuthorization(a.flow_arena.allocator(), cred.client)) catch {
+                a.revoke_key = 0;
+            };
+        };
+        a.dropTokens();
+        a.rejection_status = 0;
+        try a.actions.append(a.gpa, .save);
+        try a.stepFlow(.signed_out);
+        try a.stepGate(.signed_out);
+    }
+
+    pub fn discardLogin(a: *Auth) Error!void {
+        a.dropTokens();
+        a.rejection_status = 0;
+        try a.stepFlow(.signed_out);
+        try a.stepGate(.signed_out);
+    }
+
+    pub fn save(a: *const Auth, w: *std.Io.Writer) std.Io.Writer.Error!bool {
+        const cred = a.cred orelse return false;
+        const access = a.access orelse return false;
+        var json: std.json.Stringify = .{ .writer = w };
+        var granted: [oauth.max_scopes][]const u8 = undefined;
+        var owed: [oauth.max_scopes][]const u8 = undefined;
+        try json.write(.{
+            .access = access,
+            .refresh = a.refresh_token,
+            .expires_at_ms = a.expires_at_ms,
+            .skew_ms = a.skew_ms,
+            .token_endpoint = cred.token_endpoint,
+            .revocation_endpoint = cred.revocation_endpoint,
+            .resource = cred.resource,
+            .client_id = cred.client.id,
+            .client_secret = cred.client.secret,
+            .method = @tagName(cred.client.method),
+            .scope = a.scopes.namesOf(a.flow.granted, &granted),
+            .step_up = a.scopes.namesOf(a.flow.challenge & ~a.flow.granted, &owed),
+        });
+        return true;
+    }
+
+    pub fn restore(a: *Auth, saved: []const u8) Error!bool {
+        const names = [_][]const u8{ "access", "refresh", "expires_at_ms", "skew_ms", "token_endpoint", "revocation_endpoint", "resource", "client_id", "client_secret", "method", "scope", "step_up" };
+        var raw: [names.len]?[]const u8 = undefined;
+        wire.objectFields(saved, &names, &raw) catch return false;
+        var scratch: std.heap.ArenaAllocator = .init(a.gpa);
+        defer scratch.deinit();
+        var text: [names.len]?[]const u8 = undefined;
+        for (raw, &text) |r, *t| t.* = if (r) |v| try wire.decodeString(scratch.allocator(), v) else null;
+        const access = text[0] orelse return false;
+        if (!oauth.validToken(access)) return false;
+        const method = std.meta.stringToEnum(oauth.Method, text[9] orelse return false) orelse return false;
+        const token_endpoint = text[4] orelse return false;
+        if (!discovery.fetchable(token_endpoint, a.server_url)) return false;
+        if (text[5]) |revocation| if (!discovery.fetchable(revocation, a.server_url)) return false;
+        const resource = text[6] orelse return false;
+        const client_id = text[7] orelse return false;
+        _ = a.cred_arena.reset(.retain_capacity);
+        const ca = a.cred_arena.allocator();
+        a.cred = .{
+            .token_endpoint = try ca.dupe(u8, token_endpoint),
+            .revocation_endpoint = if (text[5]) |v| try ca.dupe(u8, v) else null,
+            .resource = try ca.dupe(u8, resource),
+            .client = .{ .id = try ca.dupe(u8, client_id), .secret = if (text[8]) |v| try ca.dupe(u8, v) else null, .method = method },
+        };
+        a.dropTokens();
+        try a.storeTokens(.{ .access = access, .refresh = text[1], .expires_in = null });
+        a.expires_at_ms = if (raw[2]) |v| std.fmt.parseInt(i64, v, 10) catch null else null;
+        if (raw[3]) |v| a.skew_ms = std.fmt.parseInt(i64, v, 10) catch a.skew_ms;
+        a.flow.granted = if (raw[10]) |v| try a.scopes.ofArray(a.keep.allocator(), v) else 0;
+        a.flow.challenge = if (raw[11]) |v| try a.scopes.ofArray(a.keep.allocator(), v) else 0;
+        a.announced = false;
+        a.refusal = null;
+        a.rejection_status = 0;
+        try a.stepGate(.{ .signed_in = .{ .refreshable = a.refresh_token != null } });
+        return true;
+    }
+
+    fn stepFlow(a: *Auth, event: core.FlowEvent) Error!void {
+        var out: core.FlowOutput = .{};
+        a.flow.step(event, &out);
+        if (trace.on(a.trace)) |t| try core.writeFlowTrace(t, "remote", &a.flow, &out);
+        for (out.effects()) |effect| switch (effect) {
+            .discover => {
+                a.prm = null;
+                a.meta = null;
+                a.discovery_refusal = null;
+                a.refused_media = "";
+                a.candidates = try discovery.resourceMetadataUrls(a.flow_arena.allocator(), a.server_url, a.challenge_url);
+                a.candidate = 0;
+                try a.fetchCandidate(.resource_metadata);
+            },
+            .register => try a.register(),
+            .authorize => |mask| try a.authorize(mask),
+            .redeem => try a.redeem(),
+            .drop_token => {
+                a.dropTokens();
+                try a.actions.append(a.gpa, .save);
+                try a.stepGate(.signed_out);
+            },
+            .signed_in => {
+                a.announced = false;
+                a.refusal = null;
+                a.rejection_status = 0;
+                try a.stepGate(.{ .signed_in = .{ .refreshable = a.refresh_token != null } });
+                try a.actions.append(a.gpa, .signed_in);
+            },
+            .failed => |f| {
+                a.stage = .idle;
+                const why: Failure = switch (f.stage) {
+                    .response => if (f.show_error) .response else .mismatch,
+                    inline else => |s| @field(Failure, @tagName(s)),
+                };
+                const refusal = if (why == .discovery) a.discovery_refusal else null;
+                try a.actions.append(a.gpa, .{ .sign_in_failed = .{
+                    .why = if (refusal) |r| switch (r) {
+                        .insecure => .insecure_endpoint,
+                        .internal => .internal_endpoint,
+                        .not_json => .metadata_not_json,
+                    } else why,
+                    .message = if (f.show_error) a.response_error else if (f.stage == .redemption) a.token_error else if (refusal == .not_json) a.refused_media else null,
+                } });
+            },
+            .refused => try a.actions.append(a.gpa, .{ .sign_in_failed = .{ .why = .refused } }),
+        };
+    }
+
+    fn fetchCandidate(a: *Auth, stage: Stage) Error!void {
+        while (a.candidate < a.candidates.len) {
+            const url = a.candidates[a.candidate];
+            a.candidate += 1;
+            if (stage == .server_metadata) if (discovery.refusal(url, a.server_url)) |r| {
+                a.discovery_refusal = switch (r) {
+                    .insecure => .insecure,
+                    .internal => .internal,
+                };
+                continue;
+            };
+            a.stage = stage;
+            a.flow_key = a.newKey();
+            a.client.fetch(a.flow_key, .get, url, null, "", &.{.{ .name = "accept", .value = "application/json" }}) catch continue;
+            return;
+        }
+        a.stage = .idle;
+        try a.stepFlow(.{ .discovered = .{ .issuer = 0, .scopes = 0 } });
+    }
+
+    fn register(a: *Auth) Error!void {
+        const meta = a.meta.?;
+        const issuer = a.flow.flow_issuer;
+        if (a.options.client_id) |id| {
+            a.registrations[issuer - 1] = .{ .client_id = id, .client_secret = a.options.client_secret };
+            return a.stepFlow(.{ .registered = true });
+        }
+        if (meta.cimd_supported) if (a.options.client_metadata_url) |url| {
+            a.registrations[issuer - 1] = .{ .client_id = url, .method = .none };
+            return a.stepFlow(.{ .registered = true });
+        };
+        const endpoint = meta.registration_endpoint orelse return a.stepFlow(.{ .registered = false });
+        var body: std.Io.Writer.Allocating = .init(a.gpa);
+        defer body.deinit();
+        try oauth.writeRegistration(&body.writer, a.options.client_name, a.redirect_uri);
+        a.stage = .registration;
+        a.flow_key = a.newKey();
+        a.post(a.flow_key, endpoint, body.written(), "application/json", null) catch return a.stepFlow(.{ .registered = false });
+    }
+
+    fn authorize(a: *Auth, mask: u32) Error!void {
+        const fa = a.flow_arena.allocator();
+        const meta = a.meta.?;
+        const reg = a.registrations[a.flow.flow_issuer - 1].?;
+        var random: [64]u8 = undefined;
+        a.io.random(&random);
+        a.pkce = .init(random[0..32].*);
+        a.state = oauth.state(random[32..64].*);
+        const offline = if (meta.scopes) |s| (wire.arrayHasString(s, "offline_access") catch false) else false;
+        var url: std.Io.Writer.Allocating = .init(fa);
+        try oauth.writeAuthorizationUrl(&url.writer, .{
+            .endpoint = meta.authorization_endpoint,
+            .client_id = reg.client_id,
+            .redirect_uri = a.redirect_uri,
+            .scope = try a.scopes.list(fa, mask, offline),
+            .state = &a.state,
+            .challenge = &a.pkce.challenge,
+            .resource = a.tokenResource(),
+        });
+        a.authorization_url = url.written();
+        try a.actions.append(a.gpa, .{ .authorize = a.authorization_url });
+    }
+
+    fn tokenResource(a: *const Auth) []const u8 {
+        const own = a.prm.?.resource;
+        const wanted = a.options.resource orelse return own;
+        return if (std.mem.eql(u8, std.mem.trimEnd(u8, wanted, "/"), std.mem.trimEnd(u8, own, "/"))) wanted else own;
+    }
+
+    fn redeem(a: *Auth) Error!void {
+        const meta = a.meta.?;
+        const reg = a.registrations[a.flow.flow_issuer - 1].?;
+        const client: oauth.Client = .{ .id = reg.client_id, .secret = reg.client_secret, .method = oauth.chooseMethod(reg.method, reg.client_secret != null, meta.auth_methods) };
+        var body: std.Io.Writer.Allocating = .init(a.gpa);
+        defer body.deinit();
+        try oauth.writeTokenRequest(&body.writer, .{ .code = .{ .code = a.pending_code.?, .verifier = &a.pkce.verifier, .redirect_uri = a.redirect_uri } }, a.tokenResource(), client);
+        a.stage = .token;
+        a.flow_key = a.newKey();
+        a.post(a.flow_key, meta.token_endpoint, body.written(), "application/x-www-form-urlencoded", try oauth.basicAuthorization(a.flow_arena.allocator(), client)) catch {
+            a.token_error = "its token endpoint couldn't be reached";
+            return a.stepFlow(.{ .redeemed = false });
+        };
+    }
+
+    pub fn revoking(a: *const Auth) ?u64 {
+        return if (a.revoke_key == 0) null else a.revoke_key;
+    }
+
+    pub fn revocationAnswer(a: *const Auth) ?u16 {
+        return a.revoke_answer;
+    }
+
+    pub fn fetched(a: *Auth, key: u64, status: u16, media: []const u8, challenge: ?[]const u8, answer: []const u8) Error!bool {
+        if (key == 0) return false;
+        if (key == a.revoke_key) {
+            a.revoke_key = 0;
+            a.revoke_answer = status;
+            return true;
+        }
+        if (key == a.refresh_key) {
+            try a.onRefreshAnswer(status, answer);
+            return true;
+        }
+        if (key != a.flow_key) return key >= fetch_base;
+        a.flow_key = 0;
+        const fa = a.flow_arena.allocator();
+        const body = try (if (a.stage == .registration) a.keep.allocator() else fa).dupe(u8, answer);
+        if ((a.stage == .resource_metadata or a.stage == .server_metadata) and status == 200 and !http.isJson(media)) {
+            a.discovery_refusal = .not_json;
+            a.refused_media = try fa.dupe(u8, media);
+            try a.fetchCandidate(a.stage);
+            return true;
+        }
+        switch (a.stage) {
+            .idle => {},
+            .probe => {
+                a.stage = .idle;
+                if (status == 401 or status == 403) if (challenge) |raw| {
+                    const c = try a.takeChallenge(raw);
+                    try a.stepFlow(.{ .challenged = try a.challengeScopes(c.scope) | a.flow.challenge });
+                };
+                try a.stepFlow(.sign_in);
+            },
+            .resource_metadata => {
+                if (status == 200) if (discovery.parseResourceMetadata(fa, body, a.server_url)) |prm| {
+                    a.prm = prm;
+                    a.candidates = try discovery.serverMetadataUrls(fa, prm.issuer);
+                    a.candidate = 0;
+                    try a.fetchCandidate(.server_metadata);
+                    return true;
+                } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+                try a.fetchCandidate(.resource_metadata);
+            },
+            .server_metadata => {
+                const prm = a.prm.?;
+                if (status == 200) if (discovery.parseServerMetadata(fa, body, prm.issuer, a.server_url)) |meta| {
+                    a.meta = meta;
+                    a.stage = .idle;
+                    const issuer = try a.internIssuer(prm.issuer);
+                    const defaults = if (a.options.scopes) |s|
+                        try a.scopes.ofList(a.keep.allocator(), s)
+                    else if (prm.scopes) |s|
+                        try a.scopes.ofArray(a.keep.allocator(), s)
+                    else
+                        0;
+                    try a.stepFlow(.{ .discovered = .{ .issuer = issuer, .scopes = defaults } });
+                    return true;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InsecureEndpoint => a.discovery_refusal = .insecure,
+                    error.InternalEndpoint => a.discovery_refusal = .internal,
+                    else => {},
+                };
+                try a.fetchCandidate(.server_metadata);
+            },
+            .registration => {
+                a.stage = .idle;
+                if (status == 200 or status == 201) if (oauth.parseRegistration(a.keep.allocator(), body)) |reg| {
+                    a.registrations[a.flow.flow_issuer - 1] = reg;
+                    try a.stepFlow(.{ .registered = true });
+                    return true;
+                } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+                try a.stepFlow(.{ .registered = false });
+            },
+            .token => {
+                a.stage = .idle;
+                if (status == 200) if (oauth.parseToken(fa, body)) |token| {
+                    try a.keepCredential(token);
+                    try a.stepFlow(.{ .redeemed = true });
+                    return true;
+                } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+                a.token_error = try oauth.tokenFailure(fa, status, body);
+                try a.stepFlow(.{ .redeemed = false });
+            },
+        }
+        return true;
+    }
+
+    fn onRefreshAnswer(a: *Auth, status: u16, body: []const u8) Error!void {
+        a.refresh_key = 0;
+        if (status == 200) if (oauth.parseToken(a.flow_arena.allocator(), body)) |token| {
+            const rotated = token.refresh != null;
+            try a.storeTokens(token);
+            try a.actions.append(a.gpa, .save);
+            try a.stepGate(.{ .refreshed = if (rotated) .rotated else .ok });
+            if (a.options.refresh_via_host) try a.actions.append(a.gpa, .refresh_ended);
+            return;
+        } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        const refusal = oauth.refreshRefusal(status, body);
+        if (refusal) |r| a.refusal = r;
+        try a.refreshEnded(if (refusal != null) .refused else .failed);
+    }
+
+    fn keepCredential(a: *Auth, token: oauth.Token) Error!void {
+        _ = a.cred_arena.reset(.retain_capacity);
+        const ca = a.cred_arena.allocator();
+        const reg = a.registrations[a.flow.flow_issuer - 1].?;
+        const meta = a.meta.?;
+        a.cred = .{
+            .token_endpoint = try ca.dupe(u8, meta.token_endpoint),
+            .revocation_endpoint = if (meta.revocation_endpoint) |r| try ca.dupe(u8, r) else null,
+            .resource = try ca.dupe(u8, a.tokenResource()),
+            .client = .{
+                .id = try ca.dupe(u8, reg.client_id),
+                .secret = if (reg.client_secret) |s| try ca.dupe(u8, s) else null,
+                .method = oauth.chooseMethod(reg.method, reg.client_secret != null, meta.auth_methods),
+            },
+        };
+        a.dropTokens();
+        try a.storeTokens(token);
+    }
+
+    fn storeTokens(a: *Auth, token: oauth.Token) Allocator.Error!void {
+        const access = try a.gpa.dupe(u8, token.access);
+        errdefer a.gpa.free(access);
+        const bearer = try std.mem.concat(a.gpa, u8, &.{ "Bearer ", token.access });
+        errdefer a.gpa.free(bearer);
+        const refresh: ?[]u8 = if (token.refresh) |r| try a.gpa.dupe(u8, r) else null;
+        free(a.gpa, &a.access);
+        free(a.gpa, &a.bearer);
+        a.access = access;
+        a.bearer = bearer;
+        if (refresh) |r| {
+            free(a.gpa, &a.refresh_token);
+            a.refresh_token = r;
+        }
+        const lifetime_ms: ?i64 = if (token.expires_in) |s| @as(i64, @intCast(@min(s, std.math.maxInt(i32)))) * 1000 else null;
+        a.expires_at_ms = if (lifetime_ms) |ms| a.now() +| ms else null;
+        a.skew_ms = if (lifetime_ms) |ms| @min(30_000, @divTrunc(ms, 2)) else 30_000;
+    }
+
+    fn dropTokens(a: *Auth) void {
+        free(a.gpa, &a.access);
+        free(a.gpa, &a.bearer);
+        free(a.gpa, &a.refresh_token);
+        a.expires_at_ms = null;
+    }
+
+    fn internIssuer(a: *Auth, issuer: []const u8) Error!u8 {
+        for (a.issuers[0..a.issuer_count], 1..) |name, i| if (std.mem.eql(u8, name, issuer)) return @intCast(i);
+        if (a.issuer_count == core.max_issuers) return error.TooManyIssuers;
+        a.issuers[a.issuer_count] = try a.keep.allocator().dupe(u8, issuer);
+        a.issuer_count += 1;
+        return a.issuer_count;
+    }
+
+    fn post(a: *Auth, key: u64, url: []const u8, body: []const u8, content_type: []const u8, basic: ?[]const u8) http.Error!void {
+        var headers: [2]std.http.Header = .{ .{ .name = "accept", .value = "application/json" }, undefined };
+        var n: usize = 1;
+        if (basic) |v| {
+            headers[1] = .{ .name = "authorization", .value = v };
+            n = 2;
+        }
+        try a.client.fetch(key, .post, url, body, content_type, headers[0..n]);
+    }
+
+    fn newKey(a: *Auth) u64 {
+        a.next_key += 1;
+        return a.next_key;
+    }
+
+    fn now(a: *const Auth) i64 {
+        return std.Io.Clock.real.now(a.io).toMilliseconds();
+    }
+};
+
+pub const Error = http.Error || std.Io.Writer.Error || error{ InvalidRedirect, TooManyIssuers };
+
+fn free(gpa: Allocator, slot: *?[]u8) void {
+    if (slot.*) |s| {
+        std.crypto.secureZero(u8, s);
+        gpa.free(s);
+    }
+    slot.* = null;
+}
+
+test {
+    std.testing.refAllDecls(Auth);
+}
+
+test "a saved credential comes back whole: requests carry its token, and it saves the same" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{}, null);
+    defer a.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expect(!try a.save(&out.writer));
+    try std.testing.expect(!try a.restore("not json"));
+    try std.testing.expect(!try a.restore("{\"access\":\"at\"}"));
+    try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
+    const fields = ",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://as/token\",\"revocation_endpoint\":\"https://as/revoke\"," ++
+        "\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    try std.testing.expect(!try a.restore("{\"access\":\"at\\r\\n1\",\"refresh\":\"rt\"" ++ fields));
+    try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
+    try testing.expect(!try a.save(&out.writer));
+    try std.testing.expect(try a.restore("{\"access\":\"at\\/1\",\"refresh\":\"rt\"" ++ fields));
+    try testing.expectEqualStrings("Bearer at/1", a.authorization(a.gate.gen).?);
+    try testing.expect(a.gate.refreshable);
+    try testing.expect(try a.save(&out.writer));
+    const none = ",\"scope\":[],\"step_up\":[]}";
+    try testing.expectEqualStrings("{\"access\":\"at/1\",\"refresh\":\"rt\"" ++ fields[0 .. fields.len - 1] ++ none, out.written());
+    const scoped = "{\"access\":\"at2\",\"refresh\":\"rt\"" ++ fields[0 .. fields.len - 1] ++ ",\"scope\":[\"a\",\"b\"],\"step_up\":[\"c\"]}";
+    try std.testing.expect(try a.restore(scoped));
+    try testing.expectEqual(try a.scopeBits("a b"), a.flow.granted);
+    try testing.expectEqual(try a.scopeBits("c"), a.flow.challenge);
+    out.clearRetainingCapacity();
+    try testing.expect(try a.save(&out.writer));
+    try testing.expectEqualStrings(scoped, out.written());
+}
+
+test "a refresh the host decides waits for it, and ends however it does: replaced, signed out of, answered, refused, or failed" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const saved = "{{\"access\":\"{s}\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}}";
+    var buffer: [512]u8 = undefined;
+    const actions = &a.actions.items;
+    for ([_]enum { replaced, signed_out, answered, refused, refused_200, failed_200, failed_429 }{ .replaced, .signed_out, .answered, .refused, .refused_200, .failed_200, .failed_429 }) |case| {
+        try std.testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{"at1"})));
+        try a.beforeSend(1);
+        a.actions.clearRetainingCapacity();
+        _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = "" } });
+        try testing.expectEqual(@as(usize, 1), actions.len);
+        try testing.expect(actions.*[0] == .refresh_due);
+        try testing.expectEqual(@as(u64, 0), a.refresh_key);
+        a.actions.clearRetainingCapacity();
+        switch (case) {
+            .replaced => {
+                try std.testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{"at2"})));
+                try testing.expectEqual(@as(usize, 2), actions.len);
+                try testing.expect(actions.*[0] == .post and actions.*[0].post.key == 1);
+                try testing.expect(actions.*[1] == .refresh_ended);
+                try testing.expectEqualStrings("Bearer at2", a.authorization(actions.*[0].post.token).?);
+            },
+            .signed_out => {
+                try a.signOut();
+                try testing.expect(actions.*[actions.len - 1] == .refresh_ended);
+                try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
+            },
+            .answered => {
+                a.refresh_due = false;
+                a.refresh_key = a.newKey();
+                _ = try a.fetched(a.refresh_key, 200, "application/json", null, "{\"access_token\":\"at3\",\"token_type\":\"Bearer\",\"refresh_token\":\"rt3\",\"expires_in\":3600}");
+                try testing.expectEqual(@as(usize, 3), actions.len);
+                try testing.expect(actions.*[0] == .save);
+                try testing.expect(actions.*[1] == .post and actions.*[1].post.key == 1);
+                try testing.expect(actions.*[2] == .refresh_ended);
+                try testing.expectEqualStrings("Bearer at3", a.authorization(actions.*[1].post.token).?);
+            },
+            .refused => {
+                a.refresh_due = false;
+                a.refresh_key = a.newKey();
+                _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+                try testing.expect(actions.*[0] == .save);
+                try testing.expect(actions.*[actions.len - 1] == .refresh_ended);
+                try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
+            },
+            .refused_200 => {
+                a.refresh_due = false;
+                a.refresh_key = a.newKey();
+                _ = try a.fetched(a.refresh_key, 200, "application/json", null, "{\"ok\":false,\"error\":\"invalid_refresh_token\"}");
+                try testing.expect(actions.*[0] == .save);
+                try testing.expect(actions.*[actions.len - 1] == .refresh_ended);
+                try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
+                try testing.expectEqual(@as(?[]u8, null), a.refresh_token);
+            },
+            .failed_200 => {
+                a.refresh_due = false;
+                a.refresh_key = a.newKey();
+                _ = try a.fetched(a.refresh_key, 200, "application/json", null, "{\"ok\":false,\"error\":\"internal_error\"}");
+                for (actions.*) |x| try testing.expect(x != .save);
+                try testing.expect(actions.*[actions.len - 1] == .refresh_ended);
+                try testing.expectEqualStrings("rt", a.refresh_token.?);
+            },
+            .failed_429 => {
+                a.refresh_due = false;
+                a.refresh_key = a.newKey();
+                _ = try a.fetched(a.refresh_key, 429, "application/json", null, "{\"error\":\"slow_down\"}");
+                for (actions.*) |x| try testing.expect(x != .save);
+                try testing.expect(actions.*[actions.len - 1] == .refresh_ended);
+                try testing.expectEqualStrings("rt", a.refresh_token.?);
+            },
+        }
+        if (case != .signed_out) _ = try a.ended(1, .answered);
+        a.actions.clearRetainingCapacity();
+        try a.refreshNow();
+        try testing.expectEqual(@as(u64, 0), a.refresh_key);
+        try testing.expectEqual(@as(usize, 0), actions.len);
+    }
+}
+
+test "a refused refresh asks for a sign-in naming the refusal, and so does a login taken since when it is refused too" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const saved = "{{\"access\":\"{s}\",\"refresh\":\"rt-{s}\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}}";
+    var buffer: [512]u8 = undefined;
+    const actions = &a.actions.items;
+    for ([_][]const u8{ "at1", "at2" }, [_]u16{ 400, 401 }, [_][]const u8{ "invalid_grant", "invalid_client" }, 0..) |access, status, code, k| {
+        try testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{ access, access })));
+        try testing.expectEqual(@as(?oauth.Refusal, null), a.refusal);
+        const key: u64 = 10 + k;
+        try a.beforeSend(key);
+        _ = try a.ended(key, .{ .rejected = .{ .status = 401, .challenge = "" } });
+        a.actions.clearRetainingCapacity();
+        a.refresh_due = false;
+        a.refresh_key = a.newKey();
+        var answer: [160]u8 = undefined;
+        _ = try a.fetched(a.refresh_key, status, "application/json", null, try std.mem.print(&answer, "{{\"error\":\"{s}\",\"error_description\":\"rt-{s} was used\"}}", .{ code, access }));
+        var asked: usize = 0;
+        for (actions.*) |x| if (x == .needs_sign_in) {
+            asked += 1;
+            try testing.expect(!x.needs_sign_in.step_up);
+            const refused = x.needs_sign_in.refused orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(status, refused.status);
+            try testing.expectEqualStrings(code, refused.code);
+        };
+        try testing.expectEqual(@as(usize, 1), asked);
+        try testing.expectEqual(@as(?[]u8, null), a.access);
+    }
+}
+
+fn restoreSeed(comptime saved: []const u8) []const u8 {
+    return comptime encoded: {
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, saved.len, .little);
+        const input = len ++ saved[0..saved.len].*;
+        break :encoded &input;
+    };
+}
+
+fn fuzzRestore(_: void, smith: *std.testing.Smith) !void {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    try testing.expect(try a.restore("{\"access\":\"at1\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}"));
+    var buffer: [1024]u8 = undefined;
+    const len = smith.sliceWeightedBytes(&buffer, &.{
+        .rangeAtMost(u8, 0x20, 0x7e, 8),
+        .rangeAtMost(u8, 0x00, 0xff, 1),
+        .value(u8, '{', 3),
+        .value(u8, '}', 3),
+        .value(u8, '"', 5),
+        .value(u8, '\\', 2),
+        .value(u8, ':', 3),
+        .value(u8, ',', 3),
+    });
+    const taken = a.restore(buffer[0..len]) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.TestUnexpectedResult,
+    };
+    if (taken) {
+        try testing.expect(oauth.validToken(a.access.?));
+        try testing.expect(a.cred != null);
+        a.actions.clearRetainingCapacity();
+        a.beforeSend(1) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expect(a.actions.items.len > 0);
+    } else {
+        try testing.expectEqualStrings("at1", a.access.?);
+        try testing.expectEqualStrings("http://127.0.0.1:9/token", a.cred.?.token_endpoint);
+    }
+}
+
+test "a saved credential of any shape is taken whole or not at all" {
+    try std.testing.fuzz({}, fuzzRestore, .{
+        .corpus = &.{
+            "",
+            "{}",
+            "not json",
+            "{\"access\":\"at2\"}",
+            "{\"access\":\"at\\r\\n2\",\"method\":\"none\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\"}",
+            "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":\"soon\",\"skew_ms\":-1,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"r\",\"client_id\":\"c\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\",7],\"step_up\":{}}",
+            "{\"access\":\"at2\",\"token_endpoint\":\"https://0.0.0.0:1/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"dpop\"}",
+            restoreSeed("{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}"),
+            restoreSeed("{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":9223372036854775807,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}"),
+            restoreSeed("{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":-9223372036854775808,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}"),
+            restoreSeed("{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":4102444800000,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}"),
+        },
+    });
+}
+
+test "a saved skew or expiry at the edge of i64 saturates the expiry check instead of overflowing" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const saved = "{{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":{d},\"skew_ms\":{d},\"token_endpoint\":\"http://127.0.0.1:9/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}}";
+    const now = a.now();
+    const hour: i64 = 3_600_000;
+    const max = std.math.maxInt(i64);
+    const min = std.math.minInt(i64);
+    const cases = [_]struct { expires_at_ms: i64, skew_ms: i64, due: bool }{
+        .{ .expires_at_ms = now + hour, .skew_ms = max, .due = true },
+        .{ .expires_at_ms = now + hour, .skew_ms = max - 1, .due = true },
+        .{ .expires_at_ms = max, .skew_ms = max, .due = true },
+        .{ .expires_at_ms = 0, .skew_ms = max, .due = true },
+        .{ .expires_at_ms = min, .skew_ms = min, .due = true },
+        .{ .expires_at_ms = min, .skew_ms = -1, .due = true },
+        .{ .expires_at_ms = min, .skew_ms = 0, .due = true },
+        .{ .expires_at_ms = now + hour, .skew_ms = min, .due = false },
+        .{ .expires_at_ms = now + hour, .skew_ms = -1, .due = false },
+        .{ .expires_at_ms = now + hour, .skew_ms = 30_000, .due = false },
+        .{ .expires_at_ms = now - hour, .skew_ms = 30_000, .due = true },
+        .{ .expires_at_ms = max, .skew_ms = 30_000, .due = false },
+    };
+    var buffer: [512]u8 = undefined;
+    for (cases, 1..) |case, key| {
+        try testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{ case.expires_at_ms, case.skew_ms })));
+        a.actions.clearRetainingCapacity();
+        try a.beforeSend(key);
+        try testing.expect(a.actions.items.len > 0);
+        try testing.expectEqual(case.due, a.actions.items[0] == .refresh_due);
+    }
+}
+
+test "a request a sign-in is needed for gives up only after the sign-in is announced" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{}, null);
+    defer a.deinit();
+    try a.beforeSend(1);
+    a.actions.clearRetainingCapacity();
+    _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = "" } });
+    const actions = a.actions.items;
+    var announced: ?usize = null;
+    var gave_up: ?usize = null;
+    for (actions, 0..) |x, i| switch (x) {
+        .needs_sign_in => announced = announced orelse i,
+        .give_up => |g| if (g.key == 1 and g.why == .needs_sign_in) {
+            gave_up = gave_up orelse i;
+        },
+        else => {},
+    };
+    try testing.expect(announced.? < gave_up.?);
+}
+
+const unrefreshable_login = "{\"access\":\"at\",\"refresh\":null,\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://as/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\"],\"step_up\":[]}";
+
+fn neededSignIn(a: *Auth) ?@FieldType(Action, "needs_sign_in") {
+    for (a.actions.items) |x| if (x == .needs_sign_in) return x.needs_sign_in;
+    return null;
+}
+
+test "a 401 to a token fx sent is kept with the server's words; one to a request with no token is not" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{}, null);
+    defer a.deinit();
+    try testing.expect(try a.restore(unrefreshable_login));
+    try a.beforeSend(1);
+    a.actions.clearRetainingCapacity();
+    _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\", error_description=\"No authorization provided\", resource_metadata=\"https://x.example/prm\"" } });
+    const refused = neededSignIn(&a).?;
+    try testing.expect(!refused.step_up);
+    try testing.expectEqual(@as(?oauth.Refusal, null), refused.refused);
+    try testing.expectEqual(@as(u16, 401), refused.rejected.?.status);
+    try testing.expectEqualStrings("invalid_token", refused.rejected.?.code.?);
+    try testing.expectEqualStrings("No authorization provided", refused.rejected.?.description.?);
+
+    try testing.expect(try a.restore(unrefreshable_login));
+    try a.beforeSend(2);
+    a.actions.clearRetainingCapacity();
+    _ = try a.ended(2, .{ .rejected = .{ .status = 401, .challenge = "" } });
+    const bare = neededSignIn(&a).?.rejected.?;
+    try testing.expectEqual(@as(?[]const u8, null), bare.code);
+    try testing.expectEqual(@as(?[]const u8, null), bare.description);
+
+    try testing.expect(try a.restore(unrefreshable_login));
+    try a.beforeSend(3);
+    a.actions.clearRetainingCapacity();
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(testing.allocator);
+    try long.appendSlice(testing.allocator, "Bearer error=\"");
+    try long.appendNTimes(testing.allocator, 'e', 100);
+    try long.appendSlice(testing.allocator, "\", error_description=\"");
+    for (0..300) |_| try long.appendSlice(testing.allocator, "é");
+    try long.append(testing.allocator, '"');
+    _ = try a.ended(3, .{ .rejected = .{ .status = 401, .challenge = long.items } });
+    const cut = neededSignIn(&a).?.rejected.?;
+    try testing.expectEqual(@as(usize, discovery.max_error_bytes), cut.code.?.len);
+    try testing.expect(cut.description.?.len <= discovery.max_description_bytes);
+    try testing.expect(std.unicode.utf8ValidateSlice(cut.description.?));
+
+    var none: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{}, null);
+    defer none.deinit();
+    try none.beforeSend(1);
+    none.actions.clearRetainingCapacity();
+    _ = try none.ended(1, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\", error_description=\"No authorization provided\"" } });
+    try testing.expectEqual(@as(?Rejected, null), neededSignIn(&none).?.rejected);
+}
+
+test "a late 401 for a token a new login replaced is not a refusal of the new login" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{}, null);
+    defer a.deinit();
+    const refused = "Bearer error=\"invalid_token\", error_description=\"No authorization provided\"";
+    try testing.expect(try a.restore(unrefreshable_login));
+    try a.beforeSend(1);
+    try testing.expect(try a.restore(unrefreshable_login));
+    a.actions.clearRetainingCapacity();
+    _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = refused } });
+    try testing.expectEqual(@as(?Rejected, null), a.rejection());
+
+    try a.beforeSend(2);
+    a.actions.clearRetainingCapacity();
+    _ = try a.ended(2, .{ .rejected = .{ .status = 401, .challenge = refused } });
+    try testing.expectEqual(@as(u16, 401), a.rejection().?.status);
+}
+
+test "a refused refresh keeps its own reason, a server's acceptance clears the refusal, and discarding a login saves nothing" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const refreshable = "{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://as/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\"],\"step_up\":[]}";
+    try testing.expect(try a.restore(refreshable));
+    try a.beforeSend(1);
+    _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
+    a.actions.clearRetainingCapacity();
+    a.refresh_due = false;
+    a.refresh_key = a.newKey();
+    _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+    const refresh_refused = neededSignIn(&a).?;
+    try testing.expectEqualStrings("invalid_grant", refresh_refused.refused.?.code);
+    try testing.expectEqual(@as(?Rejected, null), refresh_refused.rejected);
+
+    try testing.expect(try a.restore(unrefreshable_login));
+    try a.beforeSend(2);
+    _ = try a.ended(2, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
+    try testing.expect(a.rejection() != null);
+    try a.beforeSend(3);
+    _ = try a.ended(3, .answered);
+    try testing.expectEqual(@as(?Rejected, null), a.rejection());
+
+    try testing.expect(try a.restore(unrefreshable_login));
+    a.actions.clearRetainingCapacity();
+    try a.discardLogin();
+    for (a.actions.items) |x| try testing.expect(x != .save);
+    try testing.expectEqual(@as(?[]u8, null), a.access);
+    try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
+}
+
+test "a step-up is saved with the login, so a sign-in in a new process asks for it with the scopes held" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{}, null);
+    defer a.deinit();
+    const login = "{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://as/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\"],\"step_up\":[]}";
+    try std.testing.expect(try a.restore(login));
+    try a.beforeSend(1);
+    a.actions.clearRetainingCapacity();
+    _ = try a.ended(1, .{ .rejected = .{ .status = 403, .challenge = "Bearer error=\"insufficient_scope\", scope=\"b\"" } });
+    var saves: usize = 0;
+    for (a.actions.items) |x| saves += @intFromBool(x == .save);
+    try testing.expectEqual(@as(usize, 1), saves);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expect(try a.save(&out.writer));
+
+    var b: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{}, null);
+    defer b.deinit();
+    try std.testing.expect(try b.restore(out.written()));
+    try testing.expectEqual(try b.scopeBits("a"), b.flow.granted);
+    try testing.expectEqual(try b.scopeBits("b"), b.flow.challenge);
+    var step: core.FlowOutput = .{};
+    b.flow.step(.sign_in, &step);
+    try testing.expectEqual(try b.scopeBits("a b"), b.flow.flow_scopes);
+}
+
+test "a saved credential whose endpoints discovery may not reach is ignored" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "https://mcp.example.com/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "https://mcp.example.com/mcp", .{}, null);
+    defer a.deinit();
+    const saved = "{{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":0,\"skew_ms\":30000,\"token_endpoint\":\"{s}\",\"revocation_endpoint\":{s},\"resource\":\"https://mcp.example.com/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}}";
+    var buffer: [512]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "https://0.0.0.0:1/token", "null" },
+        .{ "https://10.0.0.5/token", "null" },
+        .{ "http://localhost:9/token", "null" },
+        .{ "http://auth.example.com/token", "null" },
+        .{ "https://auth.example.com/token", "\"https://169.254.169.254/revoke\"" },
+    }) |case| {
+        try std.testing.expect(!try a.restore(try std.mem.print(&buffer, saved, .{ case[0], case[1] })));
+        try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
+    }
+    try std.testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{ "https://auth.example.com/token", "\"https://auth.example.com/revoke\"" })));
+    try testing.expectEqualStrings("Bearer at", a.authorization(a.gate.gen).?);
+    try std.testing.expect(!try a.restore(try std.mem.print(&buffer, saved, .{ "https://0.0.0.0:1/tokenxxxxxx", "null" })));
+    try testing.expectEqualStrings("Bearer at", a.authorization(a.gate.gen).?);
+    try testing.expectEqualStrings("https://auth.example.com/token", a.cred.?.token_endpoint);
+    try testing.expectEqualStrings("https://auth.example.com/revoke", a.cred.?.revocation_endpoint.?);
+}
