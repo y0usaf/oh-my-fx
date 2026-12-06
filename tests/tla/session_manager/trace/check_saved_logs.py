@@ -1,4 +1,20 @@
 #!/usr/bin/env python3
+"""Checks logs fx saved against TurnLifecycle.tla and Subagents.tla.
+
+usage: check_saved_logs.py ROOT...    each ROOT holds session folders
+                                      ({id}/log.jsonl), as ~/.fx/sessions/v2
+       check_saved_logs.py --selftest planted logs: each must get its verdict
+
+JOBS=N runs N TLC checks at once (default 6).
+
+Every session's log is checked against TurnLifecycle (TurnLifecycleLog.tla);
+a log with child lines is also checked against Subagents (SubagentsLog.tla),
+with each child's log existence read at the end. Only the disk is known, so
+TLC searches the process state in between (see the two wrappers). A torn
+tail is left out, as the manager reads it. A log that does not parse is
+reported as unreadable, not checked. Exit 0 when every readable log is
+accepted.
+"""
 import hashlib
 import json
 import os

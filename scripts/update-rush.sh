@@ -38,7 +38,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+CDPATH='' cd -- "$repo_root"
 
 patch_dir="vendor/rush-patches"
 vendor_dir="vendor/rush"
@@ -65,13 +65,13 @@ while IFS= read -r path; do
     printf 'update-rush: %s is missing from rush %s\n' "$path" "$revision" >&2
     exit 1
   fi
-  mkdir -p "$tree/$(dirname "$path")"
+  mkdir -p "$tree/$(dirname -- "$path")"
   cp -R "$source_dir/$path" "$tree/$path"
 done < "$patch_dir/FILES"
 chmod -R u+w "$tree"
 
 for patch in "$patch_dir"/*.patch; do
-  if ! (cd "$tree" && git apply --whitespace=nowarn "$repo_root/$patch"); then
+  if ! (CDPATH='' cd -- "$tree" && git apply --whitespace=nowarn "$repo_root/$patch"); then
     printf 'update-rush: %s no longer applies to rush %s\n' "$patch" "$revision" >&2
     exit 1
   fi

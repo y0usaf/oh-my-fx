@@ -1,3 +1,33 @@
+"""Keep the sleeps in fx's Zig tests from growing.
+
+RULES.md R7.3: a test waits on a signal, never on a sleep. Tests in src/ still
+sleep in many places, so this check holds their number where it is and lets it
+only go down.
+
+It counts the sleep calls in the test code of each Zig file under src/. Test
+code is each top-level test, and each top-level declaration that is not `pub`
+and that only test code uses, such as a fixture or a helper. Zig's own parser
+(scripts/zig_facts.py) gives the declarations and the uses of their names, so
+a field, a method, or an enum value with the same name is not a use, and the
+check reads each file in its code view, so a comment or a string does not
+count. A sleep call is a
+call of `sleep`, of `nanosleep`, or of a name that starts with `sleep` and a
+capital letter, such as `io.sleep(...)` or `sleepBlocking(...)`; a function's
+own declaration is not a call.
+
+scripts/test_sleep_baseline.json holds each file's count. The check fails when
+the total is above the baseline's total, and names the files that grew, with
+each sleep's line. It also fails when the counts differ from the baseline in
+any other way, so the baseline goes down as each sleep goes. `--write` then
+writes the counts, unless their total is above the baseline's total, so moving
+or renaming a test file needs only `--write`. A sleep that a test must have,
+such as a fake server that answers late on purpose, needs its file's count
+raised in the baseline by hand, with the reason in the pull request.
+
+Usage:
+  python3 -m scripts.check_test_sleeps
+  python3 -m scripts.check_test_sleeps --write
+"""
 
 from __future__ import annotations
 

@@ -1,3 +1,27 @@
+"""Fail CI when fx's user-facing controls drift from the shape rules.
+
+The check reads the real source rather than a model of it:
+
+  env       every FX_* name in src/ is registered with a job and a stability,
+            test hooks and only test hooks start with FX_TEST_, every other
+            env var read by name is listed, nothing is stale, and the
+            overrides fx config list reports are stable
+  flags     flags are kebab-case and carry no value inside their name
+  parsing   CLI code reads flags through cli_flags and the option lists help
+            renders, so no command compares an argument with a flag by hand
+  settings  settings keys are snake_case, and the settings list in
+            src/core/config/settings_keys.zig marks exactly the keys
+            parseProjectSafeFields reads as project-safe
+  warnings  every key the profile parser reads is in the settings list as
+            profile-only, so fx doctor knows it and a project .fx.json that
+            sets it gets a warning
+
+Known exceptions live in scripts/cli_shape_registry.json, each with the reason
+and the finding that removes it. An exception that no longer matches anything
+is reported as stale, so the list only shrinks.
+
+Run from the repository root: python3 -m scripts.check_cli_shape
+"""
 
 from __future__ import annotations
 

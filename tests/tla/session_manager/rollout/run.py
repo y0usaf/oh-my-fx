@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+"""Run bounded TLC checks of the session rollout models in catalog.json.
+
+Modes: list, check (smoke or --preset stress), simulate, and mutate (every
+planted bug in a model's mutants.json must be caught). Reports go to a fresh
+folder under the system temp folder."""
 import argparse
 from datetime import datetime, timezone
 import hashlib

@@ -1,3 +1,36 @@
+"""Split fx's own unit tests into CI shards by test name.
+
+Zig names a unit test after its file's path from src/, such as
+`core.agent.runtime.assistant_stream.test.streams text` for a test in
+src/core/agent/runtime/assistant_stream.zig. `zig build test-fx` takes
+`-Dtest-filter` values and compiles only the tests whose names contain one of
+them, so each shard compiles about a third of the tests.
+
+Zig compiles a file's tests only when it reads the file, and in a filtered
+build the tests that reached a file may be filtered out. So
+src/unit_test_files.zig imports every file with named tests, and src/main.zig
+imports it from an unnamed test, which every shard keeps. CI writes that file
+with `imports` before each shard builds. `check` fails when the copy in git
+leaves out a file with named tests, which a filtered local run would skip,
+names a file that is gone, which breaks every test build, or a file without
+named tests, or imports anything outside its list, since the module boundary
+checks skip this file. Files whose tests run
+in another build are listed in OUTSIDE_FX_TESTS. `check` also fails on a byte
+in src/ that Python's str.splitlines() takes as a line break and Zig does
+not, such as U+2028.
+
+The script groups the test files by folder, gives each group the filter of its
+path, and keeps groups whose filters can match each other's test names in the
+same shard, because a filter is a substring match and cannot be anchored. It
+then deals the groups to the shards, largest first, by their number of tests.
+The split comes from the source tree on every run, so a new folder needs no
+list entry, and every named test belongs to exactly one shard.
+
+Usage:
+  python3 -m scripts.unit_test_shards filters <index> <count>
+  python3 -m scripts.unit_test_shards check <count>
+  python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+"""
 
 from __future__ import annotations
 
