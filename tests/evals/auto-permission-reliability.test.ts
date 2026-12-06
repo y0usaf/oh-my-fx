@@ -10,7 +10,6 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HAS_API_KEY, runFx } from "./eval-helpers";
 
@@ -99,8 +98,9 @@ afterEach(() => {
 
 function createRoot(): Root {
   const root = realpathSync(
-    mkdtempSync(join(tmpdir(), "fx-auto-permission-eval-")),
+    mkdtempSync(join("/tmp", "fx-auto-permission-eval-")),
   );
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const external = join(root, "external");
@@ -117,7 +117,6 @@ function createRoot(): Root {
       permission: {},
     }),
   );
-  roots.push(root);
   return {
     root,
     home,

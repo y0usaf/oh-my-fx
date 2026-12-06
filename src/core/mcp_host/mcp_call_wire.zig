@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const capability_mod = @import("../tooling/mcp_call_capability.zig");
 const mcp_call = @import("mcp_call.zig");
 const json_depth = @import("../shared/json_depth.zig");
@@ -9,6 +10,14 @@ const Allocator = std.mem.Allocator;
 
 pub const socket_env = "FX_MCP_CALL_SOCKET";
 pub const token_env = "FX_MCP_CALL_TOKEN";
+pub const live_file = "live";
+
+pub fn livePath(buffer: []u8, socket_path: []const u8) ?[]const u8 {
+    const dir = std.Io.Dir.path.dirname(socket_path) orelse return null;
+    var writer: std.Io.Writer = .fixed(buffer);
+    fmt_rt.print(&writer, "{s}/{s}", .{ dir, live_file }) catch return null;
+    return writer.buffered();
+}
 
 pub const max_request_bytes: usize = 1024 * 1024;
 pub const max_header_bytes: usize = 4 * 1024;
@@ -101,7 +110,7 @@ fn nonEmptyString(object: std.json.ObjectMap, key: []const u8) RequestError![]co
 
 pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Operation) std.Io.Writer.Error!void {
     const hex = tokenHex(token);
-    try writer.print("{{\"v\":{d},\"token\":\"{s}\",\"op\":\"{s}\"", .{ mcp_call.protocol_version, &hex, @tagName(operation) });
+    try fmt_rt.print(writer, "{{\"v\":{d},\"token\":\"{s}\",\"op\":\"{s}\"", .{ mcp_call.protocol_version, &hex, @tagName(operation) });
     switch (operation) {
         .call => |value| {
             try writer.writeAll(",\"tool\":");
@@ -136,7 +145,6 @@ pub const Reason = enum {
             .closed => .closed,
             .unauthorized => .unauthorized,
             .unsupported_version => .unsupported_version,
-            .not_followed => .unauthorized,
             .busy => .busy,
         };
     }
@@ -149,9 +157,9 @@ pub const Header = struct {
 };
 
 pub fn writeHeader(writer: *std.Io.Writer, header: Header) std.Io.Writer.Error!void {
-    try writer.print("{{\"v\":{d},\"status\":\"{s}\"", .{ mcp_call.protocol_version, @tagName(header.status) });
-    if (header.reason) |reason| try writer.print(",\"reason\":\"{s}\"", .{@tagName(reason)});
-    try writer.print(",\"bytes\":{d}}}\n", .{header.bytes});
+    try fmt_rt.print(writer, "{{\"v\":{d},\"status\":\"{s}\"", .{ mcp_call.protocol_version, @tagName(header.status) });
+    if (header.reason) |reason| try fmt_rt.print(writer, ",\"reason\":\"{s}\"", .{@tagName(reason)});
+    try fmt_rt.print(writer, ",\"bytes\":{d}}}\n", .{header.bytes});
 }
 
 pub const HeaderError = error{ MalformedReply, UnsupportedReply, OutOfMemory };
@@ -252,7 +260,6 @@ test "a reply header round-trips and rejects another version" {
     try std.testing.expectEqual(Status.refused, header.status);
     try std.testing.expectEqual(Reason.busy, header.reason.?);
     try std.testing.expectEqual(@as(u64, 12), header.bytes);
-    try std.testing.expectEqual(Reason.unauthorized, Reason.fromRefusal(.not_followed));
     try std.testing.expectError(error.UnsupportedReply, parseHeader(arena, "{\"v\":2,\"status\":\"ok\",\"bytes\":0}"));
     try std.testing.expectError(error.MalformedReply, parseHeader(arena, "{\"v\":1,\"status\":\"maybe\",\"bytes\":0}"));
 }

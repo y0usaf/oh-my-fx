@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+"""Time one full ACP session/list listing, every page, for one or more fx binaries.
+
+The script builds a made-up profile: --v2 sessions that the first binary converts to v2, then --v1 sessions that stay v1. For each round it runs `fx acp` for each binary in turn, sends initialize and then session/list with each nextCursor until none is left, and times only the listing. CPU time (user and system) is the whole child process, read with wait4 after its stdin closes, so it includes startup and initialize. The made-up profile has no `.resume-catalog`, so every v1 read classifies each folder in full. A listing that changes the folder counts fails the run.
+
+Usage:
+  python3 benchmarks/session_list_pages.py --binary /path/to/base/fx --binary /path/to/head/fx
+  python3 benchmarks/session_list_pages.py --binary ./zig-out/bin/fx --rounds 5 --json samples.json
+"""
 
 from __future__ import annotations
 

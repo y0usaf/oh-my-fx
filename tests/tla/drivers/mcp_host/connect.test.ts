@@ -93,7 +93,7 @@ async function runOnce(bin: string, servers: number, deadPorts = 0): Promise<See
 }
 
 const binaries: Array<[string, string]> = [["", binary]];
-if (process.env.FX_BIN_RELEASE) binaries.push([" (release build)", process.env.FX_BIN_RELEASE]);
+if (process.env.FX_TLA_BIN_RELEASE) binaries.push([" (release build)", process.env.FX_TLA_BIN_RELEASE]);
 
 for (const [suffix, bin] of binaries) {
   for (const servers of [10, 25, 50]) {

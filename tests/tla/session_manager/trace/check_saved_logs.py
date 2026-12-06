@@ -1,4 +1,20 @@
 #!/usr/bin/env python3
+"""Checks logs fx saved against TurnLifecycle.tla and Subagents.tla.
+
+usage: check_saved_logs.py ROOT...    each ROOT holds session folders
+                                      ({id}/log.jsonl), as ~/.fx/sessions/v2
+       check_saved_logs.py --selftest planted logs: each must get its verdict
+
+JOBS=N runs N TLC checks at once (default 6).
+
+Every session's log is checked against TurnLifecycle (TurnLifecycleLog.tla);
+a log with child lines is also checked against Subagents (SubagentsLog.tla),
+with each child's log existence read at the end. Only the disk is known, so
+TLC searches the process state in between (see the two wrappers). A torn
+tail is left out, as the manager reads it. A log that does not parse is
+reported as unreadable, not checked. Exit 0 when every readable log is
+accepted.
+"""
 import hashlib
 import json
 import os
@@ -22,6 +38,7 @@ TURN_KINDS = {
     "compacted": "compacted",
     "turn_committed": "commit",
     "turn_interrupted": "interrupt",
+    "turn_cancelling": "mark",
     "closed": "closed",
 }
 CHILD_KINDS = {"child_spawned", "child_finished"}
@@ -237,7 +254,10 @@ def selftest():
         ("turns: a committed turn, then close", "turns", ["created", "set", "start", "item", "commit", "closed"], "ACCEPTED"),
         ("turns: crash, reopen interrupts, next turn", "turns", ["created", "start", "item", "interrupt", "start", "commit"], "ACCEPTED"),
         ("turns: close interrupts the open turn", "turns", ["created", "start", "interrupt", "closed", "start", "commit"], "ACCEPTED"),
+        ("turns: a cancel mark, more of the turn, then its end (D108)", "turns", ["created", "start", "mark", "item", "interrupt", "start", "commit"], "ACCEPTED"),
         ("planted: item outside a turn", "turns", ["created", "item"], "REJECTED"),
+        ("planted: a cancel mark outside a turn", "turns", ["created", "start", "commit", "mark"], "REJECTED"),
+        ("planted: two cancel marks in one turn", "turns", ["created", "start", "mark", "mark"], "REJECTED"),
         ("planted: two open turns", "turns", ["created", "start", "start"], "REJECTED"),
         ("planted: closed inside a turn", "turns", ["created", "start", "closed"], "REJECTED"),
         ("planted: commit without a start", "turns", ["created", "set", "commit"], "REJECTED"),

@@ -1,4 +1,6 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
+const collections = @import("../core/shared/collections.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
 
@@ -158,7 +160,7 @@ fn formatDay(buf: *[10]u8, day: i64) error{YearOutOfRange}![]const u8 {
     const epoch_day: std.time.epoch.EpochDay = .{ .day = @intCast(@max(day, 0)) };
     const year_day = epoch_day.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
-    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{
+    return fmt_rt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{
         year_day.year,
         month_day.month.numeric(),
         @as(u32, month_day.day_index) + 1,
@@ -173,7 +175,7 @@ pub fn reportPath(buf: []u8, scope: Scope, first: i64, last: i64) ![]const u8 {
         .api_key => "api_key_id=self",
         .codex, .grok => return error.NotAiGateway,
     };
-    return std.mem.print(buf, "/v1/report?start_date={s}&end_date={s}&group_by=model&{s}", .{
+    return fmt_rt.bufPrint(buf, "/v1/report?start_date={s}&end_date={s}&group_by=model&{s}", .{
         try formatDay(&a, first),
         try formatDay(&b, last),
         filter,
@@ -183,7 +185,7 @@ pub fn reportPath(buf: []u8, scope: Scope, first: i64, last: i64) ![]const u8 {
 pub fn budgetPath(buf: []u8, team_id: []const u8, day: i64) ![]const u8 {
     var d: [10]u8 = undefined;
     const date = try formatDay(&d, day);
-    return std.mem.print(buf, "/ai-gateway/usage-report?teamId={s}&scope=user&start={s}&end={s}", .{ team_id, date, date });
+    return fmt_rt.bufPrint(buf, "/ai-gateway/usage-report?teamId={s}&scope=user&start={s}&end={s}", .{ team_id, date, date });
 }
 
 pub const ParseError = error{ InvalidResponse, OutOfMemory };
@@ -202,7 +204,7 @@ pub fn parseModelRows(gpa: Allocator, body: []const u8) ParseError!Rows {
     const results = root.object.get("results") orelse return error.InvalidResponse;
     if (results != .array) return error.InvalidResponse;
 
-    var rows: std.ArrayList(ModelRow) = .empty;
+    var rows: collections.List(ModelRow) = .empty;
     for (results.array.items) |item| {
         if (item != .object) return error.InvalidResponse;
         const model_value = item.object.get("model") orelse return error.InvalidResponse;

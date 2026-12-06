@@ -1,3 +1,27 @@
+"""Fail CI when fx's user-facing controls drift from the shape rules.
+
+The check reads the real source rather than a model of it:
+
+  env       every FX_* name in src/ is registered with a job and a stability,
+            test hooks and only test hooks start with FX_TEST_, every other
+            env var read by name is listed, nothing is stale, and the
+            overrides fx config list reports are stable
+  flags     flags are kebab-case and carry no value inside their name
+  parsing   CLI code reads flags through cli_flags and the option lists help
+            renders, so no command compares an argument with a flag by hand
+  settings  settings keys are snake_case, and the settings list in
+            src/core/config/settings_keys.zig marks exactly the keys
+            parseProjectSafeFields reads as project-safe
+  warnings  every key the profile parser reads is in the settings list as
+            profile-only, so fx doctor knows it and a project .fx.json that
+            sets it gets a warning
+
+Known exceptions live in scripts/cli_shape_registry.json, each with the reason
+and the finding that removes it. An exception that no longer matches anything
+is reported as stale, so the list only shrinks.
+
+Run from the repository root: python3 -m scripts.check_cli_shape
+"""
 
 from __future__ import annotations
 
@@ -7,6 +31,9 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+from scripts import zig_text
+from scripts.zig_imports import WHITESPACE, display
 
 REGISTRY = "scripts/cli_shape_registry.json"
 COMMANDS = "src/builtins/commands.zig"
@@ -48,11 +75,11 @@ LIBFX_MODEL_FIELD = re.compile(r"^\s+([a-z][A-Za-z]*)\??:")
 LIBFX_PROVIDER_TYPES = ("FxGatewayProvider", "FxSubscriptionProvider", "FxCustomProvider")
 TOP_LEVEL_KEY_READ = re.compile(r'\broot\.object\.(?:get|getPtr|contains)\("([^"]+)"\)')
 SETTING_ENTRY = re.compile(r'\.name = "([^"]+)", \.where = \.([a-z_]+)')
-TEST_START = re.compile(r"^\s*test\b")
+TEST_START = re.compile(rf"^{WHITESPACE}*test\b")
 HAND_FLAG = r'(-{1,2}[A-Za-z][A-Za-z0-9-]*=?)'
-HAND_COMPARE = re.compile(r'(?:eql|startsWith)\(u8,\s*[^,"]+,\s*"' + HAND_FLAG + '"')
-HAND_COMPARE_FIRST = re.compile(r'(?:eql|startsWith)\(u8,\s*"' + HAND_FLAG + r'"\s*,')
-FLAG_CONSTANT = re.compile(r'\bconst\s+(\w+)\s*=\s*"' + HAND_FLAG + '";')
+HAND_COMPARE = re.compile(rf'(?:eql|startsWith)\(u8,{WHITESPACE}*[^,"]+,{WHITESPACE}*"' + HAND_FLAG + '"')
+HAND_COMPARE_FIRST = re.compile(rf'(?:eql|startsWith)\(u8,{WHITESPACE}*"' + HAND_FLAG + rf'"{WHITESPACE}*,')
+FLAG_CONSTANT = re.compile(rf'\bconst{WHITESPACE}+(\w+){WHITESPACE}*={WHITESPACE}*"' + HAND_FLAG + '";')
 CLI_DIR = "src/core/cli"
 LITERAL_OR_COMMENT = re.compile(
     r'"(?:[^"\\\n]|\\.?)*(?:"|$)|\'(?:[^\'\\\n]|\\.?)*(?:\'|$)|\\\\.*|//.*',
@@ -76,7 +103,7 @@ class Problem:
     message: str
 
     def render(self) -> str:
-        return f"{self.path}:{self.number}: [{self.check}] {self.message}"
+        return display(f"{self.path}:{self.number}: [{self.check}] {self.message}")
 
 
 class ShapeSourceError(Exception):
@@ -95,7 +122,7 @@ def non_test_lines(path: str, text: str) -> list[Line]:
     depth = 0
     in_test = False
     opened = False
-    for number, raw in enumerate(text.splitlines(), 1):
+    for number, raw in enumerate(zig_text.lines(text), 1):
         code = code_only(raw)
         if not in_test and TEST_START.match(raw):
             in_test, depth, opened = True, 0, False
@@ -113,13 +140,13 @@ def compared_flags(text: str, constants: dict[str, str]) -> list[str]:
     flags = [m.group(1) for m in HAND_COMPARE.finditer(text)]
     flags += [m.group(1) for m in HAND_COMPARE_FIRST.finditer(text)]
     for name, flag in constants.items():
-        if re.search(r"(?:eql|startsWith)\(u8,\s*(?:[^,]+,\s*" + name + r"\b|" + name + r"\s*,)", text):
+        if re.search(rf"(?:eql|startsWith)\(u8,{WHITESPACE}*(?:[^,]+,{WHITESPACE}*" + name + rf"\b|" + name + rf"{WHITESPACE}*,)", text):
             flags.append(flag)
     return flags
 
 
 def function_body(lines: list[Line], name: str) -> list[Line]:
-    header = re.compile(rf"^\s*(?:pub\s+)?fn\s+{re.escape(name)}\s*\(")
+    header = re.compile(rf"^{WHITESPACE}*(?:pub{WHITESPACE}+)?fn{WHITESPACE}+{re.escape(name)}{WHITESPACE}*\(")
     for index, line in enumerate(lines):
         if not header.match(line.text):
             continue
@@ -168,7 +195,7 @@ class Checker:
 
     def lines(self, path: str) -> list[Line]:
         if path not in self.cache:
-            self.cache[path] = non_test_lines(path, (self.root / path).read_text())
+            self.cache[path] = non_test_lines(path, zig_text.read(self.root / path))
         return self.cache[path]
 
     def report(self, line: Line | None, check: str, message: str, path: str = REGISTRY) -> None:
@@ -426,10 +453,10 @@ class Checker:
             self.report(None, "names", f'run_options names libfx model option "{field}", which FxModelOptions doesn\'t declare')
 
     def check_removal(self) -> None:
-        command_specs = (self.root / COMMAND_SPECS).read_text()
+        command_specs = zig_text.read(self.root / COMMAND_SPECS)
         if OLD_SPELLING_REMOVAL.search(command_specs) is None:
             return
-        version = version_tuple(VERSION, (self.root / MAIN).read_text(), MAIN)
+        version = version_tuple(VERSION, zig_text.read(self.root / MAIN), MAIN)
         removal = version_tuple(OLD_SPELLING_REMOVAL, command_specs, COMMAND_SPECS)
         if version >= removal:
             shown = ".".join(str(part) for part in removal)

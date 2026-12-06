@@ -1,5 +1,6 @@
 const std = @import("std");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
+const http_decompress = @import("../core/shared/http_decompress.zig");
 
 const cut_off_answer_errors = [_]anyerror{
     error.HttpChunkTruncated,
@@ -29,7 +30,7 @@ const decoder_errors_not_broken = [_][]const u8{
 
 const decoder_error_sets = .{
     std.compress.flate.Decompress.Error,
-    std.compress.zstd.Decompress.Error,
+    http_decompress.ZstdError,
 };
 
 pub fn classify(err: anyerror) model_catalog.Failure {

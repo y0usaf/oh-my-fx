@@ -11,6 +11,7 @@ import {
   type FSWatcher,
 } from "node:fs";
 import { join } from "node:path";
+import { endPending, untilStopped } from "../../../e2e/fixtures/held-replies";
 import { testEnvironment, worktree } from "../lib/context";
 import type { GeminiAuthEvent } from "./trace";
 
@@ -241,17 +242,6 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
     }
   }
 
-  let watcher: FSWatcher | null = null;
-  try {
-    watcher = watch(join(home, ".fx"), (_eventType, filename) => {
-      if (!filename || filename === "google-auth.json") {
-        syncDiskState();
-      }
-    });
-  } catch {
-    watcher = null;
-  }
-
   const apiAttempts = new Map<string, number>();
 
   async function handleToken(request: Request, label: string): Promise<Response> {
@@ -423,10 +413,11 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
     );
   }
 
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       const tokenMatch = /^\/([^/]+)\/token$/.exec(url.pathname);
       if (request.method === "POST" && tokenMatch) {
@@ -436,14 +427,28 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
         return handleGemini(request);
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fake Google stopped"),
   });
+
+  let watcher: FSWatcher | null = null;
+  try {
+    watcher = watch(join(home, ".fx"), (_eventType, filename) => {
+      if (!filename || filename === "google-auth.json") {
+        syncDiskState();
+      }
+    });
+  } catch {
+    watcher = null;
+  }
 
   const baseUrl = `http://127.0.0.1:${server.port}`;
 
   return {
     home,
     baseUrl,
+    heldReplyCount() {
+      return pending.size;
+    },
     events,
     tokenRequests,
     syncDiskState,
@@ -483,6 +488,7 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
       }
       openControllers.clear();
       server.stop(true);
+      endPending(pending);
     },
   };
 }

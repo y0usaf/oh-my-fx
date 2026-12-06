@@ -986,7 +986,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return .{ .name = "main", .key = "↓" };
         }
 
-        fn refuseSessionCommandOnSubagentScreen(app: *App, command: *const command_specs.SlashSpec) !bool {
+        fn refuseSessionCommandOnSubagentScreen(app: *App, command: *const command_specs.PackedSlashSpec) !bool {
             if (comptime !@hasDecl(App, "subagentOnScreen")) return false;
             if (!app.subagentOnScreen()) return false;
             switch (command.kind) {
@@ -996,7 +996,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             var name_buf: [32]u8 = undefined;
             var body_buf: [192]u8 = undefined;
             const home = homeHint(app, &name_buf);
-            const body = std.mem.print(&body_buf, "{s} works on {s}'s screen. Press {s} and pick {s} to go back.", .{ command.command, home.name, home.key, home.name }) catch
+            const body = std.mem.print(&body_buf, "{s} works on {s}'s screen. Press {s} and pick {s} to go back.", .{ app.slashRegistry().commandText(command.*), home.name, home.key, home.name }) catch
                 "This command works on an fx instance's screen, not a subagent's.";
             try app.writeDomainNotice(.{ .topic = "subagent", .tone = .neutral, .body = body }, true);
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -1039,7 +1039,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return !requiresPromptCredential(command, submission);
         }
 
-        fn knownSlashCommand(app: *const App, text: []const u8) ?*const command_specs.SlashSpec {
+        fn knownSlashCommand(app: *const App, text: []const u8) ?*const command_specs.PackedSlashSpec {
             if (text.len == 0 or text[0] != '/') return null;
             var command_end: usize = 1;
             while (command_end < text.len and !std.ascii.isWhitespace(text[command_end])) : (command_end += 1) {}
@@ -1084,7 +1084,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return completion_rt.slashCompletionCandidateCount(app) == 0;
         }
 
-        fn requiresPromptCredential(command: *const command_specs.SlashSpec, submission: []const u8) bool {
+        fn requiresPromptCredential(command: *const command_specs.PackedSlashSpec, submission: []const u8) bool {
             if (!command.requires_prompt_credential) return false;
             if (command.kind != .model) return true;
 

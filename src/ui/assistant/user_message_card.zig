@@ -35,6 +35,7 @@ const CardStyles = struct {
     accent: []const u8,
     filled: bool = false,
     fill_sets_foreground: bool = false,
+    palette_only: bool = false,
     generation: u32 = 0,
     fill_buf: [fill_style_capacity]u8,
     fill_len: usize,
@@ -70,6 +71,7 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?Rgb, truecolor: bool)
         cardFillStyle(theme.light, terminal_bg, truecolor, &fill_buf),
     );
     styles.fill_sets_foreground = terminal_bg == null;
+    styles.palette_only = theme.palette_only;
     styles_mutex.lockUncancelable(io_mod.getIo());
     defer styles_mutex.unlock(io_mod.getIo());
     const filled = active_styles.filled;
@@ -103,7 +105,7 @@ fn currentStyles() CardStyles {
     styles_mutex.lockUncancelable(io_mod.getIo());
     defer styles_mutex.unlock(io_mod.getIo());
     var styles = active_styles;
-    if (!vt_emulator.colors_enabled) styles.filled = false;
+    if (!vt_emulator.colors_enabled or styles.palette_only) styles.filled = false;
     return styles;
 }
 
@@ -198,7 +200,8 @@ fn wrapCut(text: []const u8, row_budget: usize) WrapCut {
 
     const space = if (isBreakSpace(text[prefix.len])) prefix.len else lastSpaceIn(prefix);
     if (space) |sp| {
-        if (hasVisibleText(text[0..sp])) return .{ .keep_bytes = sp, .skip_bytes = sp + 1 };
+        const kept = std.mem.trimEnd(u8, text[0..sp], " \t");
+        if (hasVisibleText(text[0..sp])) return .{ .keep_bytes = kept.len, .skip_bytes = sp + 1 };
     }
 
     if (prefix.len == 0) {
@@ -1407,6 +1410,12 @@ test "the fill keeps one column at each side at every width, and draws every cha
             try std.testing.expectEqualStrings(wide_wanted, wide_drawn);
         }
     }
+}
+
+test "a wrapped prompt row never ends in the spaces of its wrap point" {
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = 4, .skip_bytes = 6 }, wrapCut("aaaa  bbbb", 5));
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = 2, .skip_bytes = 4 }, wrapCut("aa  bbbbbb", 7));
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = 4, .skip_bytes = 6 }, wrapCut("aaaa\t bbbb", 5));
 }
 
 test "a space at the wrap point never makes a row of its own, with the fill on and off" {

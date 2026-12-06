@@ -230,7 +230,7 @@ pub const HelpMenuProjection = struct {
         return command_specs.helpCatalogCountForCategory(self.registry, self.category, self.query);
     }
 
-    pub fn itemAt(self: HelpMenuProjection, display_index: usize) ?*const command_specs.SlashSpec {
+    pub fn itemAt(self: HelpMenuProjection, display_index: usize) ?*const command_specs.PackedSlashSpec {
         return command_specs.helpCatalogSpecAtForCategory(self.registry, self.category, self.query, display_index);
     }
 };
@@ -535,6 +535,12 @@ fn skipBlankLines(message: []const u8, start: usize) usize {
     }
 }
 
+fn rowEndWithoutBreakSpaces(message: []const u8, start: usize, end: usize) usize {
+    var kept = end;
+    while (kept > start and (message[kept - 1] == ' ' or message[kept - 1] == '\t')) kept -= 1;
+    return if (kept > start) kept else end;
+}
+
 pub fn steering_message_layout(
     message: []const u8,
     width: u16,
@@ -568,9 +574,11 @@ pub fn steering_message_layout(
             if (cells < layout.content_width) ellipsis_end = offset;
         }
         var end = offset;
+        var soft_wrap = false;
         const soft_separator = offset < message.len and (message[offset] == ' ' or message[offset] == '\t');
         if (soft_separator) {
             while (offset < message.len and (message[offset] == ' ' or message[offset] == '\t')) offset += 1;
+            soft_wrap = true;
         }
         const hard_break = offset < message.len and (message[offset] == '\n' or message[offset] == '\r');
         if (hard_break) {
@@ -583,9 +591,11 @@ pub fn steering_message_layout(
                 if (space > start) {
                     end = space;
                     offset = space + 1;
+                    soft_wrap = true;
                 }
             }
         }
+        if (soft_wrap) end = rowEndWithoutBreakSpaces(message, start, end);
         layout.rows[layout.row_count] = message[start..end];
         layout.row_count += 1;
         if (offset == message.len) break;
@@ -654,6 +664,33 @@ test "steering preview layout retains prefix slices at row boundaries" {
         try std.testing.expectEqualStrings(case.first, layout.rows[0]);
         try std.testing.expectEqualStrings(case.second, layout.rows[1]);
         try std.testing.expectEqual(case.truncated, layout.truncated);
+    }
+}
+
+test "steering preview rows never end in the spaces of their wrap point" {
+    const cases = [_]struct { text: []const u8, width: u16, first: []const u8, second: []const u8 }{
+        .{ .text = "aaaa  bbbb", .width = 5, .first = "aaaa", .second = "bbbb" },
+        .{ .text = "aa  bbbbbb", .width = 7, .first = "aa", .second = "bbbbbb" },
+        .{ .text = "aaaa  \nbbb", .width = 5, .first = "aaaa", .second = "bbb" },
+        .{ .text = "      bbbb", .width = 4, .first = "    ", .second = "bbbb" },
+        .{ .text = "aaaa \nbbb", .width = 10, .first = "aaaa ", .second = "bbb" },
+        .{ .text = "aa\t bbbbbb", .width = 6, .first = "aa", .second = "bbbbbb" },
+        .{ .text = "aaaa\t\tbbbb", .width = 5, .first = "aaaa", .second = "bbbb" },
+    };
+    for (cases) |case| {
+        const layout = steering_message_layout(case.text, case.width, false, 2);
+        try std.testing.expectEqual(@as(u16, 2), layout.row_count);
+        try std.testing.expectEqualStrings(case.first, layout.rows[0]);
+        try std.testing.expectEqualStrings(case.second, layout.rows[1]);
+    }
+}
+
+test "a one-row steering preview cut at a run of spaces ends at its last word before its ellipsis" {
+    for ([_][]const u8{ "aaaa  bbbb", "aaaa\t\tbbbb" }) |text| {
+        const layout = steering_message_layout(text, 6, false, 1);
+        try std.testing.expectEqual(@as(u16, 1), layout.row_count);
+        try std.testing.expect(layout.truncated);
+        try std.testing.expectEqualStrings("aaaa", layout.rows[0]);
     }
 }
 

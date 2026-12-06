@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const runtime = @import("runtime.zig");
@@ -172,6 +173,7 @@ pub const State = struct {
     selected_buf: [name_capacity]u8 = undefined,
     cursor: usize = 0,
     top: usize = 0,
+    window: usize = server_window,
     confirm: ?Choice = null,
     answer_no: bool = false,
     list_filter_len: usize = 0,
@@ -241,7 +243,7 @@ pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Too
         std.sort.insertion(Row, buf[group_start..n], {}, byName);
     }
     var v: View = .{ .rows = buf[0..n], .attention_start = if (attention_start < n) attention_start else null, .open = open_row };
-    if (open_row) |r| v.layout = serverLayout(r, tools, filter, server_window);
+    if (open_row) |r| v.layout = serverLayout(r, tools, filter, s.window);
     return v;
 }
 
@@ -299,6 +301,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
         .server => {
             const r = view.open orelse return settle(s, view);
             const l = view.layout;
+            if (key == .up or key == .down) keepVisible(s, l);
             switch (key) {
                 .up => s.cursor -|= 1,
                 .down => if (s.cursor + 1 < l.selectable()) {
@@ -451,11 +454,11 @@ pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]co
     }
     if (needs == 1) {
         writeSafe(&w, first.?.name);
-        w.print(" {s} · /mcp", .{attention(first.?).?}) catch {};
+        fmt_rt.print(&w, " {s} · /mcp", .{attention(first.?).?}) catch {};
     } else if (needs > 1) {
-        w.print("{d} MCP need attention · /mcp", .{needs}) catch {};
+        fmt_rt.print(&w, "{d} MCP need attention · /mcp", .{needs}) catch {};
     } else if (notes > 0) {
-        w.print("MCP config has {d} problem{s} · /mcp list", .{ notes, if (notes == 1) "" else "s" }) catch {};
+        fmt_rt.print(&w, "MCP config has {d} problem{s} · /mcp list", .{ notes, if (notes == 1) "" else "s" }) catch {};
     }
     return whole(w.buffered());
 }
@@ -721,6 +724,36 @@ test "the selection moves on from the choices through the tools, and the screen 
     try testing.expectEqual(layout.lines() - layout.shown(), s.top);
     for (0..40) |_| _ = press(&s, view, .up);
     try testing.expectEqual(@as(usize, 0), s.top);
+}
+
+test "a move on a short panel starts from the lines it draws" {
+    var tools: [30]Tool = undefined;
+    for (&tools) |*t| t.* = .{ .name = "t", .description = "" };
+    const rows = [_]Row{testRow("github", .ready, .{ .signed_in = true })};
+    var s: State = .{ .active = true, .screen = .server };
+    s.select("github");
+    const all: Tools = .{ .ready = &tools };
+    for (0..4) |_| _ = press(&s, viewOf(&s, &rows, "", all, &.{}), .down);
+    try testing.expectEqual(@as(usize, 10), viewOf(&s, &rows, "", all, &.{}).layout.line(s.cursor));
+    try testing.expectEqual(@as(usize, 0), s.top);
+    s.window = 6;
+    _ = press(&s, viewOf(&s, &rows, "", all, &.{}), .up);
+    try testing.expectEqual(@as(usize, 3), s.cursor);
+    try testing.expectEqual(@as(usize, 6), s.top);
+    _ = settle(&s, viewOf(&s, &rows, "", all, &.{}));
+    try testing.expectEqual(@as(usize, 6), s.top);
+    _ = press(&s, viewOf(&s, &rows, "", all, &.{}), .down);
+    try testing.expectEqual(@as(usize, 6), s.top);
+
+    const few: Tools = .{ .ready = tools[0..4] };
+    var f: State = .{ .active = true, .screen = .server, .window = 6 };
+    f.select("github");
+    for (0..5) |_| _ = press(&f, viewOf(&f, &rows, "", few, &.{}), .down);
+    try testing.expectEqual(@as(usize, 7), f.top);
+    _ = settle(&f, viewOf(&f, &rows, "", few, &.{}));
+    try testing.expectEqual(@as(usize, 7), f.top);
+    _ = press(&f, viewOf(&f, &rows, "", few, &.{}), .up);
+    try testing.expectEqual(@as(usize, 7), f.top);
 }
 
 test "typing on a server's screen narrows its tools; the list keeps its own filter" {

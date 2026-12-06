@@ -2,7 +2,10 @@
 
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+case "${BASH_SOURCE[0]}" in
+  */*) scripts_dir="${BASH_SOURCE[0]%/*}" ;;
+  *) scripts_dir=. ;;
+esac
+CDPATH='' cd -- "$scripts_dir/.."
 
-exec python3 -m scripts.check_unused_imports
+exec python3 -B -m scripts.check_unused_imports

@@ -84,6 +84,8 @@ fn preparedDiffPayloadWithFullAllocator(
             .context_fg = ui_render.dim_style,
             .added_marker_fg = ui_render.diff_added_marker_style,
             .removed_marker_fg = ui_render.diff_removed_marker_style,
+            .added_word = ui_render.diff_added_word_style,
+            .removed_word = ui_render.diff_removed_word_style,
             .reset = ui_render.reset_style,
         },
     );
@@ -328,7 +330,7 @@ pub fn Bindings(comptime App: type) type {
             var deps: agent_runtime.AgentRuntimeDeps = .{
                 .ctx = @ptrCast(agent),
                 .agent_stream_provider = if (comptime @hasDecl(App, "agentStreamProvider"))
-                    app.agentStreamProvider()
+                    app.agentStreamProvider(agent)
                 else
                     agent_stream_provider.unavailable_provider,
                 .cooperative_transport_pulse = if (comptime @hasDecl(App, "cooperativeTransportPulse")) .{
@@ -457,6 +459,14 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .available_model_capabilities = agentAvailableModelCapabilities,
                 .resolve_model_capabilities = agentResolveModelCapabilities,
+                .read_capabilities_for_launch_effort = if (comptime @hasDecl(App, "resolveModelCapabilitiesForLaunchEffort"))
+                    agentReadCapabilitiesForLaunchEffort
+                else
+                    null,
+                .settle_launch_effort = if (comptime @hasDecl(@TypeOf(agent.worker), "settleLaunchEffort"))
+                    agentSettleLaunchEffort
+                else
+                    null,
                 .model_catalog_failure = agentModelCatalogFailure,
                 .format_tool_execution_error = agentFormatToolExecutionError,
                 .record_tool_call_rejected = agentRecordToolCallRejected,
@@ -769,7 +779,7 @@ pub fn Bindings(comptime App: type) type {
                 model_capabilities.resolveForApp(App, app, status.model);
             return ui_render.buildSessionStatusLine(
                 status.model,
-                status.effort,
+                model_capabilities.effectiveEffort(caps, status.effort),
                 caps.supports_reasoning,
                 items,
                 ui_render.subagent_status_width,
@@ -905,6 +915,18 @@ pub fn Bindings(comptime App: type) type {
             return .no_catalog;
         }
 
+        fn agentReadCapabilitiesForLaunchEffort(ctx: *anyopaque, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return appOf(agent).resolveModelCapabilitiesForLaunchEffort(agent, model);
+        }
+
+        fn agentSettleLaunchEffort(ctx: *anyopaque, effort: types.ReasoningEffort) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            agent.worker.settleLaunchEffort(effort);
+            app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .launch_effort_settled = effort }) catch |err|
+                debug_trace.logf("effort", "launch effort settle event dropped effort={s} err={s}", .{ effort.label(), @errorName(err) });
+        }
+
         fn agentResolveModelCapabilities(ctx: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -942,7 +964,7 @@ pub fn Bindings(comptime App: type) type {
             return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
         }
 
-        fn agentAvailableModelCapabilities(ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
+        pub fn agentAvailableModelCapabilities(ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (comptime @hasDecl(App, "resolvedModelCapabilitiesOf")) {
@@ -3039,8 +3061,10 @@ test "subagent status renderer honors session and parent workspace toggles" {
             .branch_label = @constCast("feature/status"),
         },
 
+        const efforts = [_]types.ReasoningEffort{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") };
+
         pub fn resolvedModelCapabilities(_: *@This(), _: []const u8) model_capabilities.Capabilities {
-            return .{ .supports_reasoning = true };
+            return .{ .supports_reasoning = true, .reasoning_efforts = .fromSlice(&efforts) };
         }
 
         pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
@@ -3067,6 +3091,10 @@ test "subagent status renderer honors session and parent workspace toggles" {
     app.statusline_session = false;
     app.workspace_identity.enabled = false;
     try std.testing.expectEqualStrings("gpt-5.5 · high", renderer.render(&buf, status));
+
+    var unlisted = status;
+    unlisted.effort = types.ReasoningEffort.literal("max");
+    try std.testing.expectEqualStrings("gpt-5.5 · high", renderer.render(&buf, unlisted));
 }
 
 test "a session notice keeps the topic its caller gives" {

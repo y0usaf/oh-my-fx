@@ -23,7 +23,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
-import { holdChildAnswer, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, holdChildAnswer } from "./saved-sessions";
 
 const TIMEOUT = 20_000;
 const ULTRA_MODEL = "openai/gpt-6-astra";
@@ -545,11 +545,11 @@ describe("ultrafast fake Gateway", () => {
   );
 
   test(
-    "process-only Ultrafast overrides do not revive paid routing on a later resume",
+    "an --ultrafast flag stays its session's choice on a later resume, and FX_ULTRAFAST does not",
     async () => {
       for (const scenario of [
-        { name: "CLI", args: ["--ultrafast"], env: {} },
-        { name: "environment", args: [], env: { FX_ULTRAFAST: "1" } },
+        { name: "CLI", args: ["--ultrafast"], env: {}, resumeUltrafast: true },
+        { name: "environment", args: [], env: { FX_ULTRAFAST: "1" }, resumeUltrafast: false },
       ]) {
         const root = createIsolatedRoot({
           ultrafast_mode: false,
@@ -558,7 +558,9 @@ describe("ultrafast fake Gateway", () => {
         const gateway = startFakeGateway(
           [
             finishWithServiceTier(`${scenario.name} process override`, "ultrafast"),
-            fakeGatewayFinalText(`${scenario.name} resume uses the default tier`),
+            scenario.resumeUltrafast
+              ? finishWithServiceTier(`${scenario.name} resume keeps Ultrafast`, "ultrafast")
+              : fakeGatewayFinalText(`${scenario.name} resume uses the default tier`),
           ],
           { models: [ultrafastCatalogModel()] },
         );
@@ -588,7 +590,8 @@ describe("ultrafast fake Gateway", () => {
           expect(resumed.code, resumed.stderr).toBe(0);
           expect(resumed.stderr).toBe("");
           expect(gateway.requests).toHaveLength(2);
-          expectStandardRequest(gateway.requests[1]!.body);
+          if (scenario.resumeUltrafast) expectUltrafastRequest(gateway.requests[1]!.body);
+          else expectStandardRequest(gateway.requests[1]!.body);
           expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
             .toMatchObject({ ultrafast_mode: false, models: { gateway: ULTRA_MODEL } });
         } finally {
@@ -999,7 +1002,7 @@ describe("ultrafast fake Gateway", () => {
           expect(body).toContain("ULTRA_CHILD_1");
         }
         expect(childBodies[2]).toContain("ULTRA_CHILD_2");
-        const log = parseEndedJsonlLines<any>(readFileSync(join(root.home, ".fx", "sessions", "v2", sessionId!, "log.jsonl"), "utf8"));
+        const log = endedLogLines(root.home, sessionId!) as any[];
         const spawned = log.filter((line) => line.kind === "child_spawned");
         expect(spawned).toHaveLength(3);
         expect(new Set(spawned.map((line) => line.child)).size).toBe(1);
@@ -1177,7 +1180,10 @@ describe("ultrafast fake Gateway", () => {
           await session.waitForComposer(TIMEOUT);
           await waitForGatewayModelCatalog(gateway);
           await session.sendKeys("C-p");
-          const catalog = await session.waitForText("tab provider", TIMEOUT);
+          const catalog = await session.waitForPane(
+            (pane) => /^models\s/m.test(pane) && pane.includes(ULTRA_MODEL),
+            TIMEOUT,
+          );
           expect(catalog).toContain(ULTRA_MODEL);
           expect(catalog).toContain("Ultra");
           await session.sendKeys("Enter");
@@ -1822,7 +1828,7 @@ describe.skipIf(TMUX_SKIP)("interactive /fast for Codex, Grok, and Google catalo
   test(
     "google: /fast on for a model with no fast mode says it does not come with one, with a Gemini API key",
     async () => {
-      const root = createIsolatedRoot();
+      const root = createIsolatedRoot({ experimental: { google: true } });
       const chatRequests: string[] = [];
       const google = Bun.serve({
         hostname: "127.0.0.1",

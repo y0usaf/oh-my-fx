@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const toolbox = @import("toolbox.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const profiles = @import("../profiles/profiles.zig");
@@ -67,12 +68,12 @@ const test_read_file = blk: {
     spec.model_schema = .{
         .name = "read_file",
         .description = spec.description,
-        .input_schema = .{
+        .input_schema = model_tool_schema.ObjectSchema.pack(.{
             .properties = &.{
                 .{ .name = "path", .json_type = .string },
             },
             .required = &.{"path"},
-        },
+        }),
     };
     spec.executor_kind = .read_file;
     spec.activity_kind = .read;
@@ -92,13 +93,13 @@ const test_write_file = blk: {
     spec.model_schema = .{
         .name = "write_file",
         .description = spec.description,
-        .input_schema = .{
+        .input_schema = model_tool_schema.ObjectSchema.pack(.{
             .properties = &.{
                 .{ .name = "path", .json_type = .string },
                 .{ .name = "content", .json_type = .string },
             },
             .required = &.{ "path", "content" },
-        },
+        }),
     };
     spec.executor_kind = .write_file;
     spec.activity_kind = .write;
@@ -118,14 +119,14 @@ const test_edit_file = blk: {
     spec.model_schema = .{
         .name = "edit_file",
         .description = spec.description,
-        .input_schema = .{
+        .input_schema = model_tool_schema.ObjectSchema.pack(.{
             .properties = &.{
                 .{ .name = "path", .json_type = .string },
                 .{ .name = "old_string", .json_type = .string },
                 .{ .name = "new_string", .json_type = .string },
             },
             .required = &.{ "path", "old_string", "new_string" },
-        },
+        }),
     };
     spec.executor_kind = .edit_file;
     spec.activity_kind = .edit;
@@ -145,13 +146,13 @@ const test_glob_files = blk: {
     spec.model_schema = .{
         .name = "glob_files",
         .description = spec.description,
-        .input_schema = .{
+        .input_schema = model_tool_schema.ObjectSchema.pack(.{
             .properties = &.{
                 .{ .name = "pattern", .json_type = .string },
                 .{ .name = "path", .json_type = .string },
             },
             .required = &.{"pattern"},
-        },
+        }),
     };
     spec.executor_kind = .glob_files;
     spec.activity_kind = .list;
@@ -169,12 +170,12 @@ const test_grep_files = blk: {
     spec.model_schema = .{
         .name = "grep_files",
         .description = spec.description,
-        .input_schema = .{
+        .input_schema = model_tool_schema.ObjectSchema.pack(.{
             .properties = &.{
                 .{ .name = "pattern", .json_type = .string },
             },
             .required = &.{"pattern"},
-        },
+        }),
     };
     spec.executor_kind = .grep_files;
     spec.activity_kind = .read;
@@ -236,14 +237,14 @@ const test_shell = blk: {
     spec.model_schema = .{
         .name = "shell",
         .description = spec.description,
-        .input_schema = .{
+        .input_schema = model_tool_schema.ObjectSchema.pack(.{
             .properties = &.{
                 .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{"run"} } },
                 .{ .name = "command", .json_type = .string },
             },
             .required = &.{ "action", "command" },
             .additional_properties = false,
-        },
+        }),
     };
     spec.executor_kind = .terminal;
     spec.activity_kind = .command;
@@ -572,11 +573,11 @@ fn writeProfileGuidance(writer: *std.Io.Writer, entries: []const profiles.Entry)
     try writer.writeAll("Agent profiles for the subagent tool's profile, a child's tools, permission mode, model, and prompt. Name one only when the task needs it; without one the child starts in the main profile and gets from you anything it leaves unset:");
     for (entries) |entry| {
         if (std.mem.eql(u8, entry.name, profiles.main_name)) continue;
-        try writer.print("\n- {s}", .{entry.name});
+        try fmt_rt.print(writer, "\n- {s}", .{entry.name});
         switch (entry.source) {
             .project => try writer.writeAll(" (from this repository)"),
             .mod => if (entry.mod_name) |mod_name|
-                try writer.print(" (from mod {s})", .{mod_name})
+                try fmt_rt.print(writer, " (from mod {s})", .{mod_name})
             else
                 try writer.writeAll(" (from a mod)"),
             .home, .builtin => {},

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
@@ -292,8 +293,7 @@ fn readFxLuaNow(a: std.mem.Allocator, path: []const u8) !FxLuaNow {
 const Folder = enum { missing, folder, not_folder };
 
 fn folderState(path: []const u8) Folder {
-    const io = io_mod.getIo();
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch |err| {
         return switch (err) {
             error.FileNotFound => .missing,
             else => .not_folder,
@@ -572,9 +572,9 @@ fn writeBackupAt(a: std.mem.Allocator, state_dir: []const u8, bytes: []const u8,
     var suffix: usize = 0;
     while (suffix <= max_backup_suffix) : (suffix += 1) {
         const name = if (suffix == 0)
-            try a.print("{s}{d}", .{ backup_name_prefix, ms })
+            try fmt_rt.allocPrint(a, "{s}{d}", .{ backup_name_prefix, ms })
         else
-            try a.print("{s}{d}-{d}", .{ backup_name_prefix, ms, suffix });
+            try fmt_rt.allocPrint(a, "{s}{d}-{d}", .{ backup_name_prefix, ms, suffix });
         const path = try std.Io.Dir.path.join(a, &.{ state_dir, name });
         const file = std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = private_file_mode }) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
@@ -708,7 +708,7 @@ const FakeRex = struct {
         var out: [16 * 1024]u8 = undefined;
         const edited: []const u8 = switch (self.user_edit) {
             .none => return,
-            .append_line, .append_line_before_edit => std.mem.print(&out, "{s}{s}", .{ text, user_line }) catch @panic("user edit does not fit"),
+            .append_line, .append_line_before_edit => fmt_rt.bufPrint(&out, "{s}{s}", .{ text, user_line }) catch @panic("user edit does not fit"),
             .remove_our_line => plan.removeLine(text, &out),
         };
         writeTestFile(init_path, edited) catch @panic("user edit failed to write");
@@ -732,12 +732,12 @@ const FakeRex = struct {
 
 fn answerJson(out: []u8, state: plan.RecordState, pid: u32) ?[]const u8 {
     const body = switch (state) {
-        .none => return std.mem.print(out, "{{\"records\":[]}}", .{}) catch null,
+        .none => return fmt_rt.bufPrint(out, "{{\"records\":[]}}", .{}) catch null,
         .trusted => "\"trusted\":true",
         .no_rule => "\"trusted\":false,\"untrusted_reason\":\"no_rule\"",
         .other => "\"trusted\":false,\"untrusted_reason\":\"command_changed\"",
     };
-    return std.mem.print(out, "{{\"records\":[{{\"owner\":{{\"pid\":{d}}},{s}}}]}}", .{ pid, body }) catch null;
+    return fmt_rt.bufPrint(out, "{{\"records\":[{{\"owner\":{{\"pid\":{d}}},{s}}}]}}", .{ pid, body }) catch null;
 }
 
 const Fixture = struct {
@@ -756,9 +756,9 @@ const Fixture = struct {
             .tmp = tmp,
             .arena = arena,
             .paths = .{
-                .config_dir = try a.print("{s}/rex", .{root}),
-                .state_dir = try a.print("{s}/fx/rex", .{root}),
-                .sessions_dir = try a.print("{s}/fx/sessions/v2", .{root}),
+                .config_dir = try fmt_rt.allocPrint(a, "{s}/rex", .{root}),
+                .state_dir = try fmt_rt.allocPrint(a, "{s}/fx/rex", .{root}),
+                .sessions_dir = try fmt_rt.allocPrint(a, "{s}/fx/sessions/v2", .{root}),
                 .exe_path = "/Users/example/.local/bin/fx",
             },
         };
@@ -1642,4 +1642,38 @@ test "rex apply: a rollback keeps an fx.lua the person wrote over fx's replaceme
     try testing.expectEqual(Outcome.rolled_back, run(a, rex_state.rex(), p, test_pid, true));
     try expectFile(a, fx_lua, foreign_fx_lua_text);
     try expectFile(a, init, plan.require_line ++ "\n");
+}
+
+test "rex apply folderState returns not_folder when parent or ancestor is a regular file" {
+    const a = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(a, tmp.dir, ".");
+    defer a.free(root);
+
+    const missing_path = try std.Io.Dir.path.join(a, &.{ root, "missing", "rex" });
+    defer a.free(missing_path);
+    try testing.expectEqual(Folder.missing, folderState(missing_path));
+
+    try tmp.dir.createDirPath(io, "present/rex");
+    const present_dir = try std.Io.Dir.path.join(a, &.{ root, "present", "rex" });
+    defer a.free(present_dir);
+    try testing.expectEqual(Folder.folder, folderState(present_dir));
+
+    var plain = try tmp.dir.createFile(io, "present/plain", .{});
+    plain.close(io);
+    const present_file = try std.Io.Dir.path.join(a, &.{ root, "present", "plain" });
+    defer a.free(present_file);
+    try testing.expectEqual(Folder.not_folder, folderState(present_file));
+
+    var blocker = try tmp.dir.createFile(io, "blocker", .{});
+    blocker.close(io);
+    const parent_blocked = try std.Io.Dir.path.join(a, &.{ root, "blocker", "rex" });
+    defer a.free(parent_blocked);
+    try testing.expectEqual(Folder.not_folder, folderState(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(a, &.{ root, "blocker", "sub", "rex" });
+    defer a.free(ancestor_blocked);
+    try testing.expectEqual(Folder.not_folder, folderState(ancestor_blocked));
 }

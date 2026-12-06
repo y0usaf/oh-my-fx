@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const session = @import("session.zig");
@@ -416,7 +417,7 @@ fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransition
     }
     if (!types.validModelCallText(record.provider)) return rejectInvalidConversationEvent("model-call-identity");
     if (!types.validModelCallModel(record.model)) return rejectInvalidConversationEvent("model-call-model");
-    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| if (!types.validModelCallText(value)) return rejectInvalidConversationEvent("model-call-text");
     }
 }
@@ -1158,9 +1159,9 @@ pub fn encodeLegacyFixtureFrame(alloc: Allocator, envelope: Envelope) ![]u8 {
     defer out.deinit();
     try out.writer.writeAll("{\"schema_version\":1,\"log_generation\":");
     try writeHexString(&out.writer, &envelope.log_generation);
-    try out.writer.print(",\"seq\":{d},\"event_id\":", .{envelope.seq});
+    try fmt_rt.print(&out.writer, ",\"seq\":{d},\"event_id\":", .{envelope.seq});
     try writeHexString(&out.writer, &envelope.event_id);
-    try out.writer.print(",\"timestamp_ms\":{d},\"kind\":", .{envelope.timestamp_ms});
+    try fmt_rt.print(&out.writer, ",\"timestamp_ms\":{d},\"kind\":", .{envelope.timestamp_ms});
     try writeJsonString(&out.writer, @tagName(envelope.kind()));
     try out.writer.writeAll(",\"payload\":");
     try writePayload(&out.writer, envelope.event);
@@ -3493,6 +3494,9 @@ test "every piece type that reads itself takes its text only from a JSON string"
     const frame = "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":";
     _ = try decodeConversationFrameLeaky(arena, frame ++ "\"look\"}}}\n", .alloc_always);
     try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrameLeaky(arena, frame ++ "[108,111,111,107]}}}\n", .alloc_always));
+    const answer = "{\"schema_version\":1,\"seq\":2,\"timestamp_ms\":1,\"event\":{\"assistant\":{\"text\":";
+    _ = try decodeConversationFrameLeaky(arena, answer ++ "\"ANS\"}}}\n", .alloc_always);
+    try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrameLeaky(arena, answer ++ "[65,78,83]}}}\n", .alloc_always));
 }
 
 test "journal cancellation provenance survives reduction and durable checkpoint reload" {
@@ -3573,6 +3577,8 @@ test "conversation frame decoder stays bounded under fuzzed bytes" {
             "{}\n",
             "{\"schema_version\":1}\n",
             "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"assistant\":{\"text\":\"ok\"}}}\n",
+            "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"assistant\":{\"text\":[111,107]}}}\n",
+            "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"user\":{\"text\":[111,107]}}}\n",
             "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_result\":{\"call_id\":\"call-edit\",\"tool_name\":\"edit_file\"," ++
                 "\"status\":\"success\",\"artifact_ref\":\"result.txt\",\"stored_bytes\":0,\"completeness\":\"complete\"," ++
                 "\"committed_file_presentation\":{\"path\":\"src/a.zig\",\"kind\":\"edited\",\"lines\":[],\"additions\":1,\"deletions\":1," ++

@@ -106,7 +106,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             if (comptime host_target.is_wasm) return null;
             const home = io_mod.homeDir() orelse return null;
             var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
-                debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_home err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_home err={t}", .{err});
                 if (err == error.FileNotFound) return null;
                 return session_presence.storageError(spec.auth_file_name, err);
             };
@@ -117,7 +117,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
                 .follow_symlinks = false,
             }) catch |err| {
                 if (err != error.FileNotFound) {
-                    debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_profile err={s}", .{@errorName(err)});
+                    debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_profile err={t}", .{err});
                 }
                 if (err == error.FileNotFound) return null;
                 return session_presence.storageError(spec.auth_file_name, err);
@@ -128,7 +128,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
 
         fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Session {
             var current = (session_presence.openCurrent(fx_dir.*, spec.auth_file_name) catch |err| {
-                debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_file err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_file err={t}", .{err});
                 return session_presence.storageError(spec.auth_file_name, err);
             }) orelse return null;
             defer current.file.close(io_mod.getIo());
@@ -146,7 +146,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             return parse(alloc, bytes) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
-                    debug_trace.logf("auth", spec.trace_label ++ " session load failed step=parse err={s}", .{@errorName(err)});
+                    debug_trace.logf("auth", spec.trace_label ++ " session load failed step=parse err={t}", .{err});
                     return invalid_session;
                 },
             };
@@ -353,9 +353,16 @@ fn fuzzStoredExpiry(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a stored subscription expiry reads as expired or live on fuzzed values" {
-    try std.testing.fuzz({}, fuzzStoredExpiry, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").subscription_expiry.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = [_][]const u8{
+        "",
+        fuzz_seed.encode(&.{ .{ .int = 3 }, fuzz_seed.ranged(i64, expiry_skew_ms), fuzz_seed.ranged(i64, 0) }),
+        fuzz_seed.encode(&.{ .{ .int = 0 }, fuzz_seed.value(i64, 4102444800000), fuzz_seed.ranged(i64, 4102444800000 - expiry_skew_ms / 2) }),
+        fuzz_seed.encode(&.{ .{ .int = 1 }, fuzz_seed.ranged(i64, 5), fuzz_seed.ranged(i64, 1000) }),
+        fuzz_seed.encode(&.{ .{ .int = 2 }, fuzz_seed.ranged(i64, 2 * expiry_skew_ms), fuzz_seed.ranged(i64, std.math.maxInt(i64)) }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzStoredExpiry, &seeds);
+    try std.testing.fuzz({}, fuzzStoredExpiry, .{ .corpus = &(seeds ++ @import("fuzz_corpus").subscription_expiry.*) });
 }
 
 test "subscription session refuses to save an account ID it could not load" {

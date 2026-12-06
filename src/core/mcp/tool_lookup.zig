@@ -1,4 +1,6 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_args = @import("../tooling/tool_args.zig");
@@ -73,7 +75,7 @@ fn pageProblemText(arena: Allocator, page: std.json.ObjectMap) Allocator.Error!?
     if (page.get("authentication_required")) |required| if (required == .object) {
         const server = tool_args.optionalStringArg(required.object, "server") orelse "this server";
         if (unsetVariable(required.object)) |variable| return try tool_search.missingEnvironmentText(arena, server, variable);
-        return tool_args.optionalStringArg(required.object, "message") orelse try arena.print("MCP server '{s}' needs a login.", .{server});
+        return tool_args.optionalStringArg(required.object, "message") orelse try fmt_rt.allocPrint(arena, "MCP server '{s}' needs a login.", .{server});
     };
     if (tool_args.optionalStringArg(page, "error")) |message| return message;
     if (tool_args.optionalStringArg(page, "state")) |state| {
@@ -112,7 +114,7 @@ pub fn writeHelp(arena: Allocator, out: *Writer, schema_json: []const u8) HelpEr
     }
     try out.writeAll("\nArguments, as one JSON object:\n");
     const required = input.object.get("required");
-    var lines: std.ArrayList([]const u8) = .empty;
+    var lines: collections.List([]const u8) = .empty;
     var width: usize = 0;
     var listed: usize = 0;
     var it = properties.?.object.iterator();
@@ -132,14 +134,14 @@ pub fn writeHelp(arena: Allocator, out: *Writer, schema_json: []const u8) HelpEr
         try out.writeAll("  ");
         try out.writeAll(line);
         const description = if (entry.value_ptr.* == .object) tool_args.optionalStringArg(entry.value_ptr.object, "description") else null;
-        if (description) |text| if (text.len > 0) {
+        if (description) |text| if (std.mem.trim(u8, text, &std.ascii.whitespace).len > 0) {
             try out.splatByteAll(' ', @min(width, max_name_column) -| line.len + 2);
             try writeSafe(arena, out, text, max_argument_description_bytes);
         };
         try out.writeByte('\n');
     }
     if (properties.?.object.count() > max_arguments) {
-        try out.print("  … and {d} more\n", .{properties.?.object.count() - max_arguments});
+        try fmt_rt.print(out, "  … and {d} more\n", .{properties.?.object.count() - max_arguments});
     }
 }
 
@@ -260,8 +262,10 @@ fn writeSafe(arena: Allocator, out: *Writer, text: []const u8, max_bytes: usize)
 }
 
 fn writeDescription(arena: Allocator, out: *Writer, text: []const u8) WriteError!void {
+    const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+    if (trimmed.len == 0) return;
     var budget: usize = max_help_description_bytes;
-    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, &std.ascii.whitespace), '\n');
+    var lines = std.mem.splitScalar(u8, trimmed, '\n');
     while (lines.next()) |line| {
         const safe = try text_utils.encodeTerminalSafeInline(arena, line, budget);
         try out.writeAll(safe.bytes);
@@ -482,5 +486,60 @@ test "help's description drops a vertical tab or form feed at its end, with no b
         var out: Writer.Allocating = .init(arena);
         try writeHelp(arena, &out.writer, schema);
         try testing.expectEqualStrings("read\nReads a file.\n\nArguments: none; pass {} or nothing.\n", out.written());
+    }
+}
+
+test "help's description drops blank lines at its start, with no blank line after the name" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schemas = [_][]const u8{
+        "{\"name\":\"read\",\"description\":\"\\nReads after a break.\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"\\r\\n \\u000b\\nReads after a break.\\n\",\"inputSchema\":{\"type\":\"object\"}}",
+    };
+    for (schemas) |schema| {
+        var out: Writer.Allocating = .init(arena);
+        try writeHelp(arena, &out.writer, schema);
+        try testing.expectEqualStrings("read\nReads after a break.\n\nArguments: none; pass {} or nothing.\n", out.written());
+    }
+}
+
+test "help pads an argument only for a description with words, so a blank one ends its line" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: Writer.Allocating = .init(arena);
+    try writeHelp(arena, &out.writer,
+        \\{"name":"read","description":"Reads a file.","inputSchema":{"type":"object","required":["path","mode"],"properties":{
+        \\"path":{"type":"string","description":"   \n\u000b"},
+        \\"mode":{"type":"string","description":""},
+        \\"text":{"type":"string","description":"The text"}
+        \\}}}
+    );
+    try testing.expectEqualStrings(
+        \\read
+        \\Reads a file.
+        \\
+        \\Arguments, as one JSON object:
+        \\  path: string
+        \\  mode: string
+        \\  text?: string  The text
+        \\
+    , out.written());
+}
+
+test "help writes no line for a blank description, as for none" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schemas = [_][]const u8{
+        "{\"name\":\"read\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"   \\n\\u000b\",\"inputSchema\":{\"type\":\"object\"}}",
+    };
+    for (schemas) |schema| {
+        var out: Writer.Allocating = .init(arena);
+        try writeHelp(arena, &out.writer, schema);
+        try testing.expectEqualStrings("read\n\nArguments: none; pass {} or nothing.\n", out.written());
     }
 }

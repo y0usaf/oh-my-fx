@@ -32,8 +32,6 @@ pub const Seed = struct {
     provider_process_override: ?model_provider.ProviderId = null,
     permission_mode: types.PermissionMode = .ask,
     turn_settings: worker_runtime.AgentTurnSettings = .{},
-    provider_order: [][]u8 = &.{},
-    provider_strict: bool = false,
     agent_effort: types.ReasoningEffort = .auto,
     workspace_capture: bool = false,
     profile_name: ?[]u8 = null,
@@ -41,8 +39,7 @@ pub const Seed = struct {
     pub fn deinit(self: *Seed, alloc: Allocator) void {
         alloc.free(self.configured_model);
         alloc.free(self.selected_model);
-        for (self.provider_order) |name| alloc.free(name);
-        alloc.free(self.provider_order);
+        self.turn_settings.deinit(alloc);
         if (self.profile_name) |name| alloc.free(name);
         self.* = .{};
     }
@@ -83,22 +80,9 @@ pub const Seed = struct {
     }
 
     pub fn captureAgent(self: *Seed, alloc: Allocator, agent: *const agents.Agent, mode: types.PermissionMode) !void {
-        const order = try alloc.alloc([]u8, agent.worker.agent_turn_settings.provider_order.len);
-        var filled: usize = 0;
-        errdefer {
-            for (order[0..filled]) |name| alloc.free(name);
-            alloc.free(order);
-        }
-        for (agent.worker.agent_turn_settings.provider_order, 0..) |name, index| {
-            order[index] = try alloc.dupe(u8, name);
-            filled += 1;
-        }
-        for (self.provider_order) |name| alloc.free(name);
-        alloc.free(self.provider_order);
-        self.provider_order = order;
-        self.provider_strict = agent.worker.agent_turn_settings.provider_strict;
-        self.turn_settings = agent.worker.agent_turn_settings;
-        self.turn_settings.provider_order = &.{};
+        const settings = try agent.worker.agent_turn_settings.clone(alloc);
+        self.turn_settings.deinit(alloc);
+        self.turn_settings = settings;
         self.agent_effort = agent.effort;
         self.workspace_capture = agent.session_persistence.workspace_capture;
         self.permission_mode = mode;
@@ -211,7 +195,6 @@ pub fn Runtime(comptime App: type) type {
 
         fn resumeInContext(resumed: ResumeInContext, app: *App, agent: *agents.Agent) anyerror!void {
             try SessionRuntime.resumeSessionById(app, agent, resumed.session_id);
-            AgentsRuntime.releaseHiddenResumeFlow(app, resumed.child, "hidden_resumed_instance");
         }
 
         fn launchWith(app: *App, profile_name: ?[]const u8, resume_id: ?[]const u8) !*ChildAgent {
@@ -240,9 +223,7 @@ pub fn Runtime(comptime App: type) type {
                 seed.fast_process_override,
                 seed.provider_process_override,
             );
-            agent.worker.agent_turn_settings = seed.turn_settings;
-            agent.worker.agent_turn_settings.provider_order = &.{};
-            try agent.worker.setProviderRouting(std.heap.c_allocator, constNames(seed.provider_order), seed.provider_strict);
+            agent.worker.adoptTurnSettings(std.heap.c_allocator, try seed.turn_settings.clone(std.heap.c_allocator));
             child.screen.fast_mode = agent.worker.agent_turn_settings.fast_mode;
             agent.effort = if (seed.effort_process_override) |effort|
                 effort
@@ -502,10 +483,6 @@ pub fn Runtime(comptime App: type) type {
                 defer app.alloc.free(body);
                 app.writeDomainNotice(.{ .topic = "instances", .tone = .@"error", .body = body }, true) catch {};
             };
-        }
-
-        fn constNames(names: []const []u8) []const []const u8 {
-            return @ptrCast(names);
         }
     };
 }

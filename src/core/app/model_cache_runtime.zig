@@ -42,6 +42,8 @@ const failure_backoff_cap_ms: i64 = 5 * std.time.ms_per_min;
 
 const catalog_fetch_wait_ms: i64 = 2_000;
 
+pub const launch_effort_catalog_wait_ms: i64 = 10_000;
+
 fn failureBackoffMs(failure_streak: u32) i64 {
     var delay = failure_backoff_base_ms;
     var step: u32 = 1;
@@ -292,18 +294,7 @@ pub const ModelMenu = struct {
     pub fn moveVisibleItems(self: *ModelMenu, delta: i32, visible_items: u16) bool {
         const item_count = self.filteredItemCount();
         if (!self.active or self.load_state != .ready or item_count == 0) return false;
-
-        const current: i32 = @intCast(self.selected_index % item_count);
-        var next = current + delta;
-        if (next < 0) next = @as(i32, @intCast(item_count)) - 1;
-        if (next >= @as(i32, @intCast(item_count))) next = 0;
-        self.selected_index = @intCast(next);
-        self.window_start = list_window.updateEdgeStart(
-            self.window_start,
-            item_count,
-            self.selected_index,
-            @max(visible_items, 1),
-        );
+        list_window.advanceSelectionWithin(&self.selected_index, &self.window_start, item_count, delta, @max(visible_items, 1));
         return true;
     }
 
@@ -494,6 +485,8 @@ pub const Runtime = struct {
     token_pass_epoch: u32 = 0,
     first_frame_painted: bool = false,
     deferred_trigger: ?LoadTrigger = null,
+    held_model_query: ?[]u8 = null,
+    held_model_query_stale: bool = false,
 
     pub fn init(alloc: Allocator, models_path: []const u8) Self {
         return .{
@@ -503,6 +496,7 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        self.dropHeldModelQuery("shutdown");
         self.cancelAndJoin();
         self.discardStagedLocked();
         self.menu.deinit(self.alloc);
@@ -673,6 +667,7 @@ pub const Runtime = struct {
     }
 
     pub fn reset(self: *Self) void {
+        self.markHeldModelQueryStale();
         self.cancelAndJoin();
 
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -743,6 +738,7 @@ pub const Runtime = struct {
         shows_display_names: bool,
         provider_id: model_provider.ProviderId,
     ) void {
+        self.markHeldModelQueryStale();
         self.cancelAndJoin();
 
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -816,6 +812,13 @@ pub const Runtime = struct {
         return true;
     }
 
+    pub fn isReady(self: *Self) bool {
+        self.finishThreadIfDone();
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return self.state == .ready;
+    }
+
     pub fn isFailed(self: *Self) bool {
         self.finishThreadIfDone();
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -830,6 +833,40 @@ pub const Runtime = struct {
         if (self.state != .failed) return null;
         const failed = self.outcome.last_failure orelse return .runtime;
         return failed.failure.category;
+    }
+
+    pub fn holdModelQuery(self: *Self, query: []const u8) !void {
+        const copy = try self.alloc.dupe(u8, query);
+        self.dropHeldModelQuery("replaced");
+        self.held_model_query = copy;
+        self.held_model_query_stale = false;
+    }
+
+    pub fn dropHeldModelQuery(self: *Self, reason: []const u8) void {
+        const query = self.held_model_query orelse return;
+        debug_trace.logf("catalog", "held model query dropped reason={s} bytes={d}", .{ reason, query.len });
+        self.alloc.free(query);
+        self.held_model_query = null;
+        self.held_model_query_stale = false;
+    }
+
+    pub fn markHeldModelQueryStale(self: *Self) void {
+        if (self.held_model_query != null) self.held_model_query_stale = true;
+    }
+
+    pub fn heldModelQueryIsStale(self: *const Self) bool {
+        return self.held_model_query != null and self.held_model_query_stale;
+    }
+
+    pub fn holdsModelQuery(self: *const Self) bool {
+        return self.held_model_query != null;
+    }
+
+    pub fn takeHeldModelQuery(self: *Self) ?[]u8 {
+        const query = self.held_model_query orelse return null;
+        self.held_model_query = null;
+        self.held_model_query_stale = false;
+        return query;
     }
 
     pub fn snapshotCachedModelIds(self: *Self, alloc: Allocator) !?std.ArrayList([]u8) {
@@ -875,6 +912,36 @@ pub const Runtime = struct {
             .failure_retryable = if (failure) |failed| failed.failure.retryable else false,
             .anonymous_fallback = if (failure) |failed| failed.anonymous_fallback_used else false,
         };
+    }
+
+    pub fn waitForLaunchEffort(self: *Self, cancel_flag: *std.atomic.Value(bool)) model_capabilities.ResolveError!bool {
+        const started_ms = model_catalog.clockMs();
+        var began = false;
+        while (true) {
+            self.finishThreadIfDone();
+            self.mutex.lockUncancelable(io_mod.getIo());
+            const state = self.state;
+            const fetching = self.fetch_in_flight;
+            self.mutex.unlock(io_mod.getIo());
+            const waited_ms = model_catalog.clockMs() - started_ms;
+            const settled: ?[]const u8 = switch (state) {
+                .ready => "ready",
+                .failed => if (fetching) null else "failed",
+                .idle, .loading => null,
+            };
+            const too_slow: ?[]const u8 = if (waited_ms >= launch_effort_catalog_wait_ms) "too_slow" else null;
+            const outcome = settled orelse too_slow;
+            if (outcome) |name| {
+                debug_trace.logf("catalog", "launch effort catalog wait outcome={s} waited_ms={d}", .{ name, waited_ms });
+                return state == .ready;
+            }
+            if (!began) {
+                began = true;
+                debug_trace.logf("catalog", "launch effort catalog wait begin state={t}", .{state});
+            }
+            if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+            io_mod.sleep(std.time.ns_per_ms);
+        }
     }
 
     pub fn resolveForRequest(
@@ -1006,6 +1073,7 @@ pub const Runtime = struct {
         defer self.mutex.unlock(io_mod.getIo());
         self.fetch_in_flight = false;
         self.completion_pending = true;
+        debug_trace.logf("catalog", "model catalog load end outcome={t} elapsed_ms={d}", .{ std.meta.activeTag(result), model_catalog.clockMs() - self.last_attempt_ms });
         switch (result) {
             .loaded => {
                 self.failure_streak = 0;
@@ -1365,6 +1433,33 @@ const StaleCatalog = struct {
         return .{ .context = self, .fetch_fn = fetch };
     }
 };
+
+test "a held model query keeps the newest one and goes stale when its catalog resets" {
+    var runtime = Runtime.init(std.testing.allocator, "/v1/models");
+    defer runtime.deinit();
+    try std.testing.expect(!runtime.holdsModelQuery());
+    try runtime.holdModelQuery("carbon");
+    try runtime.holdModelQuery("neon");
+    try std.testing.expect(!runtime.heldModelQueryIsStale());
+    const taken = runtime.takeHeldModelQuery().?;
+    defer std.testing.allocator.free(taken);
+    try std.testing.expectEqualStrings("neon", taken);
+    try std.testing.expect(runtime.takeHeldModelQuery() == null);
+
+    try runtime.holdModelQuery("carbon");
+    runtime.resetForProviderChange();
+    try std.testing.expect(runtime.heldModelQueryIsStale());
+    try runtime.holdModelQuery("hydrogen");
+    try std.testing.expect(!runtime.heldModelQueryIsStale());
+    runtime.reset();
+    try std.testing.expect(runtime.heldModelQueryIsStale());
+    runtime.dropHeldModelQuery("model_chosen");
+    try std.testing.expect(!runtime.holdsModelQuery());
+    runtime.markHeldModelQueryStale();
+    try std.testing.expect(!runtime.heldModelQueryIsStale());
+
+    try runtime.holdModelQuery("hydrogen");
+}
 
 test "model cache expires successful catalogs only when the provider requests refresh" {
     for ([_]bool{ false, true }) |expires| {
@@ -2419,6 +2514,24 @@ test "model menu ranks fuzzy matches below verbatim ones and keeps the selection
     try hydrateMenuSnapshot(alloc, &menu, &revalidated, false, false, .gateway);
     try std.testing.expectEqual(@as(usize, 2), menu.selected_index);
     try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(menu.selected_index).?.id);
+}
+
+test "a model menu move starts from the rows a short terminal draws" {
+    const alloc = std.testing.allocator;
+    const ids = [_][]const u8{ "acme/m0", "acme/m1", "acme/m2", "acme/m3", "acme/m4", "acme/m5", "acme/m6", "acme/m7", "acme/m8", "acme/m9" };
+    var entries: [ids.len]model_catalog.ModelCatalogEntry = undefined;
+    for (&entries, ids) |*entry, id| entry.* = .{ .id = @constCast(id), .model_type = @constCast("language") };
+    var menu: ModelMenu = .{};
+    defer menu.deinit(alloc);
+    try hydrateMenuSnapshot(alloc, &menu, &entries, false, false, .gateway);
+    menu.active = true;
+    try std.testing.expectEqual(@as(usize, ids.len), menu.filteredItemCount());
+
+    menu.selected_index = 4;
+    menu.window_start = 0;
+    try std.testing.expect(menu.moveVisibleItems(-1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
 }
 
 test "a model's own name ranks it above longer ids that contain it" {

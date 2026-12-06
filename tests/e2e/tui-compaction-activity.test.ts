@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
+import { endedLogLines, logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
@@ -200,8 +200,8 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
   async function waitForResumeHandoff() {
     if (lines < 18_000) return;
     const tracePath = join(root, `terminal-${launchIndex}.trace`);
-    await until(() => readFileSync(tracePath, "utf8").includes("resume historical flow committed"),
-      `resume history-source handoff in ${tracePath}`, 60_000);
+    await until(() => readFileSync(tracePath, "utf8").includes("resumed history owed rows="),
+      `resumed flow's first frame in ${tracePath}`, 60_000);
   }
   function durable() {
     const bytes = readFileSync(eventsPath);
@@ -1800,9 +1800,9 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
     const rows = scenario.turns.map((turn) => ({
       turn, live: reopenTurnRows(liveText, turn), resumed: reopenTurnRows(resumedText, turn),
     }));
-    const log = readFileSync(join(sessionDir(home, onlySessionId(home)), "log.jsonl"), "utf8").split("\n");
+    const log = endedLogLines(home, onlySessionId(home)) as any[];
     const stored = scenario.turns.flatMap((turn) => turn.calls.map((call) => call.id)).filter((id) => log.some((line) =>
-      line.includes(`"type":"tool_result"`) && line.includes(`"call_id":"${id}"`) && /"artifact_ref":"result-[^"]+"/.test(line)));
+      line.kind === "item" && line.type === "tool_result" && line.data?.call_id === id && /^result-./.test(line.data?.artifact_ref ?? "")));
     const tapes = scenario.tapes ? stderrPaths.map((path) => readFileSync(tapePathOf(path))) : [];
     passed = true;
     return { rows, full, resized, stored, tapes };

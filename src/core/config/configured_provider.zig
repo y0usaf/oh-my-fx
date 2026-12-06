@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const request_fragment = @import("request_fragment.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -114,6 +115,13 @@ pub const ModelMetadata = struct {
         return null;
     }
 };
+
+pub fn firstDeclaredModel(def: *const Definition) ?[]const u8 {
+    for (def.model_metadata) |metadata| {
+        if (metadata.id.len > 0) return metadata.id;
+    }
+    return null;
+}
 
 pub const Definition = struct {
     id: []const u8,
@@ -358,7 +366,8 @@ pub const Registry = struct {
         while (iterator.next()) |entry| {
             if (mod_source == null) {
                 if (late_reserved_name(entry.key_ptr.*)) |reserved| {
-                    const warning = try owned.print(
+                    const warning = try fmt_rt.allocPrint(
+                        owned,
                         "providers.{s}: {s} is now fx's own provider; rename this connection to keep using it",
                         .{ entry.key_ptr.*, reserved },
                     );
@@ -827,6 +836,23 @@ const test_json =
     \\{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}},
     \\"router":{"protocol":"openai-chat-completions","base_url":"https://openrouter.ai/api/v1","auth":{"type":"bearer","env":"OPENROUTER_API_KEY"},"tool_choice_mode":"send","reviewer_model":"openai/review","model_metadata":{"openai/gpt-4.1":{"context_window":8192,"max_output_tokens":1024,"supports_tool_use":true,"supports_vision":false},"unknown":{}}}}
 ;
+
+test "first declared model is the first entry's id, and null when none is declared" {
+    const with_models = [_]ModelMetadata{ .{ .id = "openai/gpt-4.1-mini" }, .{ .id = "second" } };
+    const models_def: Definition = .{ .id = "gw-demo", .protocol = .@"openai-chat-completions", .base_url = "http://127.0.0.1:1/v1", .auth = .none, .model_metadata = &with_models };
+    try std.testing.expectEqualStrings("openai/gpt-4.1-mini", firstDeclaredModel(&models_def).?);
+
+    const none_def: Definition = .{ .id = "bare", .protocol = .@"openai-chat-completions", .base_url = "http://127.0.0.1:1/v1", .auth = .none };
+    try std.testing.expect(firstDeclaredModel(&none_def) == null);
+
+    const empty_id = [_]ModelMetadata{ .{ .id = "" }, .{ .id = "after-empty" } };
+    const empty_def: Definition = .{ .id = "blank", .protocol = .@"openai-chat-completions", .base_url = "http://127.0.0.1:1/v1", .auth = .none, .model_metadata = &empty_id };
+    try std.testing.expectEqualStrings("after-empty", firstDeclaredModel(&empty_def).?);
+
+    const only_empty = [_]ModelMetadata{.{ .id = "" }};
+    const only_empty_def: Definition = .{ .id = "blank2", .protocol = .@"openai-chat-completions", .base_url = "http://127.0.0.1:1/v1", .auth = .none, .model_metadata = &only_empty };
+    try std.testing.expect(firstDeclaredModel(&only_empty_def) == null);
+}
 
 test "configured provider owns definitions and preserves unknown metadata" {
     const alloc = std.testing.allocator;

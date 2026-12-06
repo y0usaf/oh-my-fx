@@ -31,7 +31,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 case "$step" in
-  good) cp "$FAKE_CURL_DIR/payload" "$out" ;;
+  good) cp -- "$FAKE_CURL_DIR/payload" "$out" ;;
   bad) printf 'not the payload\\n' > "$out" ;;
   *) echo "curl: (22) The requested URL returned error: 503" >&2; exit 22 ;;
 esac
@@ -77,6 +77,64 @@ class DownloadVerifiedTests(unittest.TestCase):
         self.assertEqual(2, self.calls())
         self.assertIn(f"::warning::{URL}: attempt 1 failed", result.stdout)
         self.assertIn("downloaded on attempt 2", result.stdout)
+
+    def test_an_output_named_dash_is_read_as_a_file(self) -> None:
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_CURL_DIR": str(self.tmp),
+            "DOWNLOAD_RETRY_DELAY_SECONDS": "0",
+        }
+        empty_digest = hashlib.sha256(b"").hexdigest()
+
+        def run(digest: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["bash", str(SCRIPT), URL, digest, "-"], cwd=self.tmp, env=env,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+            )
+
+        (self.tmp / "plan").write_text("good\n")
+        first = run(DIGEST)
+        self.assertEqual(0, first.returncode, first.stdout + first.stderr)
+        self.assertIn("-: downloaded on attempt 1", first.stdout)
+        second = run(DIGEST)
+        self.assertEqual(0, second.returncode, second.stdout + second.stderr)
+        self.assertIn("-: already present with the pinned digest", second.stdout)
+        self.assertEqual(1, self.calls())
+        (self.tmp / "-").write_bytes(b"corrupt\n")
+        (self.tmp / "payload").write_bytes(b"")
+        (self.tmp / "calls").unlink()
+        third = run(empty_digest)
+        self.assertEqual(0, third.returncode, third.stdout + third.stderr)
+        self.assertIn("-: downloaded on attempt 1", third.stdout)
+        self.assertEqual(b"", (self.tmp / "-").read_bytes())
+
+    def test_an_output_whose_name_starts_with_a_dash_is_a_path(self) -> None:
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_CURL_DIR": str(self.tmp),
+            "DOWNLOAD_RETRY_DELAY_SECONDS": "0",
+        }
+        (self.tmp / "plan").write_text("bad\ngood\n")
+        for expected in ("downloaded on attempt 2", "already present with the pinned digest"):
+            result = subprocess.run(
+                ["bash", str(SCRIPT), URL, DIGEST, "-tool.deb"], cwd=self.tmp, env=env, capture_output=True, text=True
+            )
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertIn(expected, result.stdout)
+            self.assertEqual(PAYLOAD, (self.tmp / "-tool.deb").read_bytes())
+            self.assertFalse((self.tmp / "-tool.deb.partial").exists())
+        (self.tmp / "calls").unlink()
+        (self.tmp / "plan").write_text("bad\nbad\n")
+        result = subprocess.run(
+            ["bash", str(SCRIPT), URL, DIGEST, "-other.deb"],
+            cwd=self.tmp, env={**env, "DOWNLOAD_ATTEMPTS": "2"}, capture_output=True, text=True,
+        )
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"::error::{URL}: no verified download after 2 attempts", result.stdout)
+        self.assertFalse((self.tmp / "-other.deb").exists())
+        self.assertFalse((self.tmp / "-other.deb.partial").exists())
 
     def test_a_wrong_digest_is_retried_and_never_kept(self) -> None:
         result = self.run_script(["bad", "good"])

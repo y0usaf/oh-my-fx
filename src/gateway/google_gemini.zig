@@ -39,7 +39,7 @@ const max_refusal_parse_bytes: usize = 8 * 1024;
 const refused_api_key_cli_message = "Google refused this Gemini API key. Paste a valid key: fx login google --api-key.";
 const refused_api_key_tui_message = "Google refused this Gemini API key. Paste a valid key: /provider google api-key";
 
-pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{ .sends_output_limit = false, .declares_effort_levels = true };
+pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{ .sends_output_limit = false };
 
 pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
@@ -72,7 +72,7 @@ pub fn resolveThinkingLevel(
     reasoning: ?types.ReasoningEffort,
 ) error{UnsupportedGoogleThinkingLevel}!?gemini_interactions_protocol.ThinkingLevel {
     const effort = reasoning orelse return null;
-    if (effort == .auto and !google_gemini_models.knowsLevels(model_id)) return null;
+    if (effort == .auto) return null;
     return google_gemini_models.thinkingLevel(model_id, effort) orelse error.UnsupportedGoogleThinkingLevel;
 }
 
@@ -1089,11 +1089,11 @@ test "each Google model sends the exact thinking level for every fx effort or re
     };
     const Row = struct { model: []const u8, levels: []const ?[]const u8 };
     const rows = [_]Row{
-        .{ .model = "gemini-4-hydrogen", .levels = &.{ "high", null, null, "low", "medium", "high", "xhigh", null } },
-        .{ .model = "gemini-4-neon", .levels = &.{ "high", null, null, "low", "medium", "high", "xhigh", null } },
-        .{ .model = "gemini-4-carbon", .levels = &.{ "medium", null, null, "low", "medium", "high", null, null } },
-        .{ .model = "gemini-3.5-flash-lite", .levels = &.{ "low", null, "minimal", "low", "medium", "high", null, null } },
-        .{ .model = "gemini-flash-lite-latest", .levels = &.{ "low", null, "minimal", "low", "medium", "high", null, null } },
+        .{ .model = "gemini-4-hydrogen", .levels = &.{ "", null, null, "low", "medium", "high", "xhigh", null } },
+        .{ .model = "gemini-4-neon", .levels = &.{ "", null, null, "low", "medium", "high", "xhigh", null } },
+        .{ .model = "gemini-4-carbon", .levels = &.{ "", null, null, "low", "medium", "high", null, null } },
+        .{ .model = "gemini-3.5-flash-lite", .levels = &.{ "", null, "minimal", "low", "medium", "high", null, null } },
+        .{ .model = "gemini-flash-lite-latest", .levels = &.{ "", null, "minimal", "low", "medium", "high", null, null } },
     };
     const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hi." }};
     for (rows) |row| {
@@ -1114,6 +1114,10 @@ test "each Google model sends the exact thinking level for every fx effort or re
             };
             const body = try buildRequest(alloc, request);
             defer alloc.free(body);
+            if (expected.len == 0) {
+                try std.testing.expect(std.mem.find(u8, body, "thinking_level") == null);
+                continue;
+            }
             const field = try alloc.print("\"thinking_level\":\"{s}\"", .{expected});
             defer alloc.free(field);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\"thinking_level\""));
@@ -1165,7 +1169,7 @@ test "Google Gemini buildRequest uses .google provider and validates thinking le
     try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-4-hydrogen\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"store\":false") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"stream\":true") != null);
-    try std.testing.expect(std.mem.find(u8, body, "\"thinking_level\":\"high\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "thinking_level") == null);
     try std.testing.expect(std.mem.find(u8, body, "\"max_output_tokens\"") == null);
 
     try std.testing.expectError(

@@ -91,6 +91,7 @@ async function drive(c: Case): Promise<Observation> {
     const connection = (f.settings.providers as Record<string, Record<string, unknown>>).local;
     Object.assign(connection, { auth: { type: "command", command: [helper.path] } });
     if (c.mode === "tui") Object.assign(connection, { fetch_models: true });
+    if (c.mode === "mod-add") Object.assign(f.settings, { experimental: { mods: true } });
     f.save();
     const env = Object.fromEntries(
       Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),

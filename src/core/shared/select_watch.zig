@@ -128,6 +128,26 @@ fn raceRounds(io: std.Io, rounds: usize, end: EndRound) !void {
     }
 }
 
+fn secondStart() error{InjectedStartFailure}!void {
+    return error.InjectedStartFailure;
+}
+
+fn startWatchThenFail(select: *std.Io.Select(TestEvent), watch: *TestWatch, flag: *std.atomic.Value(bool), io: std.Io) !void {
+    errdefer select.cancelDiscard();
+    try select.concurrent(.watch, TestWatch.run, .{ watch, io, TestCondition{ .flag = flag } });
+    try secondStart();
+}
+
+test "a failed start after the watch ends the watch" {
+    const io = std.testing.io;
+    var flag = std.atomic.Value(bool).init(false);
+    var watch: TestWatch = .{};
+    var buffer: [2]TestEvent = undefined;
+    var select: std.Io.Select(TestEvent) = .init(io, &buffer);
+    try std.testing.expectError(error.InjectedStartFailure, startWatchThenFail(&select, &watch, &flag, io));
+    try std.testing.expect(select.cancel() == null);
+}
+
 test "finish after the operation wins sends no cancellation signal" {
     try skipWithoutSignals();
     SignalCounter.install();
@@ -153,6 +173,7 @@ test "watch reports cancellation and leaves the operation to finish" {
     var watch: TestWatch = .{};
     var buffer: [2]TestEvent = undefined;
     var select: std.Io.Select(TestEvent) = .init(io, &buffer);
+    errdefer select.cancelDiscard();
     try select.concurrent(.watch, TestWatch.run, .{ &watch, io, TestCondition{ .flag = &flag } });
     try select.concurrent(.op, eventOperation, .{ io, &done });
 
@@ -176,6 +197,7 @@ test "stop makes a running watch return stopped" {
     var watch: TestWatch = .{};
     var buffer: [1]TestEvent = undefined;
     var select: std.Io.Select(TestEvent) = .init(io, &buffer);
+    errdefer select.cancelDiscard();
     try select.concurrent(.watch, TestWatch.run, .{ &watch, io, TestCondition{ .flag = &flag } });
     io.sleep(.fromMilliseconds(12), .awake) catch {};
     watch.stop(io);

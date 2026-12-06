@@ -338,7 +338,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     if (comptime !cooperative) {
         if (resume_requested) app.startResumedSessionWarmup();
         if (@hasDecl(App, "configureNotifications")) try app.configureNotifications(&app.main_agent);
-        if (@hasDecl(App, "playStartupSound")) app.playStartupSound();
+        if (@hasDecl(App, "playStartupSound") and launch.upgrade_relaunch == null) app.playStartupSound();
         if (@hasDecl(App, "startAutoUpgrade")) app.startAutoUpgrade();
         if (@hasDecl(App, "startFileIndex")) app.startFileIndex();
         startWorkerThread(App, app, deps) catch |err| {
@@ -624,10 +624,18 @@ fn formatUnexpectedError(buffer: []u8, err: anyerror) ![]const u8 {
         return std.mem.print(buffer, "fx: {s}\n", .{message});
     }
     var words: [128]u8 = undefined;
-    const message = config_runtime.modelNotSelectedMessage(err) orelse
+    const message = terminalWriteMessage(err) orelse
+        config_runtime.modelNotSelectedMessage(err) orelse
         mcp_verbs.profileConfigNotice(err) orelse
         types.plainErrorText(@errorName(err), &words);
     return std.mem.print(buffer, "fx: {s}\n", .{message});
+}
+
+fn terminalWriteMessage(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.TerminalRedrawCut => "the terminal was too busy to take a full redraw, so fx stopped",
+        else => null,
+    };
 }
 
 fn v2StorageFaultMessage(err: anyerror) ?[]const u8 {
@@ -735,7 +743,7 @@ const output_reader_gone_exit_code: u8 = 141;
 
 fn commandFailure(deps: RunDeps, err: anyerror) BeforeInteractiveResult {
     if (isTerminalHangUp(err)) {
-        debug_trace.logf("core", "command ended after its terminal hung up err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "command ended after its terminal hung up err={t}", .{err});
         return .{ .exit = output_contracts.terminal_hung_up_exit_code };
     }
     if (err == error.OutputReaderGone) {
@@ -747,7 +755,7 @@ fn commandFailure(deps: RunDeps, err: anyerror) BeforeInteractiveResult {
 }
 
 fn tryWriteErrorMessage(deps: RunDeps, err: anyerror) void {
-    debug_trace.logf("core", "command error err={s}", .{@errorName(err)});
+    debug_trace.logf("core", "command error err={t}", .{err});
     const alloc = std.heap.c_allocator;
     if (config_runtime.configuredProviderMessage(alloc, err) catch null) |message| {
         defer alloc.free(message);
@@ -891,6 +899,7 @@ const TestCapture = struct {
     upgrade_previous_revision: ?[]const u8 = null,
     resume_token_kept: bool = true,
     program_resume_clears: usize = 0,
+    startup_sound_calls: usize = 0,
     replace_error: std.process.ReplaceError = error.InvalidExe,
     replace_calls: usize = 0,
     replace_arg_count: usize = 0,
@@ -1115,6 +1124,10 @@ const TestApp = struct {
         appendTestEvent("auto-upgrade");
     }
 
+    pub fn playStartupSound(_: *TestApp) void {
+        active_capture.?.startup_sound_calls += 1;
+    }
+
     pub fn startFileIndex(_: *TestApp) void {
         appendTestEvent("file-index");
     }
@@ -1154,7 +1167,8 @@ test "app entry returns after handled CLI success without initializing app" {
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 1), capture.cli_calls);
     try std.testing.expectEqualStrings("0.2.10", capture.seen_config.?.version);
-    try std.testing.expectEqualStrings("help", capture.seen_config.?.command_catalog.specs[0].token);
+    const seen_catalog = capture.seen_config.?.command_catalog;
+    try std.testing.expectEqualStrings("help", seen_catalog.specs[0].token.slice(seen_catalog.blob));
     try std.testing.expectEqualStrings("test.entry_context", capture.seen_config.?.context_registry.defaultProvider().id);
     try std.testing.expectEqualStrings("entry", capture.seen_config.?.mode_registry.default_mode_id);
     try std.testing.expectEqualStrings("entry_test_tool", capture.seen_config.?.tool_set.order[0]);
@@ -1224,6 +1238,7 @@ test "app entry runs interactive startup callbacks in active order" {
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try std.testing.expectEqual(@as(usize, 1), capture.startup_sound_calls);
 }
 
 test "a cooperative launch rebinds the app at its final address before running it" {
@@ -1882,6 +1897,16 @@ test "app entry still reports a frame write that fails another way" {
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
 }
 
+test "app entry says a busy terminal could not take a full redraw" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.run_error = error.TerminalRedrawCut;
+
+    try std.testing.expectError(error.TerminalRedrawCut, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings("fx: the terminal was too busy to take a full redraw, so fx stopped\n", capture.stderr.written());
+}
+
 test "app entry preserves run errors when fatal formatting fails" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1918,6 +1943,7 @@ test "app entry passes requested resume into app init" {
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try expectEvents(&.{ "init:session-123", "rebind-after-init", "resume-reconciliation", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try std.testing.expectEqual(@as(usize, 1), capture.startup_sound_calls);
 }
 
 test "app entry opens a fresh session when an upgrade relaunch hands over a session that saved nothing (D81)" {
@@ -1932,6 +1958,18 @@ test "app entry opens a fresh session when an upgrade relaunch hands over a sess
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try expectEvents(&.{ "init:pristine-123", "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try std.testing.expectEqual(@as(usize, 0), capture.startup_sound_calls);
+}
+
+test "app entry upgrade relaunch with a saved session plays no startup sound" {
+    const alloc = std.testing.allocator;
+    const id = try alloc.dupe(u8, "session-123");
+    var capture = TestCapture.init(.{ .interactive = .{ .requested_resume = .{ .id = id }, .upgrade_relaunch = .{} } });
+    defer capture.deinit();
+    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("session-123"), @constCast("--upgrade-relaunch") }, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(RunOutcome.returned, outcome);
+    try std.testing.expectEqual(@as(usize, 0), capture.startup_sound_calls);
 }
 
 test "app entry maps noninteractive terminal startup to exit one" {

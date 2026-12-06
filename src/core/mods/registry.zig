@@ -21,7 +21,7 @@ pub const ArgumentCompletion = struct {
     select_description: bool = false,
 };
 
-const max_argument_groups = 2;
+const max_argument_groups = 3;
 
 pub fn CommandRegistry(comptime Command: type) type {
     return struct {

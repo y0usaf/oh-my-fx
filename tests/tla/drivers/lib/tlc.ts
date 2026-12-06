@@ -15,8 +15,8 @@ export function sha256Text(text: string): string {
 }
 
 export function fxBin(): string {
-  const bin = process.env.FX_BIN ?? join(REPO_ROOT, "zig-out", "bin", "fx");
-  if (!existsSync(bin)) throw new Error(`missing ${bin}; run zig build first or set FX_BIN`);
+  const bin = process.env.FX_TLA_BIN ?? join(REPO_ROOT, "zig-out", "bin", "fx");
+  if (!existsSync(bin)) throw new Error(`missing ${bin}; run zig build first or set FX_TLA_BIN`);
   return bin;
 }
 

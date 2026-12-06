@@ -34,5 +34,11 @@ pub const Host = struct {
     run_process: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, request: ProcessRequest) std.mem.Allocator.Error!ProcessResult,
     now_ms: *const fn (ctx: *anyopaque) u64,
     trace: *const fn (ctx: *anyopaque, line: []const u8) void,
-    hook_changed: ?*const fn (ctx: *anyopaque, alloc: std.mem.Allocator, hook: *const config.Hook) std.mem.Allocator.Error!bool = null,
+    hook_gate: ?*const fn (ctx: *anyopaque, alloc: std.mem.Allocator, hook: *const config.Hook) std.mem.Allocator.Error!Gate = null,
+};
+
+pub const Gate = enum {
+    run,
+    waits,
+    changed,
 };

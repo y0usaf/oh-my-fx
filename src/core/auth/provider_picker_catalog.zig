@@ -1,4 +1,6 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const host_target = @import("../hosts/target.zig");
 const model_provider = @import("../config/model_provider.zig");
 const provider_catalog = @import("provider_catalog.zig");
@@ -10,9 +12,9 @@ pub const Method = enum {
     api_key,
 };
 
-pub const max_provider_options = provider_catalog.entries.len;
+pub const max_provider_options = provider_catalog.entries.len + configured_provider.max_providers;
 const max_method_options = 2;
-pub const max_team_options = 128;
+pub const max_team_options = 200;
 pub const max_column_options = @max(max_team_options, @max(max_provider_options, max_method_options));
 
 pub const key_field_prefix = "\u{2503} ";
@@ -102,9 +104,22 @@ pub const visible_providers: []const model_provider.ProviderId = blk: {
     break :blk ids;
 };
 
+pub const visible_providers_without_google: []const model_provider.ProviderId = blk: {
+    var ids: []const model_provider.ProviderId = &.{};
+    for (visible_providers) |id| {
+        if (id != .google) ids = ids ++ [_]model_provider.ProviderId{id};
+    }
+    break :blk ids;
+};
+
+pub fn offeredProviders() []const model_provider.ProviderId {
+    return if (experiments.on(.google)) visible_providers else visible_providers_without_google;
+}
+
 pub fn providerOptions(out: *[max_provider_options][]const u8) usize {
-    for (visible_providers, 0..) |id, index| out[index] = provider_catalog.find(id).slug;
-    return visible_providers.len;
+    const offered = offeredProviders();
+    for (offered, 0..) |id, index| out[index] = provider_catalog.find(id).slug;
+    return offered.len;
 }
 
 pub fn providerMethods(id: model_provider.ProviderId) []const Method {
@@ -207,4 +222,16 @@ test "provider options follow the catalog order" {
         &[_][]const u8{ "vercel", "google", "codex", "grok" };
     try std.testing.expectEqual(expected.len, count);
     for (expected, buf[0..count]) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "with experimental.google off, no provider list offers google" {
+    try std.testing.expectEqual(visible_providers.len, offeredProviders().len);
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    for (offeredProviders()) |id| try std.testing.expect(id != .google);
+    try std.testing.expectEqual(visible_providers.len - @intFromBool(!host_target.is_wasm), offeredProviders().len);
+    var buf: [max_provider_options][]const u8 = undefined;
+    const count = providerOptions(&buf);
+    for (buf[0..count]) |slug| try std.testing.expect(!std.mem.eql(u8, slug, "google"));
+    try std.testing.expectEqualStrings("vercel", buf[0]);
 }

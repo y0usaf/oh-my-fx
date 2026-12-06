@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const browser_callback = @import("browser_callback.zig");
 const credentials = @import("credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const experiments = @import("../config/experiments.zig");
 const dpop = @import("dpop.zig");
 const google_refresh = @import("google_refresh.zig");
 const google_session = @import("google_session.zig");
@@ -93,7 +94,7 @@ pub const DisconnectResult = struct {
 pub const LocalDisconnect = struct {
     local_deleted: bool,
     refresh_token: ?[]u8 = null,
-    kept: bool = false,
+    kept: ?pending_revocation.Lease = null,
 };
 
 const ClientCredentials = struct {
@@ -578,7 +579,11 @@ pub fn runLoginWithOptions(
 ) ![]u8 {
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
-    defer runtime.deinit(alloc);
+    defer {
+        _ = runtime.cancel(alloc);
+        runtime.keepDiscarded(alloc, .google);
+        runtime.deinit(alloc);
+    }
     if (!try startSignInWithOptions(&runtime, alloc, transport, options)) return error.GoogleLoginBusy;
 
     const authorization_url = (try runtime.browserUrlAlloc(alloc)) orelse
@@ -1269,12 +1274,12 @@ fn removeLocalAccount(alloc: Allocator, subject: ?[]const u8, keep_refresh_token
 
     var refresh_token: ?[]u8 = null;
     errdefer if (refresh_token) |rt| secret.zeroAndFree(alloc, rt);
-    var kept = false;
+    var kept: ?pending_revocation.Lease = null;
     if (keep_refresh_token) {
         refresh_token = try alloc.dupe(u8, account.refresh_token);
         kept = pending_revocation.keep(alloc, .google, .{ .refresh_token = refresh_token.? });
     }
-    errdefer if (kept) pending_revocation.forget(alloc, .google, refresh_token.?);
+    errdefer if (kept != null) pending_revocation.forget(alloc, .google, refresh_token.?);
 
     _ = try removeAccountAndPersist(alloc, &mutation, record, account.subject);
 
@@ -1306,12 +1311,12 @@ pub fn disconnectAccount(
 
     var retry_kept = false;
     const remote_revoked = if (revokeToken(alloc, transport, token)) |_| blk: {
-        if (local.kept) pending_revocation.forget(alloc, .google, token);
+        if (local.kept != null) pending_revocation.forget(alloc, .google, token);
         break :blk true;
     } else |err| blk: {
         debug_trace.logf("auth", "Google remote revoke failed err={s}", .{@errorName(err)});
-        retry_kept = local.kept and pending_revocation.retryable(err);
-        if (local.kept and !retry_kept) pending_revocation.forget(alloc, .google, token);
+        retry_kept = local.kept != null and pending_revocation.retryable(err);
+        if (local.kept != null and !retry_kept) pending_revocation.forget(alloc, .google, token);
         break :blk false;
     };
 
@@ -1328,6 +1333,7 @@ pub fn retryKeptSignOuts(
     transport: oauth_transport.Provider,
     before_revocation: ?oauth.BeforeRevocation,
 ) pending_revocation.RetryOutcome {
+    if (!experiments.on(.google)) return .{};
     return pending_revocation.retry(alloc, .google, .{ .context = &transport, .run = revokeKept }, before_revocation);
 }
 

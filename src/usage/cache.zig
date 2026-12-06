@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const report = @import("report.zig");
 const codex = @import("codex.zig");
 const grok = @import("grok.zig");
@@ -167,7 +168,7 @@ pub fn encode(alloc: Allocator, identity: Identity, entry: Entry) ![]u8 {
 
 pub fn decode(gpa: Allocator, identity: Identity, bytes: []const u8) ?Owned {
     var arena = std.heap.ArenaAllocator.init(gpa);
-    const wire = json_decode.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .allocate = .alloc_always }) catch {
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .allocate = .alloc_always }) catch {
         arena.deinit();
         return null;
     };
@@ -204,7 +205,7 @@ fn validEntry(entry: Entry) bool {
 }
 
 fn fileName(buf: *[80]u8, identity: Identity, suffix: []const u8) []const u8 {
-    return std.mem.print(buf, "{s}{s}", .{ &identity, suffix }) catch unreachable;
+    return fmt_rt.bufPrint(buf, "{s}{s}", .{ &identity, suffix }) catch unreachable;
 }
 
 pub fn read(gpa: Allocator, io: Io, fx_dir: Io.Dir, identity: Identity) ?Owned {
@@ -260,6 +261,49 @@ const test_now: i64 = 6 * std.time.ms_per_day;
 
 fn oneRow(comptime cost: f64) []const report.ModelRow {
     return &.{.{ .model = "anthropic/claude-opus-5.5", .totals = .{ .request_count = 2, .total_cost = cost } }};
+}
+
+const fuzz_input_buffer_bytes = 8192;
+
+fn fuzzDecode(_: void, smith: *testing.Smith) !void {
+    var buffer: [fuzz_input_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const id: Identity = @splat('a');
+    var decoded = decode(testing.allocator, id, buffer[0..len]) orelse return;
+    defer decoded.deinit();
+    const saved = try encode(testing.allocator, id, decoded.entry);
+    defer testing.allocator.free(saved);
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    _ = try json_decode.text_only.parseFromSliceLeaky(Wire, scratch.allocator(), saved, .{});
+    var again = decode(testing.allocator, id, saved) orelse return error.TestUnexpectedResult;
+    defer again.deinit();
+    try testing.expectEqualDeep(decoded.entry, again.entry);
+    const resaved = try encode(testing.allocator, id, again.entry);
+    defer testing.allocator.free(resaved);
+    try testing.expectEqualStrings(saved, resaved);
+}
+
+test "a usage cache file decodes or reads as absent on fuzzed bytes, and what decodes encodes back the same" {
+    const head = "{\"schema_version\":2,\"identity\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"";
+    const row = "{\"model\":\"google/gemini-3-pro\",\"totals\":{\"request_count\":2,\"total_cost\":1.5}}";
+    try testing.fuzz({}, fuzzDecode, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            head ++ "}",
+            head ++ ",\"today\":{\"day\":20737,\"at_ms\":9,\"models\":[" ++ row ++ "]},\"budget\":{\"at_ms\":7,\"value\":{\"limit\":100,\"spent\":2.5,\"period\":\"weekly\"}}}",
+            head ++ ",\"finished\":{\"day\":20736,\"at_ms\":8,\"days_7\":[" ++ row ++ "],\"month\":[" ++ row ++ "," ++ row ++ "]}}",
+            head ++ ",\"today\":{\"day\":1,\"at_ms\":1,\"models\":[{\"model\":[97],\"totals\":{}}]}}",
+            head ++ ",\"today\":{\"day\":1,\"at_ms\":1,\"models\":[{\"model\":[255],\"totals\":{}}]}}",
+            "{\"schema_version\":1,\"identity\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+            head ++ ",\"budget\":{\"at_ms\":7,\"value\":{\"limit\":-1,\"spent\":2.5,\"period\":\"weekly\"}}}",
+        }) ++ @import("fuzz_corpus").usage_cache.*),
+    });
+}
+
+test "every saved input of the usage_cache fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").usage_cache, fuzz_input_buffer_bytes);
 }
 
 test "merge keeps the newer part of each half" {
@@ -353,6 +397,28 @@ test "the cache file round-trips and rejects other identities" {
     try testing.expect(decode(testing.allocator, b, bytes) == null);
     try testing.expect(decode(testing.allocator, a, "{\"schema_version\":2}") == null);
     try testing.expect(decode(testing.allocator, a, "garbage") == null);
+}
+
+test "the cache file reads its text only from JSON strings" {
+    const alloc = testing.allocator;
+    const id = identityOf(.api_key, "k", "");
+    const entry: Entry = .{ .today = .{ .day = 1, .at_ms = 1, .models = oneRow(1.5) } };
+    const bytes = try encode(alloc, id, entry);
+    defer alloc.free(bytes);
+    var decoded = decode(alloc, id, bytes).?;
+    decoded.deinit();
+    for ([_][]const u8{ &id, oneRow(1.5)[0].model }) |text| {
+        const quoted = try std.mem.concat(alloc, u8, &.{ "\"", text, "\"" });
+        defer alloc.free(quoted);
+        var numbers: std.Io.Writer.Allocating = .init(alloc);
+        defer numbers.deinit();
+        for (text, 0..) |byte, index| try numbers.writer.print("{s}{d}", .{ if (index == 0) "[" else ",", byte });
+        try numbers.writer.writeByte(']');
+        const saved = try std.mem.replaceOwned(u8, alloc, bytes, quoted, numbers.written());
+        defer alloc.free(saved);
+        try testing.expect(!std.mem.eql(u8, saved, bytes));
+        try testing.expect(decode(alloc, id, saved) == null);
+    }
 }
 
 test "a decoded entry outlives the bytes it came from" {

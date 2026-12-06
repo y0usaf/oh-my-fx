@@ -179,6 +179,37 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertEqual(check, problems[0].check)
         self.assertIn(fragment, problems[0].message)
 
+    def test_only_the_white_space_zig_reads_separates_tokens(self) -> None:
+        def found(space: str) -> list[object]:
+            return [
+                check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}"--x", arg)', {}),
+                check_cli_shape.compared_flags(f'std.mem.eql(u8, arg,{space}"--x")', {}),
+                check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}x_flag{space}, arg)', {"x_flag": "--x"}),
+                check_cli_shape.compared_flags(f'std.mem.eql(u8, arg,{space}x_flag)', {"x_flag": "--x"}),
+                [m.group(1, 2) for m in check_cli_shape.FLAG_CONSTANT.finditer(f'const{space}x_flag{space}={space}"--x";')],
+            ]
+
+        for space in ("\t", "\r\n    ", " "):
+            with self.subTest(space=repr(space)):
+                self.assertEqual([["--x"], ["--x"], ["--x"], ["--x"], [("x_flag", "--x")]], found(space))
+                self.assertIsNotNone(check_cli_shape.TEST_START.match(f'{space.strip(" ")}test "x" {{'))
+        for space in ("\x0c", "\x0b", "\u00a0"):
+            with self.subTest(space=repr(space)):
+                self.assertEqual([[], [], [], [], []], found(space))
+                self.assertIsNone(check_cli_shape.TEST_START.match(f'{space}test "x" {{'))
+        headers = ("{s}pub fn collect() void {{", "pub{s}fn collect() void {{", "pub fn{s}collect() void {{", "pub fn collect{s}() void {{")
+        for space in ("\t", " "):
+            for header in headers:
+                with self.subTest(space=repr(space), header=header):
+                    lines = check_cli_shape.non_test_lines("a.zig", header.format(s=space) + "\n}\n")
+                    self.assertEqual(2, len(check_cli_shape.function_body(lines, "collect")))
+        for space in ("\x0c", "\x0b", "\u00a0"):
+            for header in headers:
+                with self.subTest(space=repr(space), header=header):
+                    lines = check_cli_shape.non_test_lines("a.zig", header.format(s=space) + "\n}\n")
+                    with self.assertRaises(check_cli_shape.ShapeSourceError):
+                        check_cli_shape.function_body(lines, "collect")
+
     def test_code_only_is_linear_on_unclosed_quotes(self) -> None:
         cases = {
             "double": '"\\' * 20_000,
@@ -227,6 +258,15 @@ class CheckCliShapeTests(unittest.TestCase):
         problems = self.run_check()
         self.assertOnly(problems, "env", "FX_FAST_DIFF is not in")
         self.assertEqual(("src/env.zig", 3), (problems[0].path, problems[0].number))
+
+    def test_a_problem_is_on_its_line_as_zig_counts_lines(self) -> None:
+        env = self.files["src/env.zig"] + 'const extra = io_mod.getenv("FX_FAST_DIFF");\n'
+        for odd in ("\u2028", "\u2029", "\u0085", "\x1c", "\x1d", "\x1e", "\x0b", "\x0c", "\r"):
+            with self.subTest(odd=repr(odd)):
+                self.files["src/env.zig"] = f"// a note{odd}that Zig reads as one line\n" + env
+                problems = self.run_check()
+                self.assertOnly(problems, "env", "FX_FAST_DIFF is not in")
+                self.assertEqual(("src/env.zig", 4), (problems[0].path, problems[0].number))
 
     def test_env_name_read_through_a_constant_still_counts(self) -> None:
         self.files["src/env.zig"] += 'const name = "FX_HIDDEN";\nconst value = io_mod.getenv(name);\n'
@@ -424,6 +464,18 @@ class CheckCliShapeTests(unittest.TestCase):
         self.edit(check_cli_shape.COMMAND_SPECS, '"0.0.17"', '"0.0.18"')
         self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.18"')
         self.assertOnly(self.run_check(), "removal", "fx 0.0.18 drops the old spellings")
+
+    def test_the_versions_are_read_from_the_bytes_of_their_files(self) -> None:
+        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.17"')
+        self.run_check()
+        for path in (check_cli_shape.MAIN, check_cli_shape.COMMAND_SPECS):
+            target = self.root / path
+            target.write_bytes(b"// \xff\n" + target.read_bytes())
+        self.assertOnly(check_cli_shape.Checker(self.root).run(), "removal", "fx 0.0.17 drops the old spellings")
+
+    def test_a_problem_prints_the_names_it_quotes_safely(self) -> None:
+        problem = check_cli_shape.Problem("src/a.zig", 3, "names", 'key "a\x1b[2J\udcff" is not snake_case')
+        self.assertEqual('src/a.zig:3: [names] key "a\\x1b[2J\\xff" is not snake_case', problem.render())
 
     def test_acp_set_config_option_id_needs_a_run_options_row(self) -> None:
         self.edit(check_cli_shape.ACP_SERVER, '"model")) {}\n', '"model")) {}\n    if (std.mem.eql(u8, config_id, "fast")) {}\n')

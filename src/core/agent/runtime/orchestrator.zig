@@ -28,6 +28,8 @@ const mem_utils = @import("../../shared/mem_utils.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const io_mod = @import("../../shared/io.zig");
+const hold_marker = @import("../../shared/hold_marker.zig");
+const test_markers = @import("../../shared/test_markers.zig");
 const quiesce = @import("../../quiesce/quiesce.zig");
 const host_target = @import("../../hosts/target.zig");
 const runtime_profile = @import("../../hosts/runtime_profile.zig");
@@ -377,9 +379,9 @@ const CutReplyCalls = struct {
     cut_tool: ?[]const u8,
 };
 
-fn callsAskQuestion(arena: Allocator, registry: tool_dispatch.Registry, calls: []const ToolCall) bool {
+fn callsAskQuestion(registry: tool_dispatch.Registry, calls: []const ToolCall) bool {
     for (calls) |call| {
-        if (runtime_tool_presentation.activityKindForCall(arena, registry, call) == .ask) return true;
+        if (runtime_tool_presentation.activityKindForCall(registry, call) == .ask) return true;
     }
     return false;
 }
@@ -455,11 +457,6 @@ fn turnStartContext(arena: Allocator, context: ?[]const u8, notes: ?[]const u8) 
     const second = notes orelse return first;
     return try arena.print("{s}\n\n{s}", .{ first, second });
 }
-
-const ignored_effort_notice =
-    "Effort {s} is not available for {s}, so it is not sent.";
-const custom_effort_hint =
-    " To offer it, add it to the model's reasoning_efforts in settings.json.";
 
 const assistant_prefill_recovery_prompt =
     "Continue from the preceding tool result.";
@@ -787,16 +784,22 @@ fn joinSteeringAfter(
 const EarlierRun = struct {
     checkpoint: ?session_codec.RecoveryCheckpoint,
     resumed: ?types.RecoveryResume,
+    crashes: u8,
     shown: bool,
     steered: bool = false,
     restored: bool = false,
 
     fn init(job: QueuedPrompt) EarlierRun {
-        const resumed: ?types.RecoveryResume = if (job.recovery_resume) |record|
-            .{ .record = record.record, .crashes = record.crashes, .continues = job.continuation == .yielded }
+        const resumed: ?types.RecoveryResume = if (job.resumed.request) |record|
+            .{ .record = record.record, .crashes = record.crashes, .continues = job.resumed.stop == .yielded }
         else
             null;
-        return .{ .checkpoint = job.recovery_checkpoint, .resumed = resumed, .shown = job.recovery_source_already_presented };
+        return .{
+            .checkpoint = job.resumed.checkpoint,
+            .resumed = resumed,
+            .crashes = if (job.resumed.request) |record| record.crashes else 0,
+            .shown = job.resumed.source_presented,
+        };
     }
 
     fn toRestore(self: EarlierRun) ?session_codec.RecoveryCheckpoint {
@@ -868,32 +871,60 @@ const EarlierRun = struct {
     }
 };
 
-fn interruptBeforeFirstStep(
+const FirstStepEnd = enum {
+    cancelled,
+    crash_loop,
+};
+
+fn endBeforeFirstStep(
     deps: *const AgentRuntimeDeps,
+    semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
     finalization: *TurnFinalizationGuard,
     job: QueuedPrompt,
-    earlier_run: EarlierRun,
+    earlier_run: *EarlierRun,
     completed_tool_names: [][]u8,
     interrupted_persisted: *bool,
     within_turn_suffix: []const ChatMessage,
     finish_trace: *PromptFinishTrace,
+    end: FirstStepEnd,
 ) !void {
-    runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
+    try earlier_run.show(deps, semantic_presentation, finish_trace.ctx.turn_id, 0);
     var terminal_materializing = false;
-    try persistCancelledTurn(
-        deps,
-        finalization,
-        job,
-        earlier_run.text(),
-        .turn,
-        completed_tool_names,
-        interrupted_persisted,
-        finish_trace.ctx,
-        within_turn_suffix,
-        null,
-        &terminal_materializing,
-    );
-    finish_trace.finish("interrupted");
+    switch (end) {
+        .cancelled => {
+            runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
+            try persistCancelledTurn(
+                deps,
+                finalization,
+                job,
+                earlier_run.text(),
+                .turn,
+                completed_tool_names,
+                interrupted_persisted,
+                finish_trace.ctx,
+                within_turn_suffix,
+                null,
+                &terminal_materializing,
+            );
+            finish_trace.finish("interrupted");
+        },
+        .crash_loop => {
+            if (earlier_run.text().len > 0) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+            try deps.push_system_notice(deps.ctx, recovery_rules.crash_loop_notice);
+            try runtime_interruption.persistFailedTurnOnce(
+                deps,
+                finalization,
+                job,
+                earlier_run.text(),
+                interrupted_persisted,
+                finish_trace.ctx,
+                within_turn_suffix,
+                &terminal_materializing,
+            );
+            finish_trace.finish("crash_loop");
+            return error.CrashLoop;
+        },
+    }
 }
 
 fn showEarlierText(
@@ -4854,6 +4885,7 @@ const CacheWarmingRequest = struct {
     provider: agent_stream_provider.Provider,
     body: ?[]const u8,
     session_id: ?[]const u8,
+    agent_trace: agent_stream_provider.AgentTrace,
     api_key: []const u8,
     credential_source: ?types.CredentialSource,
     account_id: ?[]const u8,
@@ -4875,6 +4907,7 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
         .provider = request.provider,
         .model = request.candidate.model,
         .session_id = request.session_id,
+        .agent_trace = request.agent_trace,
         .body = body,
         .api_key = request.api_key,
         .credential_source = request.credential_source,
@@ -5133,6 +5166,7 @@ const CompactionSource = struct {
     arena: Allocator,
     job: QueuedPrompt,
     current_turn_messages: []const ChatMessage,
+    assistant_source: []const u8,
     route_model: []const u8,
     requested_fast_mode: bool,
     fast_mode: bool,
@@ -5153,7 +5187,7 @@ const CompactionSource = struct {
         try effect.set(deps.ctx, .{
             .turn_id = job.turn_id,
             .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
-            .assistant_source = @constCast(""),
+            .assistant_source = @constCast(self.assistant_source),
             .execution = try self.finalization.persistedExecution(self.arena, execution),
             .cause = .compaction_prepared,
             .action = if (self.tool_evidence == .confirmed) .continuing_after_tool else .retrying_request,
@@ -5388,7 +5422,8 @@ const CallRows = struct {
     held: *?types.ModelCallRecord,
     waiting: ?types.ModelCallRecord = null,
     in_held: bool = false,
-    resent_as_try: ?u16 = null,
+    resent: ?types.OwnResend = null,
+    marked: types.OwnResend = .{ .try_number = 0 },
     later: std.ArrayList(types.ModelCallRecord) = .empty,
 
     const max_later_calls = 16;
@@ -5404,18 +5439,28 @@ const CallRows = struct {
         return self.waiting != null or (self.in_held and self.held.* != null);
     }
 
-    fn settle(self: *CallRows, next_try: ?u16) void {
-        const marked: ?u32 = if (next_try) |try_number| try_number else null;
-        if (self.in_held) if (self.held.*) |*held| {
-            held.next_try = marked;
-        };
+    fn settle(self: *CallRows, next: ?types.OwnResend) void {
+        if (self.in_held) if (self.held.*) |*held| markRetry(held, next);
         if (self.waiting) |record| {
             var shown = record;
-            shown.next_try = marked;
+            markRetry(&shown, next);
             publishHeldModelCall(self.deps, shown);
         }
         self.waiting = null;
         self.in_held = false;
+    }
+
+    fn markRetry(record: *types.ModelCallRecord, next: ?types.OwnResend) void {
+        if (record.retry_cause) |old| std.heap.c_allocator.free(old);
+        record.retry_cause = null;
+        record.next_try = null;
+        const resend = next orelse return;
+        record.next_try = resend.try_number;
+        const cause = resend.recordCause() orelse return;
+        record.retry_cause = std.heap.c_allocator.dupe(u8, cause) catch |err| {
+            debug_trace.logf("agent", "model call retry cause dropped err={s} dropped=retry_cause", .{@errorName(err)});
+            return;
+        };
     }
 
     fn showHeld(self: *CallRows) void {
@@ -5448,8 +5493,8 @@ const CallRows = struct {
     }
 
     fn beginSend(self: *CallRows, request: *runtime_request_recovery.RequestRecovery) void {
-        self.resent_as_try = request.takeOwnResendTry();
-        self.settle(self.resent_as_try);
+        self.resent = request.takeOwnResend();
+        self.settle(self.resent);
         self.showHeld();
     }
 
@@ -5457,8 +5502,12 @@ const CallRows = struct {
         var marked = record;
         const try_number = request.tryNumber();
         if (marked.outcome == .completed and try_number > 1) marked.recovered_on_try = try_number;
-        if (self.resent_as_try) |try_number_sent| marked.resent_as_try = try_number_sent;
-        self.resent_as_try = null;
+        if (self.resent) |sent| {
+            self.marked = sent;
+            marked.resent_as_try = sent.try_number;
+            marked.resent_cause = self.marked.recordCause();
+        }
+        self.resent = null;
         return marked;
     }
 
@@ -5625,7 +5674,7 @@ fn discardCompletionProse(
 }
 
 fn isResumedRequest(job: QueuedPrompt) bool {
-    return job.recovery_resume != null and (job.continuation == null or session_runtime.isResumePrompt(job.prompt));
+    return job.resumed.request != null and (job.resumed.stop == null or session_runtime.isResumePrompt(job.prompt));
 }
 
 fn sentHistory(job: QueuedPrompt) []const HistoryTurn {
@@ -5693,7 +5742,7 @@ fn reportBlockedRefold(deps: *const AgentRuntimeDeps, arena: Allocator, model: [
 fn blockedRefoldReason(arena: Allocator, model: []const u8, stopped_by_changed_hook: bool) ![]u8 {
     const shown = text_utils.terminalSafe(model);
     if (stopped_by_changed_hook) {
-        return arena.print("This session needs a new summary before {f} can continue; fx stopped it because a PreCompact hook changed since you trusted it.", .{shown});
+        return arena.print("This session needs a new summary before {f} can continue; fx stopped it because a PreCompact hook changed since you trusted this folder.", .{shown});
     }
     return arena.print("This session needs a new summary before {f} can continue; a PreCompact hook blocked it.", .{shown});
 }
@@ -5704,7 +5753,7 @@ test "a refold a changed PreCompact hook stopped says fx stopped it" {
     const arena = arena_state.allocator();
 
     try std.testing.expectEqualStrings(
-        "This session needs a new summary before example/model-a can continue; fx stopped it because a PreCompact hook changed since you trusted it.",
+        "This session needs a new summary before example/model-a can continue; fx stopped it because a PreCompact hook changed since you trusted this folder.",
         try blockedRefoldReason(arena, "example/model-a", true),
     );
     try std.testing.expectEqualStrings(
@@ -6752,7 +6801,7 @@ fn restorePromptAfterTerminalFailure(
     config: Config,
 ) void {
     if (config.origin != .root) return;
-    if (job.recovery_checkpoint != null) return;
+    if (job.resumed.checkpoint != null) return;
     const restore = deps.restore_failed_prompt orelse return;
     const prompt = std.mem.trim(u8, job.prompt, " \t\r\n");
     if (prompt.len == 0) return;
@@ -6773,6 +6822,15 @@ fn restorePromptAfterTerminalFailure(
 
 fn endsSavedTurnAsFailed(finalization: *const TurnFinalizationGuard, request_closed: bool) bool {
     return finalization.state == .open and finalization.turn_saved and !request_closed;
+}
+
+fn errorAfterFailedFinish(deps: *const AgentRuntimeDeps, ctx: TraceContext, err: anyerror, finish_err: anyerror) anyerror {
+    if (err == error.SessionPersistenceUncertain) {
+        debug_trace.eventf("agent", "failed_turn_left_open", ctx, "err={s} persist_err={s}", .{ @errorName(err), @errorName(finish_err) });
+        return err;
+    }
+    if (deps.compaction_failure) |out| out.* = null;
+    return finish_err;
 }
 
 pub fn sessionWriteFailure(err: anyerror) bool {
@@ -6812,6 +6870,7 @@ fn persistCancelledTurn(
         clearRecoveryCheckpoint(deps, "cancel");
         return;
     }
+    holdBeforeCancelEnd();
     runtime_interruption.persistCancelledTurnOnce(
         deps,
         finalization,
@@ -6833,6 +6892,15 @@ fn persistCancelledTurn(
         );
         return err;
     };
+}
+
+fn holdBeforeCancelEnd() void {
+    if (comptime build_options.libfx or builtin.is_test) return;
+    const held = io_mod.getenvAbsolutePath("FX_TEST_CANCEL_END_HELD") orelse return;
+    const release = io_mod.getenvAbsolutePath("FX_TEST_CANCEL_END_RELEASE") orelse return;
+    hold_marker.write(held, "cancel_end_held") catch return;
+    const deadline = io_mod.milliTimestamp() + 60 * std.time.ms_per_s;
+    while (!test_markers.pathExists(release) and io_mod.milliTimestamp() < deadline) io_mod.sleep(std.time.ns_per_ms);
 }
 
 fn prepareExternalFailureDiagnostic(
@@ -6971,7 +7039,7 @@ pub fn processAgentPrompt(
     defer finalization.deinit();
 
     var observed_error: ?anyerror = null;
-    if (deps.observer) |observer| observer.beginTurn(job.prompt, job.recovery_checkpoint != null);
+    if (deps.observer) |observer| observer.beginTurn(job.prompt, job.resumed.checkpoint != null);
     const traced_subagent_id: u64 = if (effective_config.origin == .subagent) effective_config.subagent_id else 0;
     if (traced_subagent_id != 0) diagnostics.recordSubagentTurnStart(.{
         .subagent_id = traced_subagent_id,
@@ -7096,6 +7164,119 @@ test "request capabilities resolve before capacity planning and Vision routing" 
         false,
         .{ .context_window = 128_000 },
     ));
+}
+
+const HistoryProjectionTrace = struct {
+    enabled: bool = false,
+    interrupted_turns: usize = 0,
+    partial_interrupted_closures: usize = 0,
+    history_turn_kinds: []const u8 = "",
+
+    fn begin(
+        arena: Allocator,
+        ctx: TraceContext,
+        active_history: []const types.HistoryTurn,
+        gateway_messages_before: usize,
+    ) Allocator.Error!HistoryProjectionTrace {
+        if (!debug_trace.isScopeEnabled("history")) return .{};
+        const trace: HistoryProjectionTrace = .{
+            .enabled = true,
+            .interrupted_turns = runtime_interruption.countInterruptedHistory(active_history),
+            .partial_interrupted_closures = runtime_interruption.countPartialTextInterruptedClosures(active_history),
+            .history_turn_kinds = try runtime_telemetry.formatHistoryTurnKinds(arena, active_history),
+        };
+        debug_trace.eventf(
+            "history",
+            "projection_start",
+            ctx,
+            "history_turns={d} gateway_messages_before={d} interrupted_turns={d} history_turn_kinds={s}",
+            .{ active_history.len, gateway_messages_before, trace.interrupted_turns, trace.history_turn_kinds },
+        );
+        return trace;
+    }
+
+    fn end(
+        self: HistoryProjectionTrace,
+        arena: Allocator,
+        ctx: TraceContext,
+        active_history_len: usize,
+        stable_prefix_len: usize,
+        history_messages: []const ChatMessage,
+    ) Allocator.Error!void {
+        if (!self.enabled) return;
+        const projected_roles = try runtime_telemetry.formatMessageRoles(arena, history_messages);
+        debug_trace.eventf(
+            "history",
+            "projection_end",
+            ctx,
+            "history_turns={d} gateway_messages={d} added_gateway_messages={d} interrupted_turns={d} history_turn_kinds={s} projected_message_roles={s} partial_interrupted_closures={d}",
+            .{
+                active_history_len,
+                stable_prefix_len + history_messages.len,
+                history_messages.len,
+                self.interrupted_turns,
+                self.history_turn_kinds,
+                projected_roles,
+                self.partial_interrupted_closures,
+            },
+        );
+    }
+};
+
+test "HistoryProjectionTrace skips formatting allocation when history scope is off or filtered" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const filtered_path = try std.Io.Dir.path.join(alloc, &.{ root, "filtered.log" });
+    defer alloc.free(filtered_path);
+    const enabled_path = try std.Io.Dir.path.join(alloc, &.{ root, "history.log" });
+    defer alloc.free(enabled_path);
+
+    const history = [_]types.HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("turn one") },
+            .assistant = @constCast("reply one"),
+        } },
+        .{ .interrupted = .{
+            .user = .{ .text = @constCast("turn two") },
+            .assistant = @constCast("partial"),
+        } },
+    };
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "turn one" },
+        .{ .role = .assistant, .content = "reply one" },
+        .{ .role = .user, .content = "turn two" },
+    };
+    const ctx: TraceContext = .{ .turn_id = 2 };
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    const off_trace = try HistoryProjectionTrace.begin(std.testing.failing_allocator, ctx, &history, 4);
+    try off_trace.end(std.testing.failing_allocator, ctx, history.len, 4, &messages);
+
+    try debug_trace.configureForTestWithScopes(alloc, filtered_path, "mcp");
+    const filtered_trace = try HistoryProjectionTrace.begin(std.testing.failing_allocator, ctx, &history, 4);
+    try filtered_trace.end(std.testing.failing_allocator, ctx, history.len, 4, &messages);
+    debug_trace.shutdown();
+    const filtered_bytes = try tmp.dir.readFileAlloc(std.testing.io, "filtered.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_bytes);
+    try std.testing.expectEqualStrings("", filtered_bytes);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, enabled_path, "history");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const on_trace = try HistoryProjectionTrace.begin(arena, ctx, &history, 4);
+    try on_trace.end(arena, ctx, history.len, 4, &messages);
+    debug_trace.shutdown();
+    const enabled_bytes = try tmp.dir.readFileAlloc(std.testing.io, "history.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_bytes);
+    try std.testing.expect(std.mem.find(u8, enabled_bytes, "[history] event=projection_start turn_id=2 history_turns=2 gateway_messages_before=4 interrupted_turns=1 history_turn_kinds=assistant,interrupted") != null);
+    try std.testing.expect(std.mem.find(u8, enabled_bytes, "[history] event=projection_end turn_id=2 history_turns=2 gateway_messages=7 added_gateway_messages=3 interrupted_turns=1 history_turn_kinds=assistant,interrupted projected_message_roles=user,assistant,user partial_interrupted_closures=1") != null);
 }
 
 fn traceUnsentEffortState(arena: Allocator, model: []const u8, history: []const types.HistoryTurn) Allocator.Error!void {
@@ -7237,7 +7418,7 @@ fn toolboxMenu(
     context_window: ?u32,
     turn_notes: *std.ArrayList(ChatMessage),
 ) !?[]const u8 {
-    const attempt = if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null;
+    const attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
     if (attempt) |execution| {
         if (execution.toolbox_menu) |menu| finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, menu.text), .entries_hash = menu.entries_hash };
         finalization.toolbox_noted = execution.toolbox_noted;
@@ -7439,17 +7620,53 @@ test "an unconfigured skill description is cut to the catalog's 200 characters i
     try std.testing.expectEqual(@as(usize, 50), configured_entries.items[0].description.len);
 }
 
+const PromptInnerExitScope = struct {
+    deps: *const AgentRuntimeDeps,
+    cancel_flag: *std.atomic.Value(bool),
+    arena_state: *std.heap.ArenaAllocator,
+    finish_trace: ?*PromptFinishTrace = null,
+    trace_error_armed: bool = false,
+    overlay_arena: ?*std.heap.ArenaAllocator = null,
+    settle_workspace_capture: bool = false,
+    on_error: bool = false,
+
+    noinline fn release(self: *const PromptInnerExitScope) void {
+        if (self.settle_workspace_capture) {
+            if (self.deps.start_workspace_capture) |start| start(self.deps.ctx, false, .settle);
+        }
+        if (self.overlay_arena) |oa| mem_utils.deinit_arena(oa.*);
+        if (self.on_error and self.trace_error_armed) {
+            if (self.finish_trace) |trace| {
+                if (self.cancel_flag.load(.seq_cst)) {
+                    runtime_telemetry.traceCancelObserved(trace.ctx, false);
+                    trace.finish("cancelled");
+                } else {
+                    trace.finish("http_error");
+                }
+            }
+        }
+        mem_utils.deinit_arena(self.arena_state.*);
+    }
+};
+
 fn processQueuedPromptInner(
     deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
     lifecycle: LifecycleContext,
-    config: Config,
+    config_in: Config,
     borrowed_job: QueuedPrompt,
     finalization: *TurnFinalizationGuard,
     agent: *runtime_agent.Agent,
 ) !void {
+    var config = config_in;
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    var inner_scope: PromptInnerExitScope = .{
+        .deps = deps,
+        .cancel_flag = config.cancel_flag,
+        .arena_state = &arena_state,
+    };
+    defer inner_scope.release();
+    errdefer inner_scope.on_error = true;
     const arena = arena_state.allocator();
     var job = borrowed_job;
     job.account_id = if (borrowed_job.account_id) |account_id|
@@ -7471,23 +7688,12 @@ fn processQueuedPromptInner(
     );
     const turn_id = job.turn_id;
     var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = turn_id, .subagent_id = config.subagent_id } };
-    errdefer {
-        if (config.cancel_flag.load(.seq_cst)) {
-            runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
-            finish_trace.finish("cancelled");
-        } else {
-            finish_trace.finish("http_error");
-        }
-    }
+    inner_scope.finish_trace = &finish_trace;
+    inner_scope.trace_error_armed = true;
 
     var stable_prefix: std.ArrayList(ChatMessage) = .empty;
-    defer stable_prefix.deinit(arena);
-
     var history_messages: std.ArrayList(ChatMessage) = .empty;
-    defer history_messages.deinit(arena);
-
     var within_turn_suffix: std.ArrayList(ChatMessage) = .empty;
-    defer within_turn_suffix.deinit(arena);
 
     var turn_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, null);
     turn_hooks.mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null);
@@ -7495,7 +7701,7 @@ fn processQueuedPromptInner(
     var prompt_context: ?[]const u8 = null;
     if (comptime !host_target.is_wasm) {
         const person_prompt = config.origin == .root and job.author == .user and job.mail == .none and
-            job.recovery_checkpoint == null and job.recovery_resume == null;
+            job.resumed.checkpoint == null and job.resumed.request == null;
         if (person_prompt) {
             const applied = turn_hooks.userPromptSubmit(arena, job.prompt);
             if (applied.blocked_notice) |notice| {
@@ -7512,7 +7718,7 @@ fn processQueuedPromptInner(
         }
     }
 
-    if (job.recovery_checkpoint) |checkpoint| {
+    if (job.resumed.checkpoint) |checkpoint| {
         try session_runtime.appendExecutionMemoryChatMessages(
             arena,
             &within_turn_suffix,
@@ -7529,17 +7735,17 @@ fn processQueuedPromptInner(
     }
 
     var overlay_arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer mem_utils.deinit_arena(overlay_arena_state);
+    inner_scope.overlay_arena = &overlay_arena_state;
 
     var local_grants: std.ArrayList(PermissionGrant) = .empty;
-    defer local_grants.deinit(arena);
-
     var completed_tool_names: std.ArrayList([]u8) = .empty;
-    defer completed_tool_names.deinit(arena);
     var interrupted_persisted = false;
     var earlier_run = EarlierRun.init(job);
+    if (recovery_rules.stopsTurn(earlier_run.crashes)) {
+        return endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .crash_loop);
+    }
 
-    if (job.recovery_checkpoint) |checkpoint| for (checkpoint.user.images) |attachment| {
+    if (job.resumed.checkpoint) |checkpoint| for (checkpoint.user.images) |attachment| {
         verify: while (true) {
             var verified = image_attachments.loadVerifiedSnapshot(
                 std.heap.c_allocator,
@@ -7548,7 +7754,7 @@ fn processQueuedPromptInner(
             ) catch |err| {
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
                     if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :verify;
-                    try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+                    try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                     return;
                 }
                 debug_trace.logf("images", "recovery_snapshot_unavailable image_id={d} reason={s}", .{ attachment.id, @errorName(err) });
@@ -7561,6 +7767,38 @@ fn processQueuedPromptInner(
 
     debug_trace.eventf("agent", "prompt_start", finish_trace.ctx, "prompt_bytes={d} model={s}", .{ job.prompt.len, job.model });
     if (job.author == .child) subagent_reports.traceTaken(arena, finish_trace.ctx, job.prompt);
+
+    if (config.effort_if_unlisted) |if_unlisted| launch_effort: {
+        const read_fn = deps.read_capabilities_for_launch_effort orelse break :launch_effort;
+        const read = read: while (true) {
+            break :read read_fn(deps.ctx, job.model) catch |err| {
+                if (err != error.Cancelled) return err;
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :read;
+                try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
+                return;
+            };
+        };
+        const verdict = try model_capabilities.effortVerdict(arena, read.capabilities, read.catalog_read, config.effort, job.model);
+        const turn_effort = if (verdict == .unlisted)
+            model_capabilities.effectiveEffort(read.capabilities, if_unlisted)
+        else
+            config.effort;
+        debug_trace.logf("effort", "launch effort checked effort={s} verdict={t} turn_effort={s}", .{
+            config.effort.label(),
+            std.meta.activeTag(verdict),
+            turn_effort.label(),
+        });
+        if (verdict == .unlisted) {
+            config.effort = if_unlisted;
+            if (deps.push_interactive_notice) |push| try push(deps.ctx, .{
+                .topic = "effort",
+                .tone = .warning,
+                .body = try model_capabilities.unlistedEffortNotice(arena, verdict.unlisted, turn_effort),
+            });
+        }
+        config.effort_if_unlisted = null;
+        if (deps.settle_launch_effort) |settle| settle(deps.ctx, config.effort);
+    }
 
     const vision_fallback_available = config.provider_capabilities.vision_fallback and
         deps.tool_registry.lookup("vision") != null;
@@ -7577,7 +7815,7 @@ fn processQueuedPromptInner(
             request_capabilities = deps.resolve_model_capabilities(deps.ctx, arena, job.model) catch |err| {
                 if (err != error.Cancelled) return err;
                 if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :resolve_capabilities;
-                try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+                try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
             break :resolve_capabilities;
@@ -7585,20 +7823,18 @@ fn processQueuedPromptInner(
     }
     if (config.cancel_flag.load(.seq_cst)) {
         if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
-            try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+            try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
             return;
         }
     }
     var skill_section: ?skill_runtime.BoundedPromptSection = if (skills_built) try prepareSkillCatalog(arena, deps, config, request_capabilities.context_window) else null;
-    defer if (skills_built) if (skill_section) |*section| section.deinit(arena);
     var explicit_section: ?skill_invocation.ExplicitPromptSection = null;
-    defer if (skills_built) if (explicit_section) |*section| section.deinit(arena);
     if (skills_built and (skill_section != null or config.skill_bindings.len > 0)) {
         explicit_section = load_explicit: while (true) {
             const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
                 if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
                 if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :load_explicit;
-                try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+                try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
             break :load_explicit prepared;
@@ -7631,17 +7867,7 @@ fn processQueuedPromptInner(
         markCacheBreakpoint(stable_prefix.items[start..]);
     }
     const active_history = job.history;
-    const history_messages_before = stable_prefix.items.len;
-    const interrupted_turns = runtime_interruption.countInterruptedHistory(active_history);
-    const partial_interrupted_closures = runtime_interruption.countPartialTextInterruptedClosures(active_history);
-    const history_turn_kinds = try runtime_telemetry.formatHistoryTurnKinds(arena, active_history);
-    debug_trace.eventf(
-        "history",
-        "projection_start",
-        finish_trace.ctx,
-        "history_turns={d} gateway_messages_before={d} interrupted_turns={d} history_turn_kinds={s}",
-        .{ active_history.len, history_messages_before, interrupted_turns, history_turn_kinds },
-    );
+    const history_trace = try HistoryProjectionTrace.begin(arena, finish_trace.ctx, active_history, stable_prefix.items.len);
     const resumed_request = isResumedRequest(job);
     const resumed_history = sentHistory(job);
     if (job.delivery.isContinuation() or resumed_request) {
@@ -7660,14 +7886,7 @@ fn processQueuedPromptInner(
         );
     }
     try projectEmptyHistoryReplay(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = job.model }, history_messages.items);
-    const projected_roles = try runtime_telemetry.formatMessageRoles(arena, history_messages.items);
-    debug_trace.eventf(
-        "history",
-        "projection_end",
-        finish_trace.ctx,
-        "history_turns={d} gateway_messages={d} added_gateway_messages={d} interrupted_turns={d} history_turn_kinds={s} projected_message_roles={s} partial_interrupted_closures={d}",
-        .{ active_history.len, stable_prefix.items.len + history_messages.items.len, history_messages.items.len, interrupted_turns, history_turn_kinds, projected_roles, partial_interrupted_closures },
-    );
+    try history_trace.end(arena, finish_trace.ctx, active_history.len, stable_prefix.items.len, history_messages.items);
     for (job.grants) |grant| {
         try local_grants.append(arena, .{ .tool_name = grant.tool_name, .target_path = grant.target_path, .shell_epoch = grant.shell_epoch });
     }
@@ -7683,7 +7902,7 @@ fn processQueuedPromptInner(
     }
     if (deps.agent_stream_provider.effortUpdates(job.model)) {
         if (request_capabilities.reasoning_efforts.len == 0) try traceUnsentEffortState(arena, job.model, resumed_history);
-        const saved = if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null;
+        const saved = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
         if (saved != null and saved.?.turn_effort != null) {
             finalization.turn_effort = saved.?.turn_effort;
             finalization.effort_update = saved.?.effort_update;
@@ -7698,11 +7917,11 @@ fn processQueuedPromptInner(
     }
     const fresh = !job.delivery.isSteering();
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .begin);
-    if (fresh and !resumed_request and job.recovery_checkpoint == null) {
+    if (fresh and !resumed_request and job.resumed.checkpoint == null) {
         persistPromptAtStart(deps, finalization, job, within_turn_suffix.items);
     }
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .capture);
-    defer if (deps.start_workspace_capture) |start| start(deps.ctx, false, .settle);
+    inner_scope.settle_workspace_capture = true;
 
     const current_user_message: ChatMessage = .{
         .role = .user,
@@ -7774,10 +7993,7 @@ fn processQueuedPromptInner(
                 stop_state.retained_candidate,
                 stop_state.latest_partial,
                 &stop_state.terminal_materializing,
-            ) catch |secondary_err| {
-                if (deps.compaction_failure) |out| out.* = null;
-                return secondary_err;
-            };
+            ) catch |secondary_err| return errorAfterFailedFinish(deps, finish_trace.ctx, err, secondary_err);
         } else if (err == error.CompactionBlockedByHook and
             !stop_state.terminal_materializing and
             finalization.state == .open)
@@ -7792,10 +8008,7 @@ fn processQueuedPromptInner(
                 &finish_trace,
                 &stop_state.terminal_materializing,
                 "error",
-            ) catch |secondary_err| {
-                if (deps.compaction_failure) |out| out.* = null;
-                return secondary_err;
-            };
+            ) catch |secondary_err| return errorAfterFailedFinish(deps, finish_trace.ctx, err, secondary_err);
         } else if (!stop_state.terminal_materializing and
             finalization.state == .open)
         {
@@ -7809,10 +8022,7 @@ fn processQueuedPromptInner(
                 &finish_trace,
                 &stop_state.terminal_materializing,
                 "error",
-            ) catch |secondary_err| {
-                if (deps.compaction_failure) |out| out.* = null;
-                return secondary_err;
-            };
+            ) catch |secondary_err| return errorAfterFailedFinish(deps, finish_trace.ctx, err, secondary_err);
             if (!committed and !sessionWriteFailure(err) and
                 endsSavedTurnAsFailed(finalization, finalization.request_closed))
             {
@@ -7846,14 +8056,15 @@ fn appendAuthorizedVisionAttemptIds(
     {
         return false;
     }
+    var request_arena = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer request_arena.deinit();
     const request = runtime_vision_contracts.parse_vision_request(
-        alloc,
+        request_arena.allocator(),
         call.arguments_json,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
-    defer request.deinit(alloc);
     const image_ids = request.image_ids() orelse return false;
     const authorized = image_attachments.resolve_authorized_images(
         alloc,
@@ -8399,6 +8610,7 @@ const CompactionProgress = struct {
         const effect = self.deps.compaction_activity;
         switch (step) {
             .chosen => {
+                disarmCacheWarming(self.deps);
                 if (self.before_summary) |hook| try hook.run_fn(hook.context);
                 if (self.operation_id == null) if (effect) |activity| {
                     const id = activity.begin(self.deps.ctx, self.origin, self.turn_id);
@@ -8637,6 +8849,7 @@ test "automatic compaction interruption persists transport cancellation and pres
 test "compaction activity transaction settles only after publication and preserves failures" {
     const support = @import("tests/support.zig");
     const session_child_store = @import("../../session/session_child_store.zig");
+    const cache_warmer = @import("cache_warmer.zig");
     const Host = struct {
         fake: support.FakeAgentRuntimeDeps,
         worker: worker_runtime.WorkerRuntime = .{},
@@ -8647,6 +8860,7 @@ test "compaction activity transaction settles only after publication and preserv
         cancel_after_reply: bool = false,
         provider_returned: bool = false,
         acknowledged: bool = false,
+        warmer: ?*cache_warmer.Warmer = null,
 
         fn from(raw: *anyopaque) *@This() {
             const fake: *support.FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
@@ -8678,6 +8892,7 @@ test "compaction activity transaction settles only after publication and preserv
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             try std.testing.expectEqual(compaction_activity.Stage.summary, self.worker.compactionActivitySnapshot().operation.?.phase.running);
             try std.testing.expect(self.worker.compactionActivitySnapshot().operation.?.progress.waiting);
+            if (self.warmer) |warmer| try std.testing.expect(!warmer.state.armed);
             if (self.provider_error) |err| return err;
             try request.admission.admit();
             request.delivery.markPossiblySent();
@@ -8705,6 +8920,13 @@ test "compaction activity transaction settles only after publication and preserv
             7 => host.cancel_after_reply = true,
             else => unreachable,
         }
+        const warmer = try cache_warmer.Warmer.create();
+        defer warmer.destroy();
+        warmer.state.armed = true;
+        warmer.usage = .{ .cache_read_tokens = 777, .output_tokens = 1 };
+        host.warmer = warmer;
+        host.fake.cache_warmer = warmer;
+        host.fake.record_usages = true;
         var deps = host.fake.deps();
         var gateway = support.FakeGateway.init(alloc, &.{});
         defer gateway.deinit();
@@ -8775,6 +8997,12 @@ test "compaction activity transaction settles only after publication and preserv
         if (case < 2 or case == 7) {
             var outcome = (try result).?;
             defer outcome.deinit();
+            try std.testing.expect(!warmer.state.armed);
+            var saved_ping_usage = false;
+            for (host.fake.recorded_usages.items) |usage| {
+                if (usage.cache_read_tokens == 777) saved_ping_usage = true;
+            }
+            try std.testing.expect(saved_ping_usage);
             try std.testing.expect(provenance == null);
             try std.testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, outcome.cut);
             try std.testing.expectEqual(@as(usize, 1), outcome.checkpoint.compaction_count);
@@ -8895,8 +9123,8 @@ test "a turn trusts only the user's words, whoever opened it and whether it cont
     };
 
     for ([_]?types.RecoveryResume{ null, .{} }) |resumed| {
-        job.recovery_resume = resumed;
-        job.continuation = if (resumed != null) .yielded else null;
+        job.resumed.request = resumed;
+        job.resumed.stop = if (resumed != null) .yielded else null;
         job.history = @constCast(&history);
         const opened = try turnRootUserContext(arena, root, job);
         try std.testing.expect(std.mem.find(u8, opened, "current_request: read the README only") != null);
@@ -8921,8 +9149,8 @@ test "a turn trusts only the user's words, whoever opened it and whether it cont
         .assistant = @constCast("started a helper"),
         .execution = .{ .tool_steps = &steps },
     } }};
-    job.recovery_resume = null;
-    job.continuation = null;
+    job.resumed.request = null;
+    job.resumed.stop = null;
     job.history = @constCast(&answered);
     const after_answer = try turnRootUserContext(arena, root, job);
     try std.testing.expect(std.mem.find(u8, after_answer, "current_request: read the README only") != null);
@@ -8993,6 +9221,45 @@ const StepExitScope = struct {
         if (self.stream_ctx) |ctx| ctx.deinit();
         const continues = if (self.step_continues) |flag| flag.* else false;
         if (self.deps.observer) |observer| if (!continues) observer.endStep();
+    }
+};
+
+const ParallelBatchScope = struct {
+    arena: Allocator,
+    executable_calls: std.ArrayList(ToolCall) = .empty,
+    executable_calls_live: bool = false,
+    executable_classification_complete: std.ArrayList(bool) = .empty,
+    executable_classification_complete_live: bool = false,
+    parallel_run: ?runtime_parallel_execution.ParallelRunResult = null,
+
+    noinline fn release(self: *ParallelBatchScope) void {
+        if (self.parallel_run) |*run| run.deinit(self.arena);
+        if (self.executable_classification_complete_live) {
+            mem_utils.deinitList(self.arena, &self.executable_classification_complete);
+        }
+        if (self.executable_calls_live) {
+            mem_utils.deinitList(self.arena, &self.executable_calls);
+        }
+    }
+};
+
+const ToolCallScope = struct {
+    arena: Allocator,
+    prepared_file_mutation: ?tooling_tool_admission.PreparedFileMutationCall = null,
+    file_call_arena: ?std.heap.ArenaAllocator = null,
+    one_time_execution_grants: std.ArrayList(PermissionGrant) = .empty,
+    one_time_execution_grants_live: bool = false,
+    result_commit: @FieldType(ToolExecutionResult, "result_commit") = null,
+    command_replay_capture: @FieldType(ToolExecutionResult, "command_replay_capture") = null,
+
+    noinline fn release(self: *ToolCallScope) void {
+        if (self.command_replay_capture) |capture| capture.discard(self.arena);
+        if (self.result_commit) |commit| commit.cancel();
+        if (self.one_time_execution_grants_live) {
+            mem_utils.deinitList(self.arena, &self.one_time_execution_grants);
+        }
+        if (self.file_call_arena) |a| mem_utils.deinit_arena(a);
+        if (self.prepared_file_mutation) |*prepared| prepared.deinit(self.arena);
     }
 };
 
@@ -9073,7 +9340,7 @@ fn processQueuedPromptLoop(
         &remind_sources,
         registry.instruction_files,
         job.history,
-        if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null,
+        if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
     );
     var pending_context_notes: std.ArrayList(ChatMessage) = .empty;
     var instruction_filter_state: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = lifecycle };
@@ -9135,7 +9402,7 @@ fn processQueuedPromptLoop(
     var active_presentation_group_id: ?types.ToolPresentationGroupId = null;
     const selected_fast_mode = model_capabilities.requestsFastMode(config.fast_mode, config.ultrafast_mode);
     const selected_ultrafast_mode = job.agent_settings.ultrafast_mode;
-    const selection_changed = if (job.recovery_checkpoint) |checkpoint|
+    const selection_changed = if (job.resumed.checkpoint) |checkpoint|
         recoverySelectionChanged(
             checkpoint,
             job.provider,
@@ -9145,7 +9412,7 @@ fn processQueuedPromptLoop(
         )
     else
         false;
-    if (job.recovery_checkpoint) |checkpoint| {
+    if (job.resumed.checkpoint) |checkpoint| {
         if (shouldRejectRecoveryAuthority(
             checkpoint,
             job.credential_source,
@@ -9156,17 +9423,16 @@ fn processQueuedPromptLoop(
     }
     const route_fast_mode = if (selection_changed)
         selected_fast_mode
-    else if (job.recovery_checkpoint) |checkpoint|
+    else if (job.resumed.checkpoint) |checkpoint|
         checkpoint.fast_mode
     else
         selected_fast_mode;
     var fast_unavailable_notified = false;
     var ultrafast_unconfirmed_notified = false;
-    var ignored_effort_notified = false;
     var attachment_dimensions: image_attachments.AttachmentDimensionCache = .empty;
     const response_language_expectation = if (config.enforce_response_language and
         config.origin == .root and
-        job.recovery_checkpoint == null)
+        job.resumed.checkpoint == null)
         response_language.infer_expectation(job.prompt)
     else
         null;
@@ -9188,7 +9454,7 @@ fn processQueuedPromptLoop(
     var runtime_context = try runtime_context_state.State.init(
         arena,
         job.history,
-        if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null,
+        if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
     );
     finalization.captured_runtime_context = runtime_context.captured;
     debug_trace.logf("context", "runtime context saved_copy={} known_update={}", .{ runtime_context.frozen != null, runtime_context.known_update != null });
@@ -9351,7 +9617,7 @@ fn processQueuedPromptLoop(
                     checkpoint.assistant_source,
                     earlier_run.shown,
                 );
-                if (!job.recovery_source_already_presented) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                if (!job.resumed.source_presented) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
                 try finishCommonAssistantTerminal(
                     deps,
                     finalization,
@@ -9413,21 +9679,6 @@ fn processQueuedPromptLoop(
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
         step_scope.request_recovery = &request_recovery;
         const first_send = try request_recovery.start(route_fast_mode, earlier_run.takeResume());
-        if (request_recovery.stoppedByCrashLoop()) {
-            try deps.push_system_notice(deps.ctx, recovery_rules.crash_loop_notice);
-            try runtime_interruption.persistFailedTurnOnce(
-                deps,
-                finalization,
-                job,
-                stream_ctx.interruption_source_or(""),
-                &interrupted_persisted,
-                step_ctx,
-                within_turn_suffix.items,
-                &stop_state.terminal_materializing,
-            );
-            finish_trace.finish("crash_loop");
-            return error.CrashLoop;
-        }
         if (first_send == null) {
             try persistRecoveryCheckpoint(
                 deps,
@@ -9668,27 +9919,8 @@ fn processQueuedPromptLoop(
                 debug_trace.eventf("history", "assistant_tail_continued", step_ctx, "messages={d}", .{noted_messages.len});
             }
             last_gateway_message_count = gateway_instructions.items.len + request_messages.len;
-            var provider_opts = try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, step_effort, attempt_fast_mode, config.ultrafast_mode);
-            provider_opts.prompt_caching = config.provider_capabilities.gateway_prompt_caching;
-            provider_opts.provider_order = config.provider_order;
-            provider_opts.provider_strict = config.provider_strict;
+            var provider_opts = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, step_effort, attempt_fast_mode, config.ultrafast_mode));
             runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, step_effort, provider_opts);
-            const catalog_settled = !request_capabilities.catalog_loading or request_capabilities.catalog_listed;
-            const effort_catalog_known = job.provider == .configured or
-                (config.provider_capabilities.declares_effort_levels and deps.model_catalog_failure != null and request_catalog_failure == null and catalog_settled);
-            if (effort_catalog_known and !step_effort.isDefault() and provider_opts.reasoning == null and !ignored_effort_notified) {
-                ignored_effort_notified = true;
-                if (deps.push_session_notice) |push| {
-                    const shown_effort = try overlay_arena.print("{f}", .{text_utils.terminalSafe(step_effort.label())});
-                    const shown_model = try overlay_arena.print("{f}", .{text_utils.terminalSafe(gateway_model)});
-                    const sentence = try overlay_arena.print(ignored_effort_notice, .{ shown_effort, shown_model });
-                    const notice = if (job.provider == .configured)
-                        try overlay_arena.print("{s}{s}", .{ sentence, custom_effort_hint })
-                    else
-                        sentence;
-                    try push(deps.ctx, "effort", notice);
-                }
-            }
             const fast_catalog_failure = if (attempt_fast_mode and !provider_opts.fast and !fast_unavailable_notified)
                 if (deps.model_catalog_failure) |failure| failure(deps.ctx) else null
             else
@@ -9799,7 +10031,7 @@ fn processQueuedPromptLoop(
                 if (just_rebuilt_request) compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
-                const wants_compaction = has_new_compactable_context and (overflow_pending or size.due() or agent.compaction_requested or refold_kept != null);
+                const wants_compaction = has_new_compactable_context and (overflow_pending or size.due() or agent.requested_compaction != null or refold_kept != null);
                 compactor.traceEventIf(
                     wants_compaction,
                     step_ctx,
@@ -9830,8 +10062,8 @@ fn processQueuedPromptLoop(
                         return error.ContextCapacityExceeded;
                     };
                 } else {
-                    const compaction_was_requested = agent.compaction_requested;
-                    agent.compaction_requested = false;
+                    const requested_compaction = agent.requested_compaction;
+                    agent.requested_compaction = null;
                     const active_prefix: types.AssistantHistoryTurn = .{
                         .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
                         .assistant = @constCast(""),
@@ -9843,6 +10075,7 @@ fn processQueuedPromptLoop(
                         .arena = arena,
                         .job = job,
                         .current_turn_messages = within_turn_suffix.items,
+                        .assistant_source = stream_ctx.interruption_source_or(""),
                         .route_model = gateway_model,
                         .requested_fast_mode = selected_fast_mode,
                         .fast_mode = attempt_fast_mode,
@@ -9863,6 +10096,7 @@ fn processQueuedPromptLoop(
                         .account_id = job.account_id,
                         .gateway_team = job.gateway_team,
                         .session_id = lifecycle.scope.session_id,
+                        .agent_trace = lifecycle.agentTrace(),
                         .retry_count = config.gateway_retry_count,
                         .provider_options = request_data.provider_options,
                         .max_output_tokens = request_data.max_output_tokens,
@@ -9928,7 +10162,7 @@ fn processQueuedPromptLoop(
                     const compacted = compaction_result catch |err| {
                         if (compaction_activity.failure(err, .summary, config.cancel_flag.load(.seq_cst)).outcome == .cancelled) {
                             if (try step_cancel.steerInStep(&stream_ctx)) {
-                                if (compaction_was_requested) agent.compaction_requested = true;
+                                if (requested_compaction) |requested| agent.requested_compaction = requested;
                                 continue;
                             }
                             try step_cancel.interrupt(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .compaction);
@@ -10119,6 +10353,7 @@ fn processQueuedPromptLoop(
                         .tenant_context = job.gateway_team,
                     } },
                 .session_id = lifecycle.scope.session_id,
+                .agent_trace = lifecycle.agentTrace(),
                 .model = gateway_model,
                 .retry_count = config.gateway_retry_count,
                 .instructions = request_data.instructions,
@@ -10407,7 +10642,6 @@ fn processQueuedPromptLoop(
                         .gateway_with_direct_credential = job.provider == .gateway and
                             job.credential_source != .host_managed and active_api_key.len > 0,
                         .model = gateway_model,
-                        .root_turn = config.origin == .root,
                         .prompt_caching = request_data.provider_options.prompt_caching,
                         .reasoning = request_data.provider_options.reasoning != null,
                         .model_has_efforts = request_capabilities.reasoning_efforts.len > 0,
@@ -10415,6 +10649,7 @@ fn processQueuedPromptLoop(
                     .provider = deps.agent_stream_provider,
                     .body = prepared_request_body,
                     .session_id = lifecycle.scope.session_id,
+                    .agent_trace = lifecycle.agentTrace(),
                     .api_key = active_api_key,
                     .credential_source = job.credential_source,
                     .account_id = job.account_id,
@@ -11430,7 +11665,7 @@ fn processQueuedPromptLoop(
         var step_has_visible_tool_calls = false;
         var step_asked_question = false;
         for (completion.tool_calls) |call| {
-            if (runtime_tool_presentation.activityKindForCall(arena, deps.tool_registry, call) == .ask) {
+            if (runtime_tool_presentation.activityKindForCall(deps.tool_registry, call) == .ask) {
                 step_asked_question = true;
             } else {
                 step_has_visible_tool_calls = true;
@@ -11454,7 +11689,7 @@ fn processQueuedPromptLoop(
                     .asked_question = if (disposition == .completed)
                         step_asked_question
                     else if (output_limit_action) |action|
-                        action == .run_complete_calls and callsAskQuestion(arena, deps.tool_registry, cut_reply.?.complete)
+                        action == .run_complete_calls and callsAskQuestion(deps.tool_registry, cut_reply.?.complete)
                     else
                         false,
                 },
@@ -12442,10 +12677,12 @@ fn processQueuedPromptLoop(
                     }
                 }
 
-                var executable_calls: std.ArrayList(ToolCall) = .empty;
-                defer mem_utils.deinitList(arena, &executable_calls);
-                var executable_classification_complete: std.ArrayList(bool) = .empty;
-                defer mem_utils.deinitList(arena, &executable_classification_complete);
+                var parallel_scope: ParallelBatchScope = .{ .arena = arena };
+                defer parallel_scope.release();
+                parallel_scope.executable_calls_live = true;
+                const executable_calls = &parallel_scope.executable_calls;
+                parallel_scope.executable_classification_complete_live = true;
+                const executable_classification_complete = &parallel_scope.executable_classification_complete;
                 for (parallel_calls, precomputed_results, 0..) |parallel_call, precomputed, group_index| {
                     if (precomputed != null) continue;
                     if (config.cancel_flag.load(.seq_cst)) {
@@ -12610,7 +12847,7 @@ fn processQueuedPromptLoop(
                     );
                 }
 
-                var parallel_run: ?runtime_parallel_execution.ParallelRunResult = null;
+                const parallel_run = &parallel_scope.parallel_run;
                 if (executable_calls.items.len > 0) {
                     if (config.cancel_flag.load(.seq_cst)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
@@ -12706,7 +12943,7 @@ fn processQueuedPromptLoop(
                     else
                         null;
                     if (comptime host_target.is_wasm) {
-                        parallel_run = try runtime_parallel_execution.runSequentialCalls(arena, executable_calls.items, .{
+                        parallel_run.* = try runtime_parallel_execution.runSequentialCalls(arena, executable_calls.items, .{
                             .exec_ctx = &parallel_exec_ctx,
                             .execute = runtime_parallel_execution.parallelHookExecute,
                             .format_ctx = &parallel_exec_ctx,
@@ -12715,7 +12952,7 @@ fn processQueuedPromptLoop(
                             .attempt_observer = attempt_observer,
                         });
                     } else {
-                        parallel_run = try runtime_parallel_execution.runParallelCalls(arena, executable_calls.items, .{
+                        parallel_run.* = try runtime_parallel_execution.runParallelCalls(arena, executable_calls.items, .{
                             .exec_ctx = &parallel_exec_ctx,
                             .execute = runtime_parallel_execution.parallelHookExecute,
                             .format_ctx = &parallel_exec_ctx,
@@ -12725,7 +12962,6 @@ fn processQueuedPromptLoop(
                         });
                     }
                 }
-                defer if (parallel_run) |*run| run.deinit(arena);
 
                 const admitted_parallel_calls = parallel_calls;
                 const admitted_precomputed_results = precomputed_results;
@@ -12775,7 +13011,7 @@ fn processQueuedPromptLoop(
                     admitted_parallel_calls,
                     admitted_precomputed_results,
                     admitted_prepared,
-                    if (parallel_run) |run| run.attempts else &.{},
+                    if (parallel_run.*) |run| run.attempts else &.{},
                     admitted_status_started,
                     parallel_status_terminalized,
                     turn_id,
@@ -12789,7 +13025,7 @@ fn processQueuedPromptLoop(
                     "kind={s} count={d}",
                     .{
                         @tagName(parallel_group.kind),
-                        if (parallel_run) |run| run.attempts.len else 0,
+                        if (parallel_run.*) |run| run.attempts.len else 0,
                     },
                 );
                 if (config.cancel_flag.load(.seq_cst)) {
@@ -13282,8 +13518,9 @@ fn processQueuedPromptLoop(
             const is_file_mutation = file_mutation_contract.isToolName(tool_call.name) and
                 (deps.tool_registry.lookup(tool_call.name) == null or
                     deps.tool_registry.lookup(tool_call.name).?.executor_kind != .host);
-            var prepared_file_mutation: ?tooling_tool_admission.PreparedFileMutationCall = null;
-            defer if (prepared_file_mutation) |*prepared| prepared.deinit(arena);
+            var tool_scope: ToolCallScope = .{ .arena = arena };
+            defer tool_scope.release();
+            const prepared_file_mutation = &tool_scope.prepared_file_mutation;
 
             const call_freshness: PreparedCallFreshness = if (is_file_mutation and
                 preparation_batch.preparations[tool_call_index] != null)
@@ -13313,7 +13550,7 @@ fn processQueuedPromptLoop(
                     null;
                 const freshness = fileMutationAdmissionFreshness(admission, maybe_prep);
                 switch (admission) {
-                    .prepared => |prepared| prepared_file_mutation = prepared,
+                    .prepared => |prepared| prepared_file_mutation.* = prepared,
                     .target_resolution_failure, .tool_failure, .not_file_mutation => {},
                 }
                 break :fresh freshness;
@@ -13379,11 +13616,11 @@ fn processQueuedPromptLoop(
                 );
                 continue;
             }
-            const external_file_action_identity = if (prepared_file_mutation) |prepared|
+            const external_file_action_identity = if (prepared_file_mutation.*) |prepared|
                 prepared.externalActionIdentity()
             else
                 null;
-            const live_authority_target = if (prepared_file_mutation) |prepared|
+            const live_authority_target = if (prepared_file_mutation.*) |prepared|
                 try arena.dupe(u8, prepared.targetPath())
             else
                 null;
@@ -13475,13 +13712,11 @@ fn processQueuedPromptLoop(
                 status_started = try runtime_tool_presentation.startToolVisibleLifecycle(deps, arena, turn_id, stream_ctx.provisional_statuses.presentation_group_id, tool_call, tool_display_target, advertised_dynamic_tool_names);
             }
 
-            var file_call_arena_state: std.heap.ArenaAllocator = undefined;
             if (is_file_mutation) {
-                file_call_arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+                tool_scope.file_call_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
             }
-            defer if (is_file_mutation) mem_utils.deinit_arena(file_call_arena_state);
-            const call_allocator = if (is_file_mutation)
-                file_call_arena_state.allocator()
+            const call_allocator = if (tool_scope.file_call_arena) |*a|
+                a.allocator()
             else
                 arena;
             var execution_call = if (is_file_mutation)
@@ -13540,7 +13775,7 @@ fn processQueuedPromptLoop(
             else if (effective_preserved_denial) |outcome|
                 outcome
             else
-                (if (prepared_file_mutation) |*prepared|
+                (if (prepared_file_mutation.*) |*prepared|
                     runtime_tool_admission.requestPreparedFileMutationPermissionTraced(
                         deps,
                         arena,
@@ -13962,8 +14197,8 @@ fn processQueuedPromptLoop(
                 }
             }
 
-            var one_time_execution_grants: std.ArrayList(PermissionGrant) = .empty;
-            defer mem_utils.deinitList(arena, &one_time_execution_grants);
+            tool_scope.one_time_execution_grants_live = true;
+            const one_time_execution_grants = &tool_scope.one_time_execution_grants;
             var execution_grants: []const PermissionGrant = if (live_authority) |resolved|
                 resolved.authority.grants
             else
@@ -13975,7 +14210,7 @@ fn processQueuedPromptLoop(
                 );
                 try runtime_tool_admission.appendOnceFileMutationExecutionGrants(
                     arena,
-                    &one_time_execution_grants,
+                    one_time_execution_grants,
                     execution_authority.file_mutation,
                     permission_outcome.human_approval.shell_epoch,
                 );
@@ -14041,7 +14276,7 @@ fn processQueuedPromptLoop(
                 };
             }
             const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .call_id = execution_call.id };
-            const execution_is_command = runtime_tool_presentation.activityKindForCall(arena, deps.tool_registry, tool_call) == .command;
+            const execution_is_command = runtime_tool_presentation.activityKindForCall(deps.tool_registry, tool_call) == .command;
             var execution_error: ?anyerror = null;
             var execution = deps.executeToolCall(.{
                 .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
@@ -14088,21 +14323,15 @@ fn processQueuedPromptLoop(
                 execution_error = err;
                 break :blk ToolExecutionResult{ .status = .failure, .model_output = try deps.format_tool_execution_error(deps.ctx, arena, tool_call.name, err) };
             };
-            var result_commit_pending = execution.result_commit != null;
-            defer if (result_commit_pending) {
-                execution.result_commit.?.cancel();
-            };
+            tool_scope.result_commit = execution.result_commit;
 
             if (execution.cancelled and config.cancel_flag.load(.seq_cst)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 if (execution.result_commit) |commit| {
                     try commit.commit();
-                    result_commit_pending = false;
+                    tool_scope.result_commit = null;
                 }
-                var replay_handed_off = execution.command_replay_capture == null;
-                defer if (!replay_handed_off) {
-                    execution.command_replay_capture.?.discard(arena);
-                };
+                tool_scope.command_replay_capture = execution.command_replay_capture;
                 const cancelled_command = if (execution_is_command and
                     (config.session_child_capability != null or
                         config.ephemeral_command_replay != null))
@@ -14188,10 +14417,10 @@ fn processQueuedPromptLoop(
                         &stop_state.terminal_materializing,
                     );
                 persist_error catch |err| {
-                    replay_handed_off = interrupted_persisted;
+                    if (interrupted_persisted) tool_scope.command_replay_capture = null;
                     return err;
                 };
-                replay_handed_off = true;
+                tool_scope.command_replay_capture = null;
                 finish_trace.finish("interrupted");
                 return;
             }
@@ -14283,10 +14512,7 @@ fn processQueuedPromptLoop(
             if (execution.diff_entry) |payload| {
                 try deps.push_diff_block(deps.ctx, payload);
             }
-            var replay_handed_off = execution.command_replay_capture == null;
-            defer if (!replay_handed_off) {
-                execution.command_replay_capture.?.discard(arena);
-            };
+            tool_scope.command_replay_capture = execution.command_replay_capture;
             var prepared = try runtime_execution_memory.prepareToolExecutionOutput(
                 arena,
                 config,
@@ -14316,7 +14542,7 @@ fn processQueuedPromptLoop(
                         capture.discard(arena);
                         execution.command_replay_capture = null;
                     }
-                    replay_handed_off = true;
+                    tool_scope.command_replay_capture = null;
                 },
                 else => return err,
             };
@@ -14339,7 +14565,7 @@ fn processQueuedPromptLoop(
                 execution.diff_entry,
                 advertised_dynamic_tool_names,
             );
-            if (status_started) replay_handed_off = true;
+            if (status_started) tool_scope.command_replay_capture = null;
             if (execution_is_command) {
                 try deps.push_command_output_complete(deps.ctx, execution_lifecycle_id);
             }
@@ -14368,9 +14594,9 @@ fn processQueuedPromptLoop(
                 );
                 if (execution.result_commit) |commit| {
                     try commit.commit();
-                    result_commit_pending = false;
+                    tool_scope.result_commit = null;
                 }
-                replay_handed_off = true;
+                tool_scope.command_replay_capture = null;
                 if (permission_outcome.feedback) |feedback| {
                     try appendPermissionFeedbackAfterToolResult(
                         deps,
@@ -14450,9 +14676,9 @@ fn processQueuedPromptLoop(
             );
             if (execution.result_commit) |commit| {
                 try commit.commit();
-                result_commit_pending = false;
+                tool_scope.result_commit = null;
             }
-            replay_handed_off = true;
+            tool_scope.command_replay_capture = null;
             if (execution.system_notice) |notice| {
                 try runtime_tool_batch.appendToolNotice(arena, &step_batch, notice);
             }
@@ -15016,6 +15242,29 @@ test "malformed duplicate unauthorized and path Vision calls settle no image ids
     try std.testing.expectEqual(@as(usize, 0), settled_ids.items.len);
 }
 
+test "Vision attempt ids keep the parsed request out of the turn arena" {
+    const padded = "{\"focus\":\"x\",\"paths\":[\"a.png\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    var settled_ids: std.ArrayList(usize) = .empty;
+    defer settled_ids.deinit(std.testing.allocator);
+
+    const refused = ToolCall{
+        .id = "vision-padded",
+        .name = "vision",
+        .arguments_json = padded,
+        .argument_integrity = .valid,
+        .provenance = .fx_local,
+    };
+    try std.testing.expect(!try appendAuthorizedVisionAttemptIds(
+        turn.allocator(),
+        &settled_ids,
+        refused,
+        &.{},
+    ));
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
 test "eb03: append_steering_guidance carries SteeringMessage.input_id onto ChatMessage" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -15126,6 +15375,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
         .arena = arena_state.allocator(),
         .job = job,
         .current_turn_messages = &.{},
+        .assistant_source = "",
         .route_model = "gateway/model",
         .requested_fast_mode = false,
         .fast_mode = false,
@@ -15364,4 +15614,222 @@ test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with targ
     try std.testing.expectEqual(@as(usize, 2), probe.seen_kinds.items.len);
     try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.command_cwd, probe.seen_kinds.items[0]);
     try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.none, probe.seen_kinds.items[1]);
+}
+
+test "a live-authority call whose arguments give no permission target is refused, not an error that ends the turn" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Probe = struct {
+        hooks: support.FakeAgentRuntimeDeps,
+        targets: std.ArrayList([]const u8) = .empty,
+
+        fn resolve(
+            raw: *anyopaque,
+            _: Allocator,
+            _: ToolCall,
+            _: []const u8,
+            target: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.targets.append(self.hooks.alloc, target);
+            return .{
+                .authority = .{
+                    .generation = 1,
+                    .root_id = "root",
+                    .tools = &.{"web_fetch"},
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .allow,
+            };
+        }
+    };
+
+    var probe = Probe{ .hooks = support.FakeAgentRuntimeDeps.init(alloc) };
+    defer probe.hooks.deinit();
+    defer probe.targets.deinit(alloc);
+    probe.hooks.resolve_permission_target = true;
+    var deps = probe.hooks.deps();
+    deps.tool_registry = .{ .tools = &.{builtin_tools.web_fetch} };
+    deps.live_tool_authority = .{ .context = &probe, .resolve_fn = Probe.resolve };
+
+    const padded = try resolveLiveToolAuthority(&deps, arena, .{
+        .id = "fetch-padded",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\" https://example.com/x \"}",
+    }, "/tmp/workspace", &.{}, null);
+    try std.testing.expect(padded == .resolved);
+    try std.testing.expectEqual(@as(usize, 1), probe.targets.items.len);
+    try std.testing.expectEqualStrings("domain:example.com", probe.targets.items[0]);
+
+    const unsupported = try resolveLiveToolAuthority(&deps, arena, .{
+        .id = "fetch-ftp",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\"ftp://example.com/x\"}",
+    }, "/tmp/workspace", &.{}, null);
+    try std.testing.expectEqualStrings(
+        "The tool arguments are not valid for this call.",
+        switch (unsupported) {
+            .tool_failure => |failure| failure.model,
+            .resolved => return error.TestExpectedToolFailure,
+        },
+    );
+    try std.testing.expectEqual(@as(usize, 1), probe.targets.items.len);
+}
+
+test "PromptInnerExitScope settles workspace capture, gates error trace on error, and frees arenas without leaks" {
+    const alloc = std.testing.allocator;
+    const CaptureStep = AgentRuntimeDeps.WorkspaceCaptureStep;
+    const State = struct {
+        settle_calls: usize = 0,
+        last_fresh: bool = true,
+        last_step: ?CaptureStep = null,
+
+        fn onCapture(ctx: *anyopaque, fresh: bool, step: CaptureStep) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.settle_calls += 1;
+            self.last_fresh = fresh;
+            self.last_step = step;
+        }
+    };
+
+    {
+        var state: State = .{};
+        var deps: AgentRuntimeDeps = undefined;
+        deps.ctx = @ptrCast(&state);
+        deps.start_workspace_capture = State.onCapture;
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        var overlay_state = std.heap.ArenaAllocator.init(alloc);
+        _ = try arena_state.allocator().dupe(u8, "turn-payload");
+        _ = try overlay_state.allocator().dupe(u8, "overlay-payload");
+        var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = 7, .subagent_id = 0 } };
+
+        var scope: PromptInnerExitScope = .{
+            .deps = &deps,
+            .cancel_flag = &cancel_flag,
+            .arena_state = &arena_state,
+            .finish_trace = &finish_trace,
+            .trace_error_armed = true,
+            .overlay_arena = &overlay_state,
+            .settle_workspace_capture = true,
+        };
+        scope.release();
+
+        try std.testing.expectEqual(@as(usize, 1), state.settle_calls);
+        try std.testing.expect(!state.last_fresh);
+        try std.testing.expectEqual(CaptureStep.settle, state.last_step.?);
+        try std.testing.expect(!finish_trace.emitted);
+    }
+
+    {
+        var state: State = .{};
+        var deps: AgentRuntimeDeps = undefined;
+        deps.ctx = @ptrCast(&state);
+        deps.start_workspace_capture = State.onCapture;
+        var cancel_flag = std.atomic.Value(bool).init(true);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        _ = try arena_state.allocator().dupe(u8, "error-payload");
+        var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = 8, .subagent_id = 0 } };
+
+        var scope: PromptInnerExitScope = .{
+            .deps = &deps,
+            .cancel_flag = &cancel_flag,
+            .arena_state = &arena_state,
+            .finish_trace = &finish_trace,
+            .trace_error_armed = true,
+            .settle_workspace_capture = false,
+            .on_error = true,
+        };
+        scope.release();
+
+        try std.testing.expectEqual(@as(usize, 0), state.settle_calls);
+        try std.testing.expect(finish_trace.emitted);
+    }
+}
+
+test "ParallelBatchScope and ToolCallScope release resources in reverse order and survive OOM sweeps" {
+    const CommitLog = struct {
+        cancel_calls: usize = 0,
+        last_identity: u64 = 0,
+
+        fn cancelCommit(ctx: *anyopaque, identity: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.cancel_calls += 1;
+            self.last_identity = identity;
+        }
+
+        fn commitNoop(_: *anyopaque, _: u64) anyerror!void {}
+    };
+
+    {
+        var log: CommitLog = .{};
+        var scope: ToolCallScope = .{ .arena = std.testing.allocator };
+        scope.file_call_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        _ = try scope.file_call_arena.?.allocator().dupe(u8, "mutation");
+        scope.one_time_execution_grants_live = true;
+        try scope.one_time_execution_grants.append(std.testing.allocator, .{
+            .tool_name = @constCast("write_file"),
+            .target_path = @constCast("/tmp/a"),
+            .shell_epoch = 0,
+        });
+        scope.result_commit = .{
+            .context = @ptrCast(&log),
+            .identity = 42,
+            .commit_fn = CommitLog.commitNoop,
+            .cancel_fn = CommitLog.cancelCommit,
+        };
+        scope.release();
+        try std.testing.expectEqual(@as(usize, 1), log.cancel_calls);
+        try std.testing.expectEqual(@as(u64, 42), log.last_identity);
+    }
+
+    {
+        var log: CommitLog = .{};
+        var scope: ToolCallScope = .{ .arena = std.testing.allocator };
+        scope.result_commit = .{
+            .context = @ptrCast(&log),
+            .identity = 99,
+            .commit_fn = CommitLog.commitNoop,
+            .cancel_fn = CommitLog.cancelCommit,
+        };
+        scope.result_commit = null;
+        scope.release();
+        try std.testing.expectEqual(@as(usize, 0), log.cancel_calls);
+    }
+
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            var pscope: ParallelBatchScope = .{ .arena = alloc };
+            defer pscope.release();
+            pscope.executable_calls_live = true;
+            try pscope.executable_calls.append(alloc, .{
+                .id = "c1",
+                .name = "read_file",
+                .arguments_json = "{}",
+            });
+            pscope.executable_classification_complete_live = true;
+            try pscope.executable_classification_complete.append(alloc, true);
+
+            var tscope: ToolCallScope = .{ .arena = alloc };
+            defer tscope.release();
+            tscope.file_call_arena = std.heap.ArenaAllocator.init(alloc);
+            _ = try tscope.file_call_arena.?.allocator().dupe(u8, "staged-write");
+            tscope.one_time_execution_grants_live = true;
+            try tscope.one_time_execution_grants.append(alloc, .{
+                .tool_name = @constCast("edit_file"),
+                .target_path = @constCast("/tmp/b"),
+                .shell_epoch = 0,
+            });
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }

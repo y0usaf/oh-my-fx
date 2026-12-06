@@ -33,7 +33,18 @@ export function sessionDir(home: string, id: string): string {
 export function savedText(home: string, id: string): string {
   const dir = sessionDir(home, id);
   const blobs = join(dir, "blobs");
-  return [readFileSync(join(dir, "log.jsonl"), "utf8"), ...readdirSync(blobs).map((name) => readFileSync(join(blobs, name), "utf8"))].join("\n");
+  const log = readFileSync(join(dir, "log.jsonl"), "utf8");
+  const blobTexts = readdirSync(blobs).flatMap((name) => unlessGone(() => [readFileSync(join(blobs, name), "utf8")], []));
+  return [log, ...blobTexts].join("\n");
+}
+
+export function unlessGone<T>(read: () => T, gone: T): T {
+  try {
+    return read();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return gone;
+    throw err;
+  }
 }
 
 export type LogLine = { seq: number; kind: string; role?: string; type?: string; reason?: string; key?: string };
@@ -42,16 +53,20 @@ export function parseCompleteJsonlLines<T = LogLine>(text: string): T[] {
   return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter((line) => line.trim().length > 0).map((line) => JSON.parse(line));
 }
 
-export function parseEndedJsonlLines<T = LogLine>(text: string): T[] {
+export function endedJsonlLineTexts(text: string): string[] {
   if (text.length > 0 && !text.endsWith("\n")) {
     const tail = text.slice(text.lastIndexOf("\n") + 1);
     throw new Error(`torn last line in a log fx ended: ${JSON.stringify(tail.slice(0, 80))}`);
   }
-  const lines = text.split("\n");
-  for (let index = 0; index < lines.length - 1; index++) {
-    if (lines[index]!.trim().length === 0) throw new Error(`blank line in a log fx ended: line ${index + 1}`);
-  }
-  return parseCompleteJsonlLines<T>(text);
+  const lines = text.split("\n").slice(0, -1);
+  lines.forEach((line, index) => {
+    if (line.trim().length === 0) throw new Error(`blank line in a log fx ended: line ${index + 1}`);
+  });
+  return lines;
+}
+
+export function parseEndedJsonlLines<T = LogLine>(text: string): T[] {
+  return endedJsonlLineTexts(text).map((line) => JSON.parse(line));
 }
 
 export function firstCompleteJsonlLine<T = LogLine>(text: string): T | null {
@@ -64,6 +79,12 @@ function readLog(home: string, id: string): LogLine[] {
 
 export function logLines(home: string, id: string): LogLine[] {
   const lines = readLog(home, id);
+  expect(lines.filter((line) => line.type === "superseded")).toEqual([]);
+  return lines;
+}
+
+export function endedLogLines(home: string, id: string): LogLine[] {
+  const lines = parseEndedJsonlLines<LogLine>(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"));
   expect(lines.filter((line) => line.type === "superseded")).toEqual([]);
   return lines;
 }
@@ -87,7 +108,7 @@ function crc32c(bytes: Uint8Array): number {
 export function rewriteLogLines(home: string, id: string, edit: (head: string) => string) {
   const path = join(sessionDir(home, id), "log.jsonl");
   const marker = ',"crc":"';
-  const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
+  const lines = endedJsonlLineTexts(readFileSync(path, "utf8"));
   const sealed = lines.map((text) => {
     const before = text.slice(0, text.lastIndexOf(marker));
     const head = edit(before);

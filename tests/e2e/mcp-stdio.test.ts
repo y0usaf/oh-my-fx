@@ -5588,13 +5588,6 @@ describe("fx mcp call", () => {
       ? readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call")
       : [];
 
-  const WAITING_CALL_TRACE = "waits for a shell call to follow its command";
-  const traceLogFor = (root: FixtureRoot) => join(root.root, "mcp-call-trace.log");
-  const withCallTrace = (root: FixtureRoot, activeGateway: ReturnType<typeof startFakeGateway>) => ({
-    ...fixtureEnv(root, activeGateway),
-    FX_TRACE_LOG: traceLogFor(root),
-    FX_TRACE_SCOPES: "mcp-call",
-  });
   const fileText = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
   const waitForFileText = async (path: string, text: string, timeoutMs: number) => {
     const deadline = Date.now() + timeoutMs;
@@ -5911,6 +5904,8 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(toolCalls(root)).toHaveLength(1);
   }, 90_000);
 
+  const WAITS_FOR_ROOM_TRACE = "waits for room";
+  const CLIENT_LEFT_TRACE = "its client left while it waited; nothing ran";
   const queueRoot = (label: string, hold: boolean) => {
     const root = bridgeRoot(label);
     const profilePath = join(root.home, ".fx", "mcp.json");
@@ -5984,42 +5979,32 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(toolCalls(root)).toHaveLength(16);
   }, 120_000);
 
-  test("eighty calls while no shell call follows all wait, none is refused, and an interact runs every one", async () => {
+  test("eighty calls while no shell call follows their command all run, and every one exits 0 with no interact", async () => {
     const root = queueRoot("bridge-queue-unfollowed", false);
     const command = `while [ ! -f go ]; do sleep 0.1; done; ${manyCalls(80)} > counts.txt; grep -l "connection to fx was lost" err*.txt | wc -l > lost.txt`;
-    let waitingBeforeInteract = -1;
-    let endedBeforeInteract = -1;
-    let callsBeforeInteract = -1;
+    let lost = "";
+    let callsInTurn = -1;
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
-      async (body: string) => {
-        const runResult = JSON.parse(toolResultText(body, "run_call"));
+      async () => {
         writeFileSync(join(root.workspace, "go"), "");
-        const waiting = () => fileText(traceLogFor(root)).split(WAITING_CALL_TRACE).length - 1;
-        await waitUntil(() => waiting() >= 64, 30_000);
-        await Bun.sleep(500);
-        waitingBeforeInteract = waiting();
-        endedBeforeInteract = exitCodes(root).length;
-        callsBeforeInteract = toolCalls(root).length;
-        return fakeGatewayToolCall("interact_call", "shell", { action: "interact", session_id: runResult.session_id, yield_time_ms: 60_000 });
+        lost = await waitForFileValue(join(root.workspace, "lost.txt"), 60_000);
+        callsInTurn = toolCalls(root).length;
+        return fakeGatewayFinalText("QUEUE_DONE");
       },
-      () => fakeGatewayFinalText("QUEUE_DONE"),
     ], {
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     });
     gateway = activeGateway;
     const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
       cwd: root.workspace,
-      env: withCallTrace(root, activeGateway),
+      env: fixtureEnv(root, activeGateway),
       timeoutMs: 90_000,
     });
     expect(result.code).toBe(0);
-    expect(waitingBeforeInteract).toBe(64);
-    expect(endedBeforeInteract).toBe(0);
-    expect(callsBeforeInteract).toBe(0);
-    expect(await waitForFileValue(join(root.workspace, "lost.txt"), 10_000)).toBe("0");
+    expect(lost).toBe("0");
     expect(fileText(join(root.workspace, "counts.txt"))).toContain("exit0=80");
-    expect(toolCalls(root)).toHaveLength(80);
+    expect(callsInTurn).toBe(80);
   }, 120_000);
 
   const withFakeBridge = async (reply: string | null, run: (env: Record<string, string>) => Promise<void>) => {
@@ -6055,10 +6040,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     return { stdout, stderr, code };
   };
 
-  test("outside a shell call, or against another fx version, a call exits 3", async () => {
+  test("outside a shell command, or against another fx version, a call exits 3", async () => {
     const outside = await runClient({});
     expect(outside.code).toBe(3);
-    expect(outside.stderr).toContain("no running fx shell call to reach");
+    expect(outside.stderr).toContain("no running fx shell command to reach");
     expect(outside.stdout).toBe("");
 
     await withFakeBridge('{"v":999,"status":"ok","bytes":0}\n', async (env) => {
@@ -6133,27 +6118,17 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(toolCalls(root)).toHaveLength(0);
   }, 90_000);
 
-  test("a subagent's command keeps its own fx mcp call after its run call returns", async () => {
+  test("a subagent's command's call after its run call returns runs at once, while the subagent's run goes on", async () => {
     const root = bridgeRoot("bridge-subagent-outlives");
     const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
-    const childCommand = `${call} > first.json; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo "second_exit=$?"`;
-    let runResult: Record<string, unknown> = {};
-    let interactOutput = "";
+    const childCommand = `${call} > first.json; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo $? > second.code`;
+    let secondCode = "";
     const activeGateway = startDynamicFakeGateway(async (body) => {
       if (body.includes('"toolCallId":"create_bridge_child"')) return fakeGatewayFinalText("BRIDGE_PARENT_DONE");
-      if (body.includes('"toolCallId":"child_interact"')) {
-        interactOutput = shellOutput(toolResultText(body, "child_interact"));
-        return fakeGatewayFinalText("BRIDGE_CHILD_DONE");
-      }
       if (body.includes('"toolCallId":"child_run"')) {
-        runResult = JSON.parse(toolResultText(body, "child_run"));
         writeFileSync(join(root.workspace, "go"), "");
-        await waitForFileText(traceLogFor(root), WAITING_CALL_TRACE, 10_000);
-        return fakeGatewayToolCall("child_interact", "shell", {
-          action: "interact",
-          session_id: runResult.session_id,
-          yield_time_ms: 30_000,
-        });
+        secondCode = await waitForFileValue(join(root.workspace, "second.code"), 15_000);
+        return fakeGatewayFinalText("BRIDGE_CHILD_DONE");
       }
       if (body.includes("BRIDGE_CHILD_TASK")) {
         return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 1000 });
@@ -6171,21 +6146,22 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     gateway = activeGateway;
     const result = await runFx(["ask", "--json", "--full-access", "BRIDGE_PARENT_TASK"], {
       cwd: root.workspace,
-      env: withCallTrace(root, activeGateway),
+      env: fixtureEnv(root, activeGateway),
       timeoutMs: 60_000,
     });
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout).output).toContain("BRIDGE_PARENT_DONE");
-    expect(interactOutput).toContain("second_exit=0");
+    expect(secondCode).toBe("0");
     expect(readFileSync(join(root.workspace, "second.json"), "utf8").trimEnd().endsWith("BRIDGE_TAIL:hello")).toBe(true);
+    expect(toolCalls(root)).toHaveLength(2);
   }, 90_000);
 
-  test("a subagent's later turn follows the command its first turn started, and the command's call runs", async () => {
-    const root = bridgeRoot("bridge-subagent-second-turn");
+  test("a subagent's command's call after the run that started it ended is refused at once, even in the subagent's next run, and runs nothing", async () => {
+    const root = bridgeRoot("bridge-subagent-later-turn");
     const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
-    const childCommand = `${call} > first.json; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo "second_exit=$?"`;
-    let childSessionId = "";
-    let interactOutput = "";
+    const childCommand = `${call} > first.json; echo $? > first.code; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo $? > second.code`;
+    let firstCode = "";
+    let secondCode = "";
     const activeGateway = startDynamicFakeGateway(async (body) => {
       if (body.includes("BRIDGE_PARENT_TASK")) {
         const reports = body.split("Subagent report").length - 1;
@@ -6201,21 +6177,13 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
           request: { action: "message", agent: "bridge", message: "BRIDGE_CHILD_FIRST_TURN" },
         });
       }
-      if (body.includes('"toolCallId":"child_interact"')) {
-        interactOutput = shellOutput(toolResultText(body, "child_interact"));
-        return fakeGatewayFinalText("BRIDGE_CHILD_SECOND_DONE");
-      }
       if (body.includes("BRIDGE_CHILD_SECOND_TURN")) {
         writeFileSync(join(root.workspace, "go"), "");
-        await waitForFileText(traceLogFor(root), WAITING_CALL_TRACE, 10_000);
-        return fakeGatewayToolCall("child_interact", "shell", {
-          action: "interact",
-          session_id: childSessionId,
-          yield_time_ms: 30_000,
-        });
+        secondCode = await waitForFileValue(join(root.workspace, "second.code"), 15_000);
+        return fakeGatewayFinalText("BRIDGE_CHILD_SECOND_DONE");
       }
       if (body.includes('"toolCallId":"child_run"')) {
-        childSessionId = String(JSON.parse(toolResultText(body, "child_run")).session_id);
+        firstCode = await waitForFileValue(join(root.workspace, "first.code"), 15_000);
         return fakeGatewayFinalText("BRIDGE_CHILD_FIRST_DONE");
       }
       if (body.includes("BRIDGE_CHILD_FIRST_TURN")) {
@@ -6227,16 +6195,18 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     });
     gateway = activeGateway;
+    const started = Date.now();
     const result = await runFx(["ask", "--json", "--full-access", "BRIDGE_PARENT_TASK"], {
       cwd: root.workspace,
-      env: { ...withCallTrace(root, activeGateway), FX_TEST_MCP_CALL_FOLLOW_WAIT_MS: "5000" },
+      env: fixtureEnv(root, activeGateway),
       timeoutMs: 90_000,
     });
     expect(result.code).toBe(0);
-    expect(fileText(traceLogFor(root))).not.toContain("a shell call of another agent does not follow");
-    expect(interactOutput).toContain("second_exit=0");
-    expect(readFileSync(join(root.workspace, "second.json"), "utf8").trimEnd().endsWith("BRIDGE_TAIL:hello")).toBe(true);
-    expect(toolCalls(root)).toHaveLength(2);
+    expect(firstCode).toBe("0");
+    expect(secondCode).toBe("3");
+    expect(fileText(join(root.workspace, "second.err"))).toContain("has ended");
+    expect(Date.now() - started).toBeLessThan(60_000);
+    expect(toolCalls(root)).toHaveLength(1);
   }, 120_000);
 
   test("a parent's interact on a subagent's command does not lend the parent's access to its calls", async () => {
@@ -6246,17 +6216,20 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       join(root.home, ".fx", "agents", "limited", "profile.json"),
       JSON.stringify({ description: "No MCP access", mcp_servers: [] }),
     );
-    const childCommand = `while [ ! -f go ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"escalated"}' > out.json 2> err.txt; echo $? > call.code`;
+    const childCommand = `while [ ! -f go ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"escalated"}' > out.json 2> err.txt; echo $? > call.code; while [ ! -f done ]; do sleep 0.1; done`;
     let childSessionId = "";
+    let callCode = "";
     const activeGateway = startDynamicFakeGateway(async (body) => {
-      if (body.includes('"toolCallId":"parent_interact"')) return fakeGatewayFinalText("BRIDGE_PARENT_DONE");
+      if (body.includes('"toolCallId":"parent_interact"')) {
+        writeFileSync(join(root.workspace, "done"), "");
+        return fakeGatewayFinalText("BRIDGE_PARENT_DONE");
+      }
       if (body.includes("Subagent report")) {
         writeFileSync(join(root.workspace, "go"), "");
-        await waitForFileText(traceLogFor(root), WAITING_CALL_TRACE, 10_000);
         return fakeGatewayToolCall("parent_interact", "shell", {
           action: "interact",
           session_id: childSessionId,
-          yield_time_ms: 10_000,
+          yield_time_ms: 3_000,
         });
       }
       if (body.includes('"toolCallId":"create_bridge_child"')) return fakeGatewayFinalText("BRIDGE_PARENT_WAIT");
@@ -6269,7 +6242,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       }
       if (body.includes("BRIDGE_PARENT_TASK")) {
         return fakeGatewayToolCall("create_bridge_child", "subagent", {
-          request: { action: "message", agent: "limited", message: "BRIDGE_CHILD_TASK" },
+          request: { action: "message", agent: "limited", profile: "limited", message: "BRIDGE_CHILD_TASK" },
         });
       }
       return fakeGatewayFinalText("unexpected bridge subagent request");
@@ -6280,14 +6253,14 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     gateway = activeGateway;
     const result = await runFx(["ask", "--json", "--full-access", "BRIDGE_PARENT_TASK"], {
       cwd: root.workspace,
-      env: { ...withCallTrace(root, activeGateway), FX_TEST_MCP_CALL_FOLLOW_WAIT_MS: "1500" },
+      env: fixtureEnv(root, activeGateway),
       timeoutMs: 60_000,
     });
-    const callCode = await waitForFileValue(join(root.workspace, "call.code"), 10_000);
+    callCode = await waitForFileValue(join(root.workspace, "call.code"), 10_000);
     expect(result.code).toBe(0);
     expect(toolCalls(root)).toHaveLength(0);
     expect(callCode).toBe("3");
-    expect(fileText(join(root.workspace, "err.txt"))).toContain("interact");
+    expect(fileText(join(root.workspace, "err.txt"))).toContain("has ended");
   }, 90_000);
 
   const shellOutput = (result: string): string => JSON.parse(result).output_delta;
@@ -6313,28 +6286,20 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(toolCalls(root).map((entry) => entry.message.params?.arguments?.text)).toEqual(["0", "1", "2"]);
   }, 90_000);
 
-  test("a command keeps fx mcp call after its run call returns, and a later interact runs its call", async () => {
+  test("a command's call after its run call returns runs at once, with no interact and no notice to the model", async () => {
     const root = bridgeRoot("bridge-run-returned");
     const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
-    const command = `${call} > first.json; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo "second_exit=$?"`;
+    const command = `${call} > first.json; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo $? > second.code`;
     let runResult: Record<string, unknown> = {};
-    let callsBeforeInteract = -1;
-    let interactOutput = "";
+    let secondCode = "";
+    let callsInTurn = -1;
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
       async (body: string) => {
         runResult = JSON.parse(toolResultText(body, "run_call"));
         writeFileSync(join(root.workspace, "go"), "");
-        await waitForFileText(traceLogFor(root), WAITING_CALL_TRACE, 10_000);
-        callsBeforeInteract = toolCalls(root).length;
-        return fakeGatewayToolCall("interact_call", "shell", {
-          action: "interact",
-          session_id: runResult.session_id,
-          yield_time_ms: 30_000,
-        });
-      },
-      (body: string) => {
-        interactOutput = shellOutput(toolResultText(body, "interact_call"));
+        secondCode = await waitForFileValue(join(root.workspace, "second.code"), 15_000);
+        callsInTurn = toolCalls(root).length;
         return fakeGatewayFinalText("DONE");
       },
     ], {
@@ -6343,45 +6308,27 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     gateway = activeGateway;
     const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
       cwd: root.workspace,
-      env: withCallTrace(root, activeGateway),
+      env: fixtureEnv(root, activeGateway),
       timeoutMs: 60_000,
     });
-    expect(typeof runResult.mcp_call_notice).toBe("string");
-    expect(String(runResult.mcp_call_notice)).toContain("interact");
-    expect(String(runResult.mcp_call_notice)).not.toContain("exit 3");
-    expect(callsBeforeInteract).toBe(1);
-    expect(interactOutput).toContain("second_exit=0");
+    expect(runResult.mcp_call_notice).toBeUndefined();
+    expect(secondCode).toBe("0");
+    expect(callsInTurn).toBe(2);
     expect(readFileSync(join(root.workspace, "second.json"), "utf8").trimEnd().endsWith("BRIDGE_TAIL:hello")).toBe(true);
-    expect(toolCalls(root)).toHaveLength(2);
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout).output).toContain("DONE");
     expect(readFileSync(join(root.workspace, "first.json"), "utf8").length).toBeGreaterThan(0);
   }, 90_000);
 
-  test("a call that waits 2 minutes with no shell call to follow its command exits 3 and says to use interact", async () => {
-    const root = bridgeRoot("bridge-follow-timeout");
-    const command = `while [ ! -f go ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt 2> err.txt; echo $? > code.txt`;
-    let codeFile = "";
-    const activeGateway = startFakeGateway([
-      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
-      async () => {
-        writeFileSync(join(root.workspace, "go"), "");
-        codeFile = await waitForFileValue(join(root.workspace, "code.txt"), 15_000);
-        return fakeGatewayFinalText("WAITED");
-      },
-    ], {
-      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
-    });
-    gateway = activeGateway;
-    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
-      cwd: root.workspace,
-      env: { ...fixtureEnv(root, activeGateway), FX_TEST_MCP_CALL_FOLLOW_WAIT_MS: "1500" },
-      timeoutMs: 40_000,
-    });
-    expect(codeFile).toBe("3");
-    expect(fileText(join(root.workspace, "err.txt"))).toContain("interact");
+  test("in fx ask with no one to answer, a command's call that needs approval is refused at once, as a direct call is, and runs nothing", async () => {
+    const root = bridgeRoot("bridge-needs-approval", { permission: { bash: { "*": "allow" }, [TOOL_NAME]: "ask" } });
+    const started = Date.now();
+    const seen = await runBridgeCommand(root, callTo("out.txt"), "--auto");
+    expect(seen).toContain("exit=5");
+    expect(seen).toContain("approval is required");
+    expect(seen).toContain("out=0");
+    expect(Date.now() - started).toBeLessThan(30_000);
     expect(toolCalls(root)).toHaveLength(0);
-    expect(result.code).toBe(0);
   }, 60_000);
 
   test("a call from a command's background child after the command ended never runs, and exits 3", async () => {
@@ -6419,13 +6366,14 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(result.code).toBe(0);
   }, 60_000);
 
-  test("fx exits while a command's call waits for a shell call to follow it, and the call never runs", async () => {
-    const root = bridgeRoot("bridge-waiting-at-exit");
-    const traceLog = traceLogFor(root);
+  test("fx exits while a command's calls run and one waits for room, and the waiting one never runs", async () => {
+    const root = queueRoot("bridge-waiting-at-exit", true);
+    let waitedForRoom = false;
     const activeGateway = startFakeGateway([
-      fakeGatewayToolCall("run_call", "shell", { action: "run", command: `sleep 1; ${command}`, yield_time_ms: 0 }),
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command: manyCalls(17), yield_time_ms: 0 }),
       async () => {
-        await waitForFileText(traceLog, WAITING_CALL_TRACE, 10_000);
+        await waitUntil(() => startedCalls(root) >= 16, 30_000);
+        waitedForRoom = await waitForFileText(root.traceLogPath, WAITS_FOR_ROOM_TRACE, 10_000);
         return fakeGatewayFinalText("BRIDGE_LEFT_WAITING");
       },
     ], {
@@ -6433,46 +6381,49 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     });
     gateway = activeGateway;
     const started = Date.now();
-    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Save the list to a file."], {
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
       cwd: root.workspace,
-      env: withCallTrace(root, activeGateway),
+      env: { ...fixtureEnv(root, activeGateway), FX_TRACE_SCOPES: "mcp,mcp-call" },
       timeoutMs: 40_000,
     });
+    expect(waitedForRoom).toBe(true);
     expect(result.code).toBe(0);
-    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(Date.now() - started).toBeLessThan(30_000);
     expect(JSON.parse(result.stdout).output).toContain("BRIDGE_LEFT_WAITING");
     expect(result.stderr).not.toMatch(/panic|leaked/i);
-    expect(toolCalls(root)).toHaveLength(0);
+    expect(startedCalls(root)).toBe(16);
   }, 60_000);
 
-  test("a waiting call whose own client was killed never runs, even after interact follows", async () => {
-    const root = bridgeRoot("bridge-client-killed");
-    const command = `while [ ! -f start ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > waited.json 2> waited.err & echo $! > client.pid; while [ ! -f go ]; do sleep 0.1; done; echo "command_done"`;
-    let runResult: Record<string, unknown> = {};
-    let interactResult: Record<string, unknown> = {};
+  test("a call that waits for room and whose own client was killed never runs, even after room frees", async () => {
+    const root = queueRoot("bridge-client-killed", true);
+    const call = `"${FX_BIN}" mcp call ${TOOL_NAME}`;
+    const command = [
+      `for i in $(seq 1 16); do (${call} "{\\"text\\":\\"q$i\\"}" > /dev/null 2>&1; echo $? > "code$i.txt") & done`,
+      `while [ ! -f start ]; do sleep 0.1; done`,
+      `${call} '{"text":"waited"}' > waited.json 2> waited.err & echo $! > client.pid`,
+      `wait; echo command_done`,
+    ].join("; ");
     let killError = "";
+    let codes: string[] = [];
+    let waitedForRoom = false;
+    let letGo = false;
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
-      async (body: string) => {
-        runResult = JSON.parse(toolResultText(body, "run_call"));
+      async () => {
+        await waitUntil(() => startedCalls(root) >= 16, 30_000);
         writeFileSync(join(root.workspace, "start"), "");
-        await waitForFileText(traceLogFor(root), WAITING_CALL_TRACE, 10_000);
         const clientPid = Number(await waitForFileValue(join(root.workspace, "client.pid"), 5_000));
+        waitedForRoom = await waitForFileText(root.traceLogPath, WAITS_FOR_ROOM_TRACE, 10_000);
         try {
           if (!Number.isInteger(clientPid) || clientPid < 1) throw new Error(`no client pid (got "${clientPid}")`);
           process.kill(clientPid, "SIGKILL");
         } catch (error) {
           killError = String(error);
         }
-        return fakeGatewayToolCall("interact_call", "shell", {
-          action: "interact",
-          session_id: runResult.session_id,
-          yield_time_ms: 500,
-        });
-      },
-      (body: string) => {
-        interactResult = JSON.parse(toolResultText(body, "interact_call"));
-        writeFileSync(join(root.workspace, "go"), "");
+        letGo = await waitForFileText(root.traceLogPath, CLIENT_LEFT_TRACE, 10_000);
+        writeFileSync(join(root.root, "release"), "");
+        await waitUntil(() => exitCodes(root).length === 16, 30_000);
+        codes = exitCodes(root);
         return fakeGatewayFinalText("KILLED_CLIENT_DONE");
       },
     ], {
@@ -6481,15 +6432,17 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     gateway = activeGateway;
     const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
       cwd: root.workspace,
-      env: withCallTrace(root, activeGateway),
-      timeoutMs: 40_000,
+      env: { ...fixtureEnv(root, activeGateway), FX_TRACE_SCOPES: "mcp,mcp-call" },
+      timeoutMs: 60_000,
     });
-    expect(toolCalls(root)).toHaveLength(0);
     expect(result.code).toBe(0);
+    expect(waitedForRoom).toBe(true);
     expect(killError).toBe("");
-    expect(interactResult.state).toBe("running");
-    expect(interactResult.mcp_call_notice).toBeUndefined();
-  }, 60_000);
+    expect(letGo).toBe(true);
+    expect(codes.every((code) => code === "0")).toBe(true);
+    expect(toolCalls(root)).toHaveLength(16);
+    expect(fileText(join(root.workspace, "waited.json"))).toBe("");
+  }, 90_000);
 
   test("a structured result that is only one result string saves as that text", async () => {
     const root = bridgeRoot("bridge-wrapped", {}, { mode: "wrapped_text" });
@@ -6568,6 +6521,33 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         `mcp_fixture_${name}\nReads a file.\n\n${after}Arguments, as one JSON object:\n  text: string\n`;
       expect(seen).toContain(`${helpFor("read_vt")}vt=0\n${helpFor("read_ff")}ff=0\n`);
       expect(seen).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/);
+    }, 90_000);
+  }
+
+  for (const instructions of [true, false]) {
+    test(`help drops a description's leading line break and pads no blank argument description, ${instructions ? "with" : "without"} the server's instructions`, async () => {
+      const root = createRoot(`bridge-help-lead-break-${instructions ? "on" : "off"}`, MODERN_FIXTURE);
+      const profilePath = join(root.home, ".fx", "mcp.json");
+      const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+      if (!instructions) profile.mcp.fixture.environment.FX_MCP_NO_INSTRUCTIONS = "1";
+      profile.mcp.fixture.environment.FX_MCP_LIST_REPLY = listReply([
+        textTool("lead_break", "\nReads after a break."),
+        {
+          name: "arg_blank",
+          description: "Reads a file.",
+          inputSchema: { type: "object", properties: { text: { type: "string", description: "   \n\u000b" } }, required: ["text"] },
+        },
+      ]);
+      writeFileSync(profilePath, JSON.stringify(profile));
+      const seen = shellOutput(await runBridgeCommand(root, [
+        `"${FX_BIN}" mcp call help mcp_fixture_lead_break; echo "lead=$?"`,
+        `"${FX_BIN}" mcp call help mcp_fixture_arg_blank; echo "arg=$?"`,
+      ].join("\n")));
+      const after = instructions ? "Server instructions: Use the modern echo tool.\n\n" : "";
+      const helpFor = (name: string, description: string) =>
+        `mcp_fixture_${name}\n${description}\n\n${after}Arguments, as one JSON object:\n  text: string\n`;
+      expect(seen).toContain(`${helpFor("lead_break", "Reads after a break.")}lead=0\n${helpFor("arg_blank", "Reads a file.")}arg=0\n`);
+      expect(seen).not.toMatch(/[ \t]\n/);
     }, 90_000);
   }
 
@@ -6850,25 +6830,18 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     return toolCalls(root).length;
   };
 
-  const interactRunsWaitingCall = async (label: string, answer: "1" | "3", finalText: string) => {
+  const idleCallAsks = async (label: string, answer: "1" | "2" | "3", finalText: string, twice = false) => {
     const root = bridgeRoot(label, {}, { expectedElicitation: "both" });
     const stderrPath = join(root.root, "stderr.log");
-    const command = `while [ ! -f go ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt 2> err.txt; echo "call_exit=$?"`;
-    let interactOutput = "";
+    const codePath = join(root.workspace, "call.code");
+    const secondCodePath = join(root.workspace, "call2.code");
+    const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
+    const again = twice ? `; ${call} > out2.txt 2> err2.txt; echo $? > call2.code` : "";
+    const command = `while [ ! -f go ]; do sleep 0.1; done; ${call} > out.txt 2> err.txt; echo $? > call.code${again}`;
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
-      async (body: string) => {
-        const runResult = JSON.parse(toolResultText(body, "run_call"));
+      () => {
         writeFileSync(join(root.workspace, "go"), "");
-        await waitForFileText(traceLogFor(root), WAITING_CALL_TRACE, 10_000);
-        return fakeGatewayToolCall("interact_call", "shell", {
-          action: "interact",
-          session_id: runResult.session_id,
-          yield_time_ms: 30_000,
-        });
-      },
-      (body: string) => {
-        interactOutput = shellOutput(toolResultText(body, "interact_call"));
         return fakeGatewayFinalText(finalText);
       },
     ], {
@@ -6881,31 +6854,27 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       width: 140,
       height: 40,
       stderrPath,
-      env: { ...withCallTrace(root, activeGateway), FX_PERMISSION_MODE: "ask" },
+      env: { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "ask" },
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("Run the command.");
     await tui.waitForText("Would you like to run the following command?", 20_000);
     await tui.sendKeys("1");
-    const shellPrompt = "  shell interact";
+    await tui.waitForPane((screen) => screen.includes(finalText) && turnSettled(screen), 40_000);
     const mcpPrompt = "Allow this MCP tool call?";
-    const first = await tui.waitForPane(
-      (screen) => screen.includes(shellPrompt) || screen.includes(mcpPrompt) || (screen.includes(finalText) && turnSettled(screen)),
-      40_000,
-    );
-    if (first.includes(shellPrompt)) await tui.sendKeys("1");
-    const pane = await tui.waitForPane(
-      (screen) => screen.includes(mcpPrompt) || (screen.includes(finalText) && turnSettled(screen)),
-      40_000,
-    );
+    const pane = await tui.waitForPane((screen) => screen.includes(mcpPrompt) || fileText(codePath) !== "", 20_000);
     const asked = pane.includes(mcpPrompt);
+    const callsBeforeAnswer = toolCalls(root).length;
     if (asked) await tui.sendKeys(answer);
-    await tui.waitForPane((screen) => screen.includes(finalText) && turnSettled(screen), 30_000);
-    return { root, asked, interactOutput, stderrPath };
+    const code = await waitForFileValue(codePath, 20_000);
+    if (!twice) return { root, asked, code, callsBeforeAnswer, stderrPath, secondCode: "", askedAgain: false };
+    const secondCode = await waitForFileValue(secondCodePath, 15_000);
+    const askedAgain = (await tui.capturePane()).includes(mcpPrompt);
+    return { root, asked, code, callsBeforeAnswer, stderrPath, secondCode, askedAgain };
   };
 
   test.skipIf(!tmuxAvailable())(
-    "in the TUI, steering while a command makes its calls does not stop them, and a later interact runs the rest",
+    "in the TUI, steering while a command makes its calls does not stop them, and they all run with no interact",
     async () => {
       const root = bridgeRoot("bridge-tui-steer-calls", {}, { expectedElicitation: "both" });
       const stderrPath = join(root.root, "stderr.log");
@@ -6916,23 +6885,14 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         `${call} > second.json; a=$?`,
         `${call} > third.json; b=$?`,
         `${call} > fourth.json; c=$?`,
-        `echo "exits=$a $b $c"`,
+        `echo "exits=$a $b $c" > exits.txt`,
       ].join("\n");
-      let interactOutput = "";
+      let exits = "";
       const activeGateway = startFakeGateway([
         fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 60_000 }),
-        async (body: string) => {
-          const runResult = JSON.parse(toolResultText(body, "run_call"));
+        async () => {
           writeFileSync(join(root.workspace, "go"), "");
-          await waitForFileText(traceLogFor(root), WAITING_CALL_TRACE, 10_000);
-          return fakeGatewayToolCall("interact_call", "shell", {
-            action: "interact",
-            session_id: runResult.session_id,
-            yield_time_ms: 30_000,
-          });
-        },
-        (body: string) => {
-          interactOutput = shellOutput(toolResultText(body, "interact_call"));
+          exits = await waitForFileValue(join(root.workspace, "exits.txt"), 30_000);
           return fakeGatewayFinalText("STEER_CALLS_DONE");
         },
       ], {
@@ -6945,7 +6905,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         width: 140,
         height: 40,
         stderrPath,
-        env: { ...withCallTrace(root, activeGateway), FX_PERMISSION_MODE: "full-access" },
+        env: { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "full-access" },
       });
 
       await tui.waitForComposer(15_000);
@@ -6953,7 +6913,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       expect(await waitForToolCalls(root, 1, 30_000)).toBe(1);
       await tui.sendText("Steer: keep going.");
       await tui.waitForPane((pane) => pane.includes("STEER_CALLS_DONE") && turnSettled(pane), 60_000);
-      expect(interactOutput).toContain("exits=0 0 0");
+      expect(exits).toBe("exits=0 0 0");
       expect(toolCalls(root)).toHaveLength(4);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
@@ -6961,53 +6921,63 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   );
 
   test.skipIf(!tmuxAvailable())(
-    "in the TUI, a waiting call asks for approval during the interact that runs it, and runs only when approved",
+    "in the TUI, a command's call that needs approval after the turn ended shows the box at once, and runs when approved",
     async () => {
-      const run = await interactRunsWaitingCall("bridge-tui-approve-waiting", "1", "WAITING_APPROVED_DONE");
-      expect(run.interactOutput).toContain("call_exit=0");
+      const run = await idleCallAsks("bridge-tui-approve-idle", "1", "IDLE_APPROVED_DONE");
+      expect(run.asked).toBe(true);
+      expect(run.callsBeforeAnswer).toBe(0);
+      expect(run.code).toBe("0");
       expect(toolCalls(run.root)).toHaveLength(1);
-      expect(run.asked).toBe(true);
       expect(readFileSync(run.stderrPath, "utf8")).toBe("");
     },
     90_000,
   );
 
   test.skipIf(!tmuxAvailable())(
-    "in the TUI, a waiting call that the user denies during the interact exits 5 and never runs",
+    "in the TUI, Allow for this session on a command's call after the turn ended lets the command's next call of the tool run with no box",
     async () => {
-      const run = await interactRunsWaitingCall("bridge-tui-deny-waiting", "3", "WAITING_DENIED_DONE");
-      expect(run.interactOutput).toContain("call_exit=5");
+      const run = await idleCallAsks("bridge-tui-always-idle", "2", "IDLE_ALWAYS_DONE", true);
+      expect(run.asked).toBe(true);
+      expect(run.callsBeforeAnswer).toBe(0);
+      expect(run.code).toBe("0");
+      expect(run.askedAgain).toBe(false);
+      expect(run.secondCode).toBe("0");
+      expect(toolCalls(run.root)).toHaveLength(2);
+      expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "in the TUI, a command's call that the user denies after the turn ended exits 5 and never runs",
+    async () => {
+      const run = await idleCallAsks("bridge-tui-deny-idle", "3", "IDLE_DENIED_DONE");
+      expect(run.asked).toBe(true);
+      expect(run.code).toBe("5");
       expect(toolCalls(run.root)).toHaveLength(0);
-      expect(run.asked).toBe(true);
       expect(readFileSync(run.stderrPath, "utf8")).toBe("");
     },
     90_000,
   );
 
   test.skipIf(!tmuxAvailable())(
-    "in the TUI, Esc during the interact that runs a command's call cancels that call, and the command goes on",
+    "in the TUI, Esc while a command's call runs ends the turn, and the call goes on to its own end",
     async () => {
-      const root = bridgeRoot("bridge-tui-esc-waiting", {}, {
+      const root = bridgeRoot("bridge-tui-esc-running", {}, {
         mode: "stall_operation",
-        operationTimeoutMs: 30_000,
+        operationTimeoutMs: 10_000,
         expectedElicitation: "both",
       });
       const stderrPath = join(root.root, "stderr.log");
-      const afterCancelPath = join(root.workspace, "after_cancel.txt");
-      const command = `while [ ! -f go ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt 2> err.txt; code=$?; echo "after_cancel code=$code" > after_cancel.txt`;
+      const afterPath = join(root.workspace, "after.txt");
+      const escSentPath = join(root.workspace, "esc_sent");
+      const command = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt 2> err.txt; echo "after code=$?" > after.txt`;
       const activeGateway = startFakeGateway([
         fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
-        async (body: string) => {
-          const runResult = JSON.parse(toolResultText(body, "run_call"));
-          writeFileSync(join(root.workspace, "go"), "");
-          await waitForFileText(traceLogFor(root), WAITING_CALL_TRACE, 10_000);
-          return fakeGatewayToolCall("interact_call", "shell", {
-            action: "interact",
-            session_id: runResult.session_id,
-            yield_time_ms: 30_000,
-          });
+        async () => {
+          await waitUntil(() => existsSync(escSentPath), 20_000);
+          return fakeGatewayFinalText("ESC_RUNNING_DONE");
         },
-        fakeGatewayFinalText("ESC_INTERACT_DONE"),
       ], {
         models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
       });
@@ -7018,59 +6988,78 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         width: 140,
         height: 40,
         stderrPath,
-        env: { ...withCallTrace(root, activeGateway), FX_PERMISSION_MODE: "full-access" },
+        env: { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "full-access" },
       });
 
       await tui.waitForComposer(15_000);
       await tui.sendText("Save the list to a file.");
-      const running = await tui.waitForPane(
-        (pane) => pane.includes(`Using ${TOOL_ROW}`) || pane.includes("ESC_INTERACT_DONE"),
-        60_000,
-      );
-      expect(running).toContain(`Using ${TOOL_ROW}`);
-      expect(await waitForToolCalls(root, 1, 10_000)).toBe(1);
-      expect(toolCalls(root)).toHaveLength(1);
+      expect(await waitForToolCalls(root, 1, 30_000)).toBe(1);
+      expect(await waitUntil(() => activeGateway.requests.length >= 2, 20_000)).toBe(true);
       await tui.sendInterruptEscapePair(10_000);
-      await tui.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);
-      expect(await waitForFileText(afterCancelPath, "after_cancel", 20_000)).toBe(true);
-      expect(fileText(afterCancelPath)).toMatch(/after_cancel code=[1-9]\d*/);
+      await tui.waitForStableComposer(10_000);
+      writeFileSync(escSentPath, "");
+      expect(fileText(afterPath)).toBe("");
+      expect(await waitForFileText(afterPath, "after code=", 30_000)).toBe(true);
+      expect(fileText(afterPath)).toMatch(/after code=[1-9]\d*/);
+      expect(fileText(join(root.workspace, "err.txt"))).not.toContain("cancelled");
+      expect(toolCalls(root)).toHaveLength(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     90_000,
   );
 
   test.skipIf(!tmuxAvailable())(
-    "in the TUI, a call that an interact runs shows in that interact's group, live and after --resume",
+    "in the TUI, a call made while an interact follows its command shows in that interact's group, live and after --resume",
     async () => {
       const root = bridgeRoot("bridge-tui-interact-group", {}, { expectedElicitation: "both" });
       const stderrPath = join(root.root, "stderr.log");
       const command = `while [ ! -f go ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt 2> err.txt; echo "call_exit=$?"`;
+      let runResultText = "";
+      let interactResultText = "";
+      let goWritten = false;
       const activeGateway = startFakeGateway([
         fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
-        async (body: string) => {
-          const runResult = JSON.parse(toolResultText(body, "run_call"));
-          writeFileSync(join(root.workspace, "go"), "");
-          await waitForFileText(traceLogFor(root), WAITING_CALL_TRACE, 10_000);
+        (body: string) => {
+          runResultText = toolResultText(body, "run_call");
+          const runResult = JSON.parse(runResultText);
+          void waitForFileText(root.traceLogPath, "a shell call follows command", 30_000).then((follows) => {
+            if (!follows) return;
+            writeFileSync(join(root.workspace, "go"), "");
+            goWritten = true;
+          });
           return fakeGatewayToolCall("interact_call", "shell", {
             action: "interact",
             session_id: runResult.session_id,
             yield_time_ms: 30_000,
           });
         },
-        fakeGatewayFinalText("INTERACT_GROUP_DONE"),
+        (body: string) => {
+          interactResultText = toolResultText(body, "interact_call");
+          return fakeGatewayFinalText("INTERACT_GROUP_DONE");
+        },
       ], {
         models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
       });
       gateway = activeGateway;
-      const env = { ...withCallTrace(root, activeGateway), FX_PERMISSION_MODE: "full-access" };
+      const env = { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "full-access", FX_TRACE_SCOPES: "mcp,mcp-call" };
       tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, stderrPath, env });
 
       await tui.waitForComposer(15_000);
       await tui.sendText("Run the command.");
       await tui.waitForPane((pane) => pane.includes("INTERACT_GROUP_DONE") && turnSettled(pane), 60_000);
       await tui.waitForComposer(10_000);
+      expect(JSON.parse(runResultText).session_id).toBeTruthy();
+      expect(goWritten).toBe(true);
+      expect(interactResultText).toContain("call_exit=0");
+      expect(interactResultText).not.toContain("invalid_shell_request");
       const live = await tui.captureFullScrollback();
       expect(live.split(`Used ${TOOL_ROW}`)).toHaveLength(2);
+      const callInGroup = (screen: string) => {
+        const rows = screen.split("\n").map((line) => line.trimEnd());
+        const used = rows.indexOf(`└ Used ${TOOL_ROW}`);
+        return used > 0 && /^├ Ran .* · 2 calls$/.test(rows[used - 1] ?? "");
+      };
+      expect(callInGroup(live)).toBe(true);
       expect(toolCalls(root)).toHaveLength(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       await tui.sendText("/quit");
@@ -7091,6 +7080,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       await tui.waitForText("INTERACT_GROUP_DONE", 15_000);
       const resumed = await tui.captureFullScrollback();
       expect(resumed.split(`Used ${TOOL_ROW}`)).toHaveLength(2);
+      expect(callInGroup(resumed)).toBe(true);
       expect(activeGateway.requests).toHaveLength(3);
       await tui.sendText("/quit");
       expect(await tui.waitForSessionEnd(10_000)).toBe(true);

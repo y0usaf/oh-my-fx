@@ -5,7 +5,7 @@ readonly max_commits=30
 out="${1:?usage: sdk-package-size-base.sh <out-file>}"
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
 
-base="$("$(dirname "$0")/ci-diff-base.sh")"
+base="$("$(dirname -- "$0")/ci-diff-base.sh")"
 git fetch --quiet --no-tags --depth="$max_commits" origin "$base"
 commits="$(git log --first-parent --max-count="$max_commits" --format=%H "$base")"
 

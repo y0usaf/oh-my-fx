@@ -11,6 +11,9 @@ pub const Kind = enum {
     refresh,
     issuer,
     prompt,
+    team_list,
+    team_check,
+    team_sso,
 };
 
 pub const Event = struct {

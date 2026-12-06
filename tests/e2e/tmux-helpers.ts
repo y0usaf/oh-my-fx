@@ -7,8 +7,12 @@ import {
   CREDENTIAL_ENV_KEYS,
   DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
+  fxChildEnv,
+  fxEnvChanges,
   REPO_ROOT,
+  RUNNER_CANARY_ENV_KEY,
 } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 
 export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv } from "../evals/eval-helpers";
 
@@ -18,11 +22,9 @@ export const FAKE_GATEWAY_MODEL = "openai/gpt-5";
 const TMUX_CAPTURE_MAX_BUFFER = 32 * 1024 * 1024;
 const TMUX_HEX_CHUNK_BYTES = 256;
 const COMPOSER_LINE = /^[ \t]*(?:┃|❯|>)(?:[ \t]|$)/;
-const MIRRORED_ENV_KEYS = [
+export const MIRRORED_ENV_KEYS = [
   "FX_GATEWAY_BASE_URL",
   "FX_GATEWAY_CHAT_URL",
-  "FX_MAX_AGENT_STEPS",
-  "FX_MODEL",
 ] as const;
 
 export function canonicalSubagentIdForStore(childId: string): string {
@@ -165,14 +167,14 @@ const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
-  /^⚠ (?:Offline · next try\b|(?:Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · next\b|Gateway refused the login ·(?: next\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · retrying\b|Gateway refused the login ·(?: retrying\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
 ];
 
 const MAX_STATUS_ROW_LINES = 3;
 const STEERING_BANNER_LINE = /^┋(?: |$)/;
 const LIVE_CAUSE_ROW_ENDINGS = [
-  /· next try in \d+/,
-  /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) · attempt \d+/,
+  /· retrying in \d+/,
+  /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) \(try \d+\)/,
   /· retrying \(try \d+\)/,
 ];
 const LIVE_EXPIRED_WAIT_START = /^(?:• |  )[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
@@ -541,83 +543,88 @@ function serveFakeGateway(
   const titleRequests: Array<{ body: string; headers: Headers }> = [];
   const titleResponses = [...(options.titleResponses ?? [])];
   const modelRequests: FakeGatewayModelRequest[] = [];
+  const completionPorts = new Set<number>();
+  const pending = new Set<() => void>();
+  const handle = async (req: Request): Promise<Response> => {
+    if (new URL(req.url).pathname === "/coding-agent/v1/models") {
+      modelRequests.push({ headers: new Headers(req.headers), url: req.url });
+      const models = typeof options.models === "function"
+        ? await options.models(req)
+        : options.models;
+      if (models instanceof Response) return models;
+      return Response.json({
+        data: models ?? [{
+          id: FAKE_GATEWAY_MODEL,
+          type: "language",
+          tags: ["tool-use"],
+        }],
+      });
+    }
+    if (req.method === "GET" && options.usage) {
+      const answer = await options.usage(new URL(req.url), req);
+      if (answer) return answer;
+    }
+    if (
+      req.method === "POST" &&
+      new URL(req.url).pathname === "/v4/ai/evaluation-model"
+    ) {
+      evaluationRequests.push({
+        body: await req.text(),
+        headers: new Headers(req.headers),
+      });
+      const evaluationResponse = options.evaluationResponse ??
+        Response.json({
+          answers: {
+            decision: {
+              type: "choice",
+              choice: "clear",
+              probabilities: { clear: 0.99, caution: 0.01 },
+            },
+          },
+          rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
+          usage: { inputTokens: 100, outputTokens: 10 },
+          warnings: [],
+          providerMetadata: {
+            typesafe: { confidence: { decision: 0.97 } },
+          },
+        });
+      return typeof evaluationResponse === "function"
+        ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
+        : evaluationResponse;
+    }
+    if (req.method !== "POST") return new Response("not found", { status: 404 });
+    const body = await req.text();
+    const headers = new Headers(req.headers);
+    if (body.includes("\"permission_decision\"")) {
+      const confirmation = confirmations.replay(body);
+      if (confirmation) {
+        confirmationRequests.push({ body, headers });
+        return confirmation;
+      }
+      classifierRequests.push({ body, headers });
+      const next = classifierResponses.shift();
+      const response = next
+        ? typeof next === "function" ? await next(body) : next
+        : options.classifierDecision === "caution"
+          ? fakeGatewayHeldDecision()(body)
+          : fakeGatewayPermissionDecision("clear");
+      return confirmations.record(body, response);
+    }
+    if (body.includes(TITLE_GENERATION_MARKER)) {
+      titleRequests.push({ body, headers });
+      const next = titleResponses.shift();
+      if (next) return typeof next === "function" ? await next(body, headers) : next;
+      return fakeGatewayTitleDefault();
+    }
+    requests.push({ body, headers });
+    const port = server.requestIP(req)?.port;
+    if (port !== undefined) completionPorts.add(port);
+    return nextCompletion(body);
+  };
   const server = Bun.serve({
     port: 0,
     idleTimeout: 0,
-    async fetch(req) {
-      if (new URL(req.url).pathname === "/coding-agent/v1/models") {
-        modelRequests.push({ headers: new Headers(req.headers), url: req.url });
-        const models = typeof options.models === "function"
-          ? await options.models(req)
-          : options.models;
-        if (models instanceof Response) return models;
-        return Response.json({
-          data: models ?? [{
-            id: FAKE_GATEWAY_MODEL,
-            type: "language",
-            tags: ["tool-use"],
-          }],
-        });
-      }
-      if (req.method === "GET" && options.usage) {
-        const answer = await options.usage(new URL(req.url), req);
-        if (answer) return answer;
-      }
-      if (
-        req.method === "POST" &&
-        new URL(req.url).pathname === "/v4/ai/evaluation-model"
-      ) {
-        evaluationRequests.push({
-          body: await req.text(),
-          headers: new Headers(req.headers),
-        });
-        const evaluationResponse = options.evaluationResponse ??
-          Response.json({
-            answers: {
-              decision: {
-                type: "choice",
-                choice: "clear",
-                probabilities: { clear: 0.99, caution: 0.01 },
-              },
-            },
-            rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
-            usage: { inputTokens: 100, outputTokens: 10 },
-            warnings: [],
-            providerMetadata: {
-              typesafe: { confidence: { decision: 0.97 } },
-            },
-          });
-        return typeof evaluationResponse === "function"
-          ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
-          : evaluationResponse;
-      }
-      if (req.method !== "POST") return new Response("not found", { status: 404 });
-      const body = await req.text();
-      const headers = new Headers(req.headers);
-      if (body.includes("\"permission_decision\"")) {
-        const confirmation = confirmations.replay(body);
-        if (confirmation) {
-          confirmationRequests.push({ body, headers });
-          return confirmation;
-        }
-        classifierRequests.push({ body, headers });
-        const next = classifierResponses.shift();
-        const response = next
-          ? typeof next === "function" ? await next(body) : next
-          : options.classifierDecision === "caution"
-            ? fakeGatewayHeldDecision()(body)
-            : fakeGatewayPermissionDecision("clear");
-        return confirmations.record(body, response);
-      }
-      if (body.includes(TITLE_GENERATION_MARKER)) {
-        titleRequests.push({ body, headers });
-        const next = titleResponses.shift();
-        if (next) return typeof next === "function" ? await next(body, headers) : next;
-        return fakeGatewayTitleDefault();
-      }
-      requests.push({ body, headers });
-      return nextCompletion(body);
-    },
+    fetch: (req) => untilStopped(pending, handle(req), "fake gateway stopped"),
   });
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
@@ -631,8 +638,15 @@ function serveFakeGateway(
     requestCount() {
       return requests.length;
     },
+    completionConnectionCount() {
+      return completionPorts.size;
+    },
+    heldReplyCount() {
+      return pending.size;
+    },
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
 }
@@ -761,16 +775,108 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 
 const liveSessions = new Set<TmuxSession>();
 
+function refuseCopiedEnv(
+  env: Record<string, string | undefined>,
+  inherited: Record<string, string | undefined>,
+): void {
+  const canary = inherited[RUNNER_CANARY_ENV_KEY];
+  if (canary === undefined || env[RUNNER_CANARY_ENV_KEY] !== canary) return;
+  throw new Error(
+    `TmuxSession env is a copy of process.env: it carries ${RUNNER_CANARY_ENV_KEY}. ` +
+      "Build it with fxChildEnv(...), or set only the names the test needs.",
+  );
+}
+
+export function buildTmuxLaunchCommand(opts: {
+  cmd: string;
+  cwd: string;
+  env: Record<string, string | undefined>;
+  stderrPath?: string;
+  exitStatusPath: string;
+  launchScriptPath: string;
+  startGate?: string;
+  inheritedEnv?: Record<string, string | undefined>;
+}): {
+  sessionEnvArgs: string[];
+  launchScript: string;
+  tmuxCommand: string;
+} {
+  const inherited = opts.inheritedEnv ?? process.env;
+  refuseCopiedEnv(opts.env, inherited);
+  const env = localCreditsEnv(opts.env);
+  const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
+  const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
+    value === undefined ? ["-u", shellQuote(key)] : []
+  );
+  const defaultUnsetArgs = DEFAULT_UNSET_ENV_KEYS.flatMap((key) =>
+    Object.prototype.hasOwnProperty.call(env, key) ? [] : ["-u", shellQuote(key)]
+  );
+  const assignmentArgs = Object.entries(env).flatMap(([key, value]) =>
+    value === undefined || authEnvKeys.has(key) ? [] : [shellQuote(`${key}=${value}`)]
+  );
+  const sessionEnvArgs = Object.entries(env).flatMap(([key, value]) =>
+    value === undefined || !authEnvKeys.has(key) ? [] : ["-e", `${key}=${value}`]
+  );
+  const mirroredEnv = MIRRORED_ENV_KEYS.flatMap((key) =>
+    Object.prototype.hasOwnProperty.call(env, key)
+      ? []
+      : [[key, inherited[key]] as const]
+  );
+  const mirroredUnsetArgs = mirroredEnv.flatMap(([key, value]) =>
+    value === undefined ? ["-u", shellQuote(key)] : []
+  );
+  const mirroredAssignmentArgs = mirroredEnv.flatMap(([key, value]) =>
+    value === undefined ? [] : [shellQuote(`${key}=${value}`)]
+  );
+  const defaultArgs = [
+    ["FX_DISABLE_KEYCHAIN", "1"],
+    ["FX_TEST_SKIP_ONBOARDING", "1"],
+    ...Object.entries(fxEnvChanges().set),
+    ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
+  ].flatMap(([key, value]) =>
+    Object.prototype.hasOwnProperty.call(env, key) ? [] : [shellQuote(`${key}=${value}`)]
+  );
+  const envArgs = [
+    ...unsetArgs,
+    ...mirroredUnsetArgs,
+    ...defaultUnsetArgs,
+    ...defaultArgs,
+    ...mirroredAssignmentArgs,
+    ...assignmentArgs,
+  ];
+  const envStr = envArgs.length > 0 ? `/usr/bin/env ${envArgs.join(" ")}` : "";
+  const command = envStr ? `${envStr} ${opts.cmd}` : opts.cmd;
+  const launchScript = opts.stderrPath ? `exec ${command}\n` : `${command}\n`;
+  const observedCmd = buildObservedCommand(
+    `/bin/sh ${shellQuote(opts.launchScriptPath)}`,
+    opts.stderrPath,
+    opts.exitStatusPath,
+    opts.cwd,
+  );
+  const tmuxCommand = opts.startGate
+    ? `tmux wait-for ${shellQuote(opts.startGate)} && exec ${observedCmd}`
+    : observedCmd;
+  return { sessionEnvArgs, launchScript, tmuxCommand };
+}
+
 export class TmuxSession {
   readonly name: string;
   private readonly socketName?: string;
   private readonly exitStatusPath: string;
+  private readonly launchScriptPath: string;
   private readonly stderrPath?: string;
   private killed = false;
 
-  private constructor(name: string, exitStatusPath: string, socketName?: string, stderrPath?: string) {
+  private constructor(
+    name: string,
+    exitStatusPath: string,
+    launchScriptPath: string,
+    socketName?: string,
+    stderrPath?: string,
+  ) {
     this.name = name;
     this.exitStatusPath = exitStatusPath;
+    this.launchScriptPath = launchScriptPath;
     this.socketName = socketName;
     this.stderrPath = stderrPath;
   }
@@ -818,7 +924,6 @@ export class TmuxSession {
       isolated = false,
       socketName,
     } = opts ?? {};
-    const env = localCreditsEnv(requestedEnv);
 
     if (
       minimumHistoryLines !== undefined &&
@@ -836,67 +941,22 @@ export class TmuxSession {
       : undefined);
     const startGate = `${name}-start`;
     const exitStatusPath = join(tmpdir(), `${name}.exit-status`);
+    const launchScriptPath = join(tmpdir(), `${name}.launch.sh`);
     rmSync(exitStatusPath, { force: true });
-
-    const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
-    const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
-      value === undefined ? ["-u", shellQuote(key)] : []
-    );
-    const defaultUnsetArgs = DEFAULT_UNSET_ENV_KEYS.flatMap((key) =>
-      Object.prototype.hasOwnProperty.call(env, key) ? [] : ["-u", shellQuote(key)]
-    );
-    const assignmentArgs = Object.entries(env).flatMap(([key, value]) =>
-      value === undefined || authEnvKeys.has(key) ? [] : [shellQuote(`${key}=${value}`)]
-    );
-    const sessionEnvArgs = Object.entries(env).flatMap(([key, value]) =>
-      value === undefined || !authEnvKeys.has(key) ? [] : ["-e", `${key}=${value}`]
-    );
-    const mirroredEnv = MIRRORED_ENV_KEYS.flatMap((key) =>
-      Object.prototype.hasOwnProperty.call(env, key)
-        ? []
-        : [[key, process.env[key]] as const]
-    );
-    const mirroredUnsetArgs = mirroredEnv.flatMap(([key, value]) =>
-      value === undefined ? ["-u", shellQuote(key)] : []
-    );
-    const mirroredAssignmentArgs = mirroredEnv.flatMap(([key, value]) =>
-      value === undefined ? [] : [shellQuote(`${key}=${value}`)]
-    );
-    const defaultArgs = [
-      ["FX_DISABLE_KEYCHAIN", "1"],
-      ["FX_TEST_SKIP_ONBOARDING", "1"],
-      ["FX_SOUND", "0"],
-      ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
-    ].flatMap(([key, value]) =>
-      Object.prototype.hasOwnProperty.call(env, key) ? [] : [shellQuote(`${key}=${value}`)]
-    );
-    const envArgs = [
-      ...unsetArgs,
-      ...mirroredUnsetArgs,
-      ...defaultUnsetArgs,
-      ...defaultArgs,
-      ...mirroredAssignmentArgs,
-      ...assignmentArgs,
-    ];
-    const envStr = envArgs.length > 0 ? `/usr/bin/env ${envArgs.join(" ")}` : "";
-    const command = envStr ? `${envStr} ${cmd}` : cmd;
-    const observedCmd = buildObservedCommand(
-      command,
-      stderrPath,
-      exitStatusPath,
-      cwd,
-    );
-    const processEnv = {
-      ...process.env,
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_SOUND: process.env.FX_SOUND ?? "0",
-    };
-    for (const key of DEFAULT_UNSET_ENV_KEYS) delete processEnv[key];
+    rmSync(launchScriptPath, { force: true });
 
     const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined;
-    const tmuxCommand = gatedLaunch
-      ? `tmux wait-for ${shellQuote(startGate)} && exec ${observedCmd}`
-      : observedCmd;
+    const { sessionEnvArgs, launchScript, tmuxCommand } = buildTmuxLaunchCommand({
+      cmd,
+      cwd,
+      env: requestedEnv,
+      stderrPath,
+      exitStatusPath,
+      launchScriptPath,
+      startGate: gatedLaunch ? startGate : undefined,
+    });
+    const processEnv = fxChildEnv({ FX_DISABLE_KEYCHAIN: "1" });
+
     const tmuxPrefix = [...(resolvedSocketName ? ["-L", resolvedSocketName] : []), ...TMUX_NO_CONFIG];
     const setupSessionName = `${name}-setup`;
     const killSetupSession = () => {
@@ -973,6 +1033,7 @@ export class TmuxSession {
         "-t",
         setupSessionName,
       ];
+    writeFileSync(launchScriptPath, launchScript, { mode: 0o600 });
     try {
       execFileSync(
         "tmux",
@@ -1022,9 +1083,16 @@ export class TmuxSession {
         }
       }
       rmSync(exitStatusPath, { force: true });
+      rmSync(launchScriptPath, { force: true });
       throw err;
     }
-    const session = new TmuxSession(name, exitStatusPath, resolvedSocketName, stderrPath);
+    const session = new TmuxSession(
+      name,
+      exitStatusPath,
+      launchScriptPath,
+      resolvedSocketName,
+      stderrPath,
+    );
     liveSessions.add(session);
     try {
       for (const key of CREDENTIAL_ENV_KEYS) {
@@ -1354,7 +1422,8 @@ export class TmuxSession {
         });
       } catch {}
       const child = parseSingleChildPid(children, parent);
-      if (!processCommandLine(child).includes(this.exitStatusPath)) return child;
+      const childCmd = processCommandLine(child);
+      if (!childCmd.includes(this.exitStatusPath) && !childCmd.includes(this.launchScriptPath)) return child;
       parent = child;
     }
     throw new Error(`no command process under tmux pane ${this.panePid()}`);
@@ -1633,6 +1702,7 @@ export class TmuxSession {
       }
     }
     rmSync(this.exitStatusPath, { force: true });
+    rmSync(this.launchScriptPath, { force: true });
   }
 
   killPane(): void {

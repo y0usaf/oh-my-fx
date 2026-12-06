@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const report = @import("report.zig");
 
 const Allocator = std.mem.Allocator;
@@ -148,7 +149,7 @@ pub fn parseBilling(gpa: Allocator, body: []const u8) ParseError!Owned {
     if (config.get("productUsage")) |value| switch (value) {
         .null => {},
         .array => |items| {
-            var products: std.ArrayList(Product) = .empty;
+            var products: collections.List(Product) = .empty;
             for (items.items) |item| {
                 if (item != .object) return error.InvalidResponse;
                 if (products.items.len == max_products) break;

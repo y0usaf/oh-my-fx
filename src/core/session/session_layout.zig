@@ -1,5 +1,6 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 const Allocator = std.mem.Allocator;
 const session_id_random_bytes: usize = 9;
@@ -26,6 +27,12 @@ pub fn validateSessionId(session_id: []const u8) !void {
             return error.InvalidSessionId;
         }
     }
+}
+
+pub fn outerChat() ?[]const u8 {
+    const id = io_mod.getenv(child_env.session_id_name) orelse return null;
+    validateSessionId(id) catch return null;
+    return id;
 }
 
 pub fn sessionIdFromFolder(alloc: Allocator, sessions_v2_root: []const u8, folder: []const u8) error{ NotSessionFolder, OutOfMemory }![]u8 {
@@ -146,6 +153,24 @@ test "the sessions v2 root is never a v1 session id" {
     try std.testing.expectError(error.InvalidSessionId, validateSessionId(sessions_v2_dir));
     try std.testing.expectError(error.InvalidSessionId, validateSessionId("V2"));
     try validateSessionId("v2x");
+}
+
+test "the outer chat is the session id fx started with, and nothing else is" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    io_mod.setEnvironMap(&environment);
+    defer io_mod.resetEnvironForTest();
+
+    try environment.put("FX_PARENT_SESSION_ID", "stale-parent");
+    try std.testing.expect(outerChat() == null);
+
+    try environment.put("FX_SESSION_ID", "outer-chat_1.a");
+    try std.testing.expectEqualStrings("outer-chat_1.a", outerChat().?);
+
+    for ([_][]const u8{ "chat-1/reviewer", "..", "v2", "", "bad id" }) |value| {
+        try environment.put("FX_SESSION_ID", value);
+        try std.testing.expect(outerChat() == null);
+    }
 }
 
 test "a session folder gives its id, with or without a trailing slash" {

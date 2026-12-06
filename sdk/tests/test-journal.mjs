@@ -2197,6 +2197,124 @@ test("a resumed turn stores turn_resumed with its count before any request goes 
   assertContiguous(crashed.events);
 });
 
+function holdResumeCount(journal) {
+  const base = persisted(journal);
+  let release;
+  const released = new Promise((resolveRelease) => { release = resolveRelease; });
+  let held;
+  const holding = new Promise((resolveHolding) => { held = resolveHolding; });
+  const hold = {
+    stored: false,
+    release,
+    holding,
+    persistence: {
+      load: base.load,
+      async append(batch) {
+        if (!decodeRecord(batch.data).some((event) => event.type === "turn_resumed")) return base.append(batch);
+        held();
+        await released;
+        const cursor = await base.append(batch);
+        hold.stored = true;
+        return cursor;
+      },
+    },
+  };
+  return hold;
+}
+
+const resumeHoldMs = 500;
+
+function releaseWhenAwaited(hold, backend) {
+  if (backend !== "native") void hold.holding.then(() => setTimeout(hold.release, resumeHoldMs));
+  let countSent = false;
+  return (event) => {
+    if (event.type !== "acp.receive") return;
+    const { method, params } = event.message;
+    if (method === "libfx/journal_append" && params.events.some((sent) => sent.type === "turn_resumed")) countSent = true;
+    else if (method === "libfx/journal_flush" && countSent) hold.release();
+  };
+}
+
+test("a resumed turn runs a call again only after its turn_resumed is stored", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "use the tool");
+  await agent.close();
+  const crashed = eventJournal(journal.events.slice(0, journal.events.findIndex((event) => event.type === "tool_intent") + 1));
+  const hold = holdResumeCount(crashed);
+  const storedAtRerun = [];
+  const watched = {
+    ...lookup,
+    execute: async (input) => {
+      storedAtRerun.push(hold.stored);
+      hold.release();
+      return lookup.execute(input);
+    },
+  };
+  const resumed = await createFxEngine(options(targetBackend, undefined, { persistence: hold.persistence, tools: [watched], onEvent: releaseWhenAwaited(hold, targetBackend) }));
+  const turn = resumed.resume({ onAmbiguous: () => "rerun" });
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await resumed.close();
+  assert.deepEqual(storedAtRerun, [true], "the call ran again once, after turn_resumed was stored");
+  assert.deepEqual(resumeCounts(crashed.events), [1]);
+  assertContiguous(crashed.events);
+});
+
+test("a resumed turn of a host that stores inputs first sends its request only after its turn_resumed is stored", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "first");
+  await run(agent, "remember plums");
+  await agent.close();
+  const crashed = eventJournal(crashDuringRequest(journal.events));
+  const hold = holdResumeCount(crashed);
+  const storedAtSend = [];
+  const watchedFetch = (input, init) => {
+    const url = new URL(String(input?.url ?? input));
+    if (url.port === String(port) && url.pathname === "/chat") {
+      storedAtSend.push(hold.stored);
+      hold.release();
+    }
+    return loopbackFetch(input, init);
+  };
+  const resumed = await createFxEngine(options(targetBackend, undefined, { persistence: hold.persistence, inputsDurable: true, fetch: watchedFetch, onEvent: releaseWhenAwaited(hold, targetBackend) }));
+  const turn = resumed.resume();
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await resumed.close();
+  assert.deepEqual(storedAtSend, [true], "the request went out once, after turn_resumed was stored");
+  assert.deepEqual(resumeCounts(crashed.events), [1]);
+  assertContiguous(crashed.events);
+});
+
+test("a resumed turn cancelled while its turn_resumed is stored ends as interrupted and is not resumed again", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "first");
+  await run(agent, "remember plums");
+  await agent.close();
+  const crashed = eventJournal(crashDuringRequest(journal.events));
+  const hold = holdResumeCount(crashed);
+  const resumed = await createFxEngine(options(targetBackend, undefined, { persistence: hold.persistence, inputsDurable: true }));
+  const before = requests.length;
+  const turn = resumed.resume();
+  const drained = (async () => { for await (const _ of turn) {} })();
+  await hold.holding;
+  turn.cancel();
+  hold.release();
+  await drained;
+  assert.equal((await turn.result).stopReason, "cancelled");
+  assert.equal(resumed.resume(), null, "the cancelled turn is not resumed again");
+  await resumed.close();
+  assert.equal(requests.length - before, 0, "the cancelled turn sends no model request");
+  assert.deepEqual(resumeCounts(crashed.events), [1]);
+  const last = crashed.events.at(-1);
+  assert.equal(last.type, "turn_committed", `the cancel ends the open turn; ${crashed.events.map((event) => event.type).join(",")}`);
+  if (targetBackend === "native") assert.equal(last.data.kind, "interrupted");
+  assertContiguous(crashed.events);
+});
+
 test("an old journal with no turn_resumed resumes with count 1", async () => {
   const journal = eventJournal();
   const agent = await createFxEngine(options(sourceBackend, journal));
@@ -2272,6 +2390,91 @@ test("a turn that crashes three times ends with crash_loop, reruns nothing, and 
   const later = await createFxEngine(options(targetBackend, store, { tools: [counted] }));
   assert.equal(later.resume(), null, "a later open has no pending resume");
   await later.close();
+});
+
+const atCrashLoopGuard = (events) => {
+  const { seq, turn } = events.at(-1);
+  return [...events, ...[1, 2].map((crashes) => ({ v: 5, seq: seq + crashes, turn, type: "turn_resumed", data: { crashes } }))];
+};
+
+function steerHeldByCore(backend) {
+  if (backend !== "native") return { held: Promise.resolve(true), onEvent: () => {} };
+  let requestId = null;
+  let resolveHeld;
+  const held = new Promise((resolve) => { resolveHeld = resolve; });
+  const onEvent = (event) => {
+    const { message } = event;
+    if (event.type === "acp.send" && message.method === "libfx/steer") requestId = message.id;
+    else if (event.type === "acp.receive" && requestId !== null && message.id === requestId && message.method === undefined) resolveHeld(message.error === undefined);
+  };
+  return { held, onEvent };
+}
+
+test("a steer waiting as a resumed turn reaches the crash-loop guard does not take the turn past it", async () => {
+  const failed = (error) => error.code === "crash_loop" && /crashed fx three times/.test(error.message);
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "first");
+  await run(agent, "remember plums");
+  await agent.close();
+  const crashed = eventJournal(atCrashLoopGuard(crashDuringRequest(journal.events)));
+  const hold = holdResumeCount(crashed);
+  const steer = steerHeldByCore(targetBackend);
+  const resumed = await createFxEngine(options(targetBackend, undefined, { persistence: hold.persistence, inputsDurable: true, onEvent: steer.onEvent }));
+  const before = requests.length;
+  const turn = resumed.resume();
+  turn.steer("keep going anyway").catch(() => {});
+  void steer.held.then(hold.release);
+  await assert.rejects((async () => { for await (const _ of turn) {} })(), failed);
+  await assert.rejects(turn.result, failed);
+  await resumed.close();
+  assert.equal(await steer.held, true, "the core held the steer as the turn reached the guard");
+  assert.equal(requests.length - before, 0, "the guard sends no model request");
+  assert.deepEqual(resumeCounts(crashed.events), [1, 2, 3]);
+  const last = crashed.events.at(-1);
+  assert.equal(last.type, "turn_committed", "the guard ends the open turn");
+  assert.equal(last.data.kind, "interrupted");
+  assertContiguous(crashed.events);
+});
+
+test("a turn the crash-loop guard stops keeps the text its earlier run wrote", async () => {
+  const failed = (error) => error.code === "crash_loop" && /crashed fx three times/.test(error.message);
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "first");
+  await run(agent, "remember plums");
+  await agent.close();
+  const heldReply = journal.events.slice(0, -2);
+  assert.equal(heldReply.at(-1).data.assistant_source, "answer to remember plums");
+  assert.notEqual(heldReply.at(-1).data.action, "delivering_response");
+  const crashed = eventJournal(atCrashLoopGuard(heldReply));
+  const resumed = await createFxEngine(options(targetBackend, crashed));
+  const before = requests.length;
+  const turn = resumed.resume();
+  let streamed = "";
+  await assert.rejects((async () => {
+    for await (const event of turn) if (event.type === "text_delta") streamed += event.delta;
+  })(), failed);
+  await assert.rejects(turn.result, failed);
+  await resumed.close();
+  assert.equal(requests.length - before, 0, "the guard sends no model request");
+  assert.equal(
+    streamed,
+    "answer to remember plums\n\nThis turn crashed fx three times, so fx stopped it. Send a message to go on.",
+    "the guard's notice is a paragraph of its own after the earlier run's text",
+  );
+  const last = crashed.events.at(-1);
+  assert.equal(last.type, "turn_committed", "the guard ends the open turn");
+  assert.equal(last.data.kind, "interrupted");
+  assert.equal(last.data.assistant, "answer to remember plums", "the ended turn keeps the earlier run's text");
+  assertContiguous(crashed.events);
+
+  const later = await createFxEngine(options(targetBackend, crashed));
+  requests.length = 0;
+  await run(later, "go on");
+  await later.close();
+  const replies = requests[0].filter((message) => message.role === "assistant" && textOf(message).includes("answer to remember plums"));
+  assert.equal(replies.length, 1, JSON.stringify(requests[0]).slice(0, 2000));
 });
 
 test("a yielded turn resumed and then crashed counts that crash once, not the yield", async () => {

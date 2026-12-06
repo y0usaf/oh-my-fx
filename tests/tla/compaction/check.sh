@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 tlc_verdicts "$@" <<'VERDICTS'
@@ -28,4 +28,9 @@ CompactionCancel compaction-cancel-today FinishedKept -deadlock
 CompactionCancel compaction-cancel-mutation-saves-at-request PromptKept -deadlock
 CompactionCancel compaction-cancel-mutation-drops-finished FinishedKept -deadlock
 CompactionCancel compaction-cancel-mutation-build-checks-only NothingSentAfterCancel -deadlock
+CompactionCancel compaction-cancel-save-fault - -deadlock
+CompactionCancel compaction-cancel-save-fault-today FaultSaysReopen -deadlock
+CompactionCancel compaction-cancel-mutation-fault-writes NoWriteAfterFault -deadlock
+CompactionCancel compaction-cancel-mutation-fault-retry FaultSaysReopen -deadlock
+CompactionCancel compaction-cancel-mutation-fault-again-retry FaultSaysReopen -deadlock
 VERDICTS

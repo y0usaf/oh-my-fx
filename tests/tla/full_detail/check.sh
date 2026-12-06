@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 . ../lib/tlc.sh
 tlc_find
 tlc_verdicts "$@" <<'CHECKS'

@@ -223,6 +223,7 @@ fn runWarmedTurn(
     hooks: *FakeAgentRuntimeDeps,
     config: runtime_config.Config,
     job: worker_runtime.QueuedPrompt,
+    parent_session_id: ?[]const u8,
 ) !*cache_warmer.Warmer {
     const warmer = try cache_warmer.Warmer.create();
     errdefer warmer.destroy();
@@ -233,6 +234,10 @@ fn runWarmedTurn(
         config.workspace_root,
     );
     lifecycle.scope.session_id = "session-warm";
+    if (parent_session_id) |parent| {
+        lifecycle.scope.kind = .subagent;
+        lifecycle.parent_session_id = parent;
+    }
     try test_support.runFakePromptWithLifecycle(gateway, hooks, config, job, lifecycle);
     return warmer;
 }
@@ -245,7 +250,7 @@ test "a completed Claude request arms cache warming with exactly its body" {
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    const warmer = try runWarmedTurn(&gateway, &hooks, fixture.config(), fixture.job());
+    const warmer = try runWarmedTurn(&gateway, &hooks, fixture.config(), fixture.job(), null);
     defer warmer.destroy();
 
     try std.testing.expect(warmer.state.armed);
@@ -281,28 +286,44 @@ test "the next request disarms cache warming and saves the usage of its pings" {
     try std.testing.expectEqual(@as(?types.Usage, null), warmer.takeUsage());
 }
 
-test "requests from other models and from subagents are not kept warm" {
+test "requests from other models are not kept warm" {
     const alloc = std.testing.allocator;
-    inline for (.{ "openai/gpt-6.1-sol", "subagent" }) |case| {
-        const completions = [_]FakeCompletion{.{ .content = "ok" }};
-        var gateway = FakeGateway.init(alloc, &completions);
-        defer gateway.deinit();
-        var hooks = FakeAgentRuntimeDeps.init(alloc);
-        defer hooks.deinit();
-        var fixture = PromptFixture{};
-        var config = fixture.config();
-        var job = fixture.job();
-        if (comptime std.mem.eql(u8, case, "subagent")) {
-            config.origin = .subagent;
-        } else {
-            job.model = @constCast(case);
-        }
-        const warmer = try runWarmedTurn(&gateway, &hooks, config, job);
-        defer warmer.destroy();
-        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
-        try std.testing.expect(!warmer.state.armed);
-        try std.testing.expect(warmer.task == null);
-    }
+    const completions = [_]FakeCompletion{.{ .content = "ok" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("openai/gpt-6.1-sol");
+    const warmer = try runWarmedTurn(&gateway, &hooks, fixture.config(), job, null);
+    defer warmer.destroy();
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expect(!warmer.state.armed);
+    try std.testing.expect(warmer.task == null);
+}
+
+test "a subagent's request is kept warm by its own session's warmer" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "ok" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.origin = .subagent;
+    const warmer = try runWarmedTurn(&gateway, &hooks, config, fixture.job(), "session-parent");
+    defer warmer.destroy();
+
+    try std.testing.expect(warmer.state.armed);
+    const armed = warmer.armed.?;
+    const expected = (try cache_warmer.pingBody(alloc, gateway.request_bodies.items[0])).?;
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, armed.ping_body);
+    try std.testing.expectEqualStrings("session-warm", armed.session_id.?);
+    try std.testing.expectEqual(agent_stream_provider.AgentTrace.Kind.subagent, armed.trace_kind);
+    try std.testing.expectEqualStrings("session-parent", armed.parent_session_id.?);
 }
 
 test "terminal assistant completion continues with steering admitted during the response" {
@@ -4010,7 +4031,7 @@ test "a resumed GPT-6 request names the anchor its decision read, without the re
     var job = fixture.job();
     job.model = @constCast(model);
     job.prompt = @constCast(session_runtime.resumed_request_prompt);
-    job.recovery_resume = .{};
+    job.resumed.request = .{};
     job.history = &history;
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -4060,7 +4081,7 @@ test "a recovered GPT-6 turn sends the update its first attempt saved, not the e
     var restored_job = fixture.job();
     restored_job.model = @constCast(model);
     restored_job.history = &history;
-    restored_job.recovery_checkpoint = checkpoint;
+    restored_job.resumed.checkpoint = checkpoint;
 
     try runFakePrompt(&restored_gateway, &restored_hooks, restored_config, restored_job);
 
@@ -5121,7 +5142,7 @@ test "a cancel during an overflow compaction's follow-up ends a request that sho
     try runFakePrompt(&gateway, &hooks, config, job);
 
     try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
     try FollowUpCancel.expectInterruptedWithoutTurnRequest(&hooks, "FOLLOW_UP_RETRIED_PROMPT", 2);
 }
 
@@ -5216,6 +5237,45 @@ test "steering that joins after a compaction goes out as its own first try, not 
     try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
     const steered_call = hooks.model_calls.items[hooks.model_calls.items.len - 1];
     try std.testing.expectEqual(@as(?u32, null), steered_call.recovered_on_try);
+}
+
+test "the save before a compaction keeps the text a cut-off attempt wrote" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const partial = [_][]const u8{"PARTIAL_BEFORE_DROP"};
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed },
+        size_refusal,
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .content = "DONE_AFTER_COMPACTION" },
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_checkpoint = true;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var turns: FollowUpCancel = .{};
+    turns.init();
+    var job = fixture.job();
+    job.prompt = @constCast("CUT_ATTEMPT_PROMPT");
+    job.history = &turns.history;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    var compaction_saves: usize = 0;
+    for (hooks.recovery_checkpoints.items) |checkpoint| {
+        if (checkpoint.cause != .compaction_prepared) continue;
+        compaction_saves += 1;
+        try std.testing.expectEqualStrings("PARTIAL_BEFORE_DROP", checkpoint.assistant_source);
+    }
+    try std.testing.expect(compaction_saves > 0);
 }
 
 test "steering at the next attempt drops the resend that a cut-off tool start asked for" {
@@ -5392,8 +5452,8 @@ test "a resumed request that asks before it resends saves the text its earlier r
     var fixture = PromptFixture{};
     hooks.cancel_on_need_user = &fixture.cancel_flag;
     var job = fixture.job();
-    job.recovery_resume = .{ .record = quotaWaitRecord() };
-    job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+    job.resumed.request = .{ .record = quotaWaitRecord() };
+    job.resumed.checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
     var gateway = FakeGateway.init(alloc, &.{});
     defer gateway.deinit();
 
@@ -5420,8 +5480,8 @@ test "a cancel while a resumed request asks before it resends keeps the text its
             hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
         }
         var job = fixture.job();
-        job.recovery_resume = .{ .record = quotaWaitRecord() };
-        job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+        job.resumed.request = .{ .record = quotaWaitRecord() };
+        job.resumed.checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
         var gateway = FakeGateway.init(alloc, if (steered) &completions else completions[0..0]);
         defer gateway.deinit();
 
@@ -5489,8 +5549,8 @@ test "steering while a resumed request asks before it resends joins that step, s
     var config = fixture.config();
     config.agent_step_limit = 1;
     var job = fixture.job();
-    job.recovery_resume = .{ .record = quotaWaitRecord() };
-    job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+    job.resumed.request = .{ .record = quotaWaitRecord() };
+    job.resumed.checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
 
@@ -5638,6 +5698,65 @@ test "steering that stops a reply on the wire joins its step, so a one-step turn
     try expectBodyContainsInOrder(&gateway, 1, &.{ "PARTIAL_REPLY", "STEER_MID_REPLY" });
 }
 
+test "two steers that each stop a reply on the wire both join its step, so a one-step turn answers them" {
+    const alloc = std.testing.allocator;
+    const first = [_][]const u8{"STEER_ONE"};
+    const second = [_][]const u8{"STEER_TWO"};
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"PARTIAL_ONE"}, .cancel_after_chunks = true, .stream_error_after_chunks = error.Cancelled },
+        .{ .chunks = &.{"PARTIAL_TWO"}, .cancel_after_chunks = true, .stream_error_after_chunks = error.Cancelled },
+        steered_reply,
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &first;
+    hooks.second_immediate_steering_messages = &second;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var steps: StepCount = .{};
+    var observer = steps.observer();
+    hooks.observer = &observer;
+    var config = fixture.config();
+    config.agent_step_limit = 1;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 3, "STEER_TWO");
+    try expectBodyContainsInOrder(&gateway, 2, &.{ "PARTIAL_ONE", "STEER_ONE", "PARTIAL_TWO", "STEER_TWO" });
+}
+
+test "steering that comes after a reply the step kept starts the next step" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_AFTER_REPLY"};
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"FIRST_REPLY_DONE"}, .content = "FIRST_REPLY_DONE", .cancel_after_chunks = true },
+        steered_reply,
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var steps: StepCount = .{};
+    var observer = steps.observer();
+    hooks.observer = &observer;
+    var config = fixture.config();
+    config.agent_step_limit = 2;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "FIRST_REPLY_DONE", "STEER_AFTER_REPLY" });
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    try std.testing.expectEqual(@as(usize, 2), steps.starts);
+    try std.testing.expectEqual(@as(usize, 2), steps.ends);
+    try std.testing.expectEqual(@as(usize, 2), steps.highest);
+}
+
 const CancelAtFirstStep = struct {
     cancel: *std.atomic.Value(bool),
     fired: bool = false,
@@ -5662,7 +5781,7 @@ test "steering at a step's start drops the resend that a resumed turn planned" {
     var observer: runtime_observation.Observer = .{ .sink = .{ .context = &at_first_step, .emit_fn = CancelAtFirstStep.emit } };
     hooks.observer = &observer;
     var job = fixture.job();
-    job.recovery_checkpoint = resumedCheckpoint(job, "", .uncertain);
+    job.resumed.checkpoint = resumedCheckpoint(job, "", .uncertain);
     const completions = [_]FakeCompletion{.{ .content = "STEERED_DONE" }};
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
@@ -5688,8 +5807,8 @@ fn runStepStartCancel(hooks: *FakeAgentRuntimeDeps, gateway: *FakeGateway, fixtu
     hooks.observer = &observer;
     defer hooks.observer = null;
     var job = fixture.job();
-    job.recovery_checkpoint = checkpoint;
-    job.recovery_resume = resumed;
+    job.resumed.checkpoint = checkpoint;
+    job.resumed.request = resumed;
     try runFakePrompt(gateway, hooks, fixture.config(), job);
     try std.testing.expect(at_first_step.fired);
 }
@@ -5701,8 +5820,8 @@ fn runCancelBeforeFirstStep(hooks: *FakeAgentRuntimeDeps, gateway: *FakeGateway,
         hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
     }
     var job = fixture.job();
-    job.recovery_checkpoint = checkpoint;
-    job.recovery_resume = resumed;
+    job.resumed.checkpoint = checkpoint;
+    job.resumed.request = resumed;
     fixture.cancel_flag.store(true, .seq_cst);
     try runFakePrompt(gateway, hooks, fixture.config(), job);
 }
@@ -5783,8 +5902,8 @@ test "a cancel before a resumed turn's first step still clears its checkpoint wh
             config.effort = types.ReasoningEffort.literal("high");
             job.model = @constCast("provider/new-reasoning-model");
         } else fixture.cancel_flag.store(true, .seq_cst);
-        job.recovery_checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
-        job.recovery_resume = .{ .record = quotaWaitRecord() };
+        job.resumed.checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
+        job.resumed.request = .{ .record = quotaWaitRecord() };
 
         try std.testing.expectError(error.TestHistoryPropagationFailed, runFakePrompt(&gateway, &hooks, config, job));
 
@@ -5826,8 +5945,8 @@ test "a resumed turn the crash-loop guard stops keeps the text its earlier run w
     var gateway = FakeGateway.init(alloc, &.{});
     defer gateway.deinit();
     var job = fixture.job();
-    job.recovery_checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
-    job.recovery_resume = .{ .crashes = recovery.crash_loop_after };
+    job.resumed.checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
+    job.resumed.request = .{ .crashes = recovery.crash_loop_after };
 
     try std.testing.expectError(error.CrashLoop, runFakePrompt(&gateway, &hooks, fixture.config(), job));
 
@@ -5850,11 +5969,47 @@ test "a steer that hands off as a resumed turn's first step starts keeps the tex
     var gateway = FakeGateway.init(alloc, &.{});
     defer gateway.deinit();
     var job = fixture.job();
-    job.recovery_checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
+    job.resumed.checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
     try expectSavedWithEarlierText(&hooks, &gateway, "EARLIER_RUN_TEXT");
+}
+
+test "a resumed turn at the crash-loop guard takes no step, whatever waits, and keeps the text its earlier run wrote" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "SENT_AT_THE_GUARD" }};
+    const steering = [_][]const u8{"STEER_AT_THE_GUARD"};
+    const Case = enum { steering, saved_reply, earlier_text };
+    for ([_]Case{ .steering, .saved_reply, .earlier_text }) |case| {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        if (case == .steering) hooks.steering_messages = &steering;
+        var fixture = PromptFixture{};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var job = fixture.job();
+        const action: types.ModelRecoveryAction = if (case == .saved_reply) .delivering_response else .retrying_request;
+        job.resumed.checkpoint = earlierRunCheckpoint(job, action, .none);
+        job.resumed.request = .{
+            .record = if (case == .saved_reply) recordOnTheWire() else quotaWaitRecord(),
+            .crashes = recovery.crash_loop_after,
+        };
+
+        try std.testing.expectError(error.CrashLoop, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+
+        try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+        try std.testing.expect(hooks.texts_at_steering_take == null);
+        try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+        try std.testing.expectEqualStrings(recovery.crash_loop_notice, hooks.system_notices.items[0]);
+        const texts = hooks.texts.items;
+        try std.testing.expect(texts.len >= 2);
+        try std.testing.expect(std.mem.find(u8, texts[texts.len - 2], "EARLIER_RUN_TEXT") != null);
+        try std.testing.expectEqualStrings("\n", texts[texts.len - 1]);
+        const saved = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+        try std.testing.expect(saved == .interrupted);
+        try std.testing.expectEqualStrings("EARLIER_RUN_TEXT", saved.interrupted.assistant orelse "");
+    }
 }
 
 fn earlierRunCheckpoint(job: QueuedPrompt, action: types.ModelRecoveryAction, tool_state: session_codec.RecoveryToolState) session_codec.RecoveryCheckpoint {
@@ -5880,8 +6035,8 @@ test "steering that a resumed turn's first step takes as it starts follows the t
         var gateway = FakeGateway.init(alloc, &completions);
         defer gateway.deinit();
         var job = fixture.job();
-        job.recovery_checkpoint = earlierRunCheckpoint(job, earlier_run[1], earlier_run[2]);
-        job.recovery_resume = earlier_run[0];
+        job.resumed.checkpoint = earlierRunCheckpoint(job, earlier_run[1], earlier_run[2]);
+        job.resumed.request = earlier_run[0];
 
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -5899,7 +6054,7 @@ test "a resumed turn shows the text its earlier run wrote once, on a host that d
         var gateway = FakeGateway.init(alloc, &completions);
         defer gateway.deinit();
         var job = fixture.job();
-        job.recovery_checkpoint = earlierRunCheckpoint(job, action, .none);
+        job.resumed.checkpoint = earlierRunCheckpoint(job, action, .none);
 
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -5920,8 +6075,8 @@ test "a cancel while a resumed turn's first step reads its runtime context keeps
         var gateway = FakeGateway.init(alloc, &.{});
         defer gateway.deinit();
         var job = fixture.job();
-        job.recovery_checkpoint = earlierRunCheckpoint(job, action, .none);
-        job.recovery_resume = .{ .record = quotaWaitRecord() };
+        job.resumed.checkpoint = earlierRunCheckpoint(job, action, .none);
+        job.resumed.request = .{ .record = quotaWaitRecord() };
 
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -5942,8 +6097,8 @@ test "a cancel that ends a resumed turn's first step with an error keeps the tex
         var gateway = FakeGateway.init(alloc, &.{});
         defer gateway.deinit();
         var job = fixture.job();
-        job.recovery_checkpoint = earlierRunCheckpoint(job, action, .none);
-        job.recovery_resume = .{ .record = quotaWaitRecord() };
+        job.resumed.checkpoint = earlierRunCheckpoint(job, action, .none);
+        job.resumed.request = .{ .record = quotaWaitRecord() };
 
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -5967,8 +6122,8 @@ test "steering while a resumed turn's first step reads its runtime context follo
         var gateway = FakeGateway.init(alloc, &completions);
         defer gateway.deinit();
         var job = fixture.job();
-        job.recovery_checkpoint = earlierRunCheckpoint(job, action, .none);
-        job.recovery_resume = .{ .record = quotaWaitRecord() };
+        job.resumed.checkpoint = earlierRunCheckpoint(job, action, .none);
+        job.resumed.request = .{ .record = quotaWaitRecord() };
 
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -6000,7 +6155,7 @@ fn runCompactingResumedTurn(hooks: *FakeAgentRuntimeDeps, gateway: *FakeGateway,
     };
     job.history = &history;
     job.unversioned_history_count = history.len;
-    job.recovery_checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", tool_state);
+    job.resumed.checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", tool_state);
     try runFakePrompt(gateway, hooks, fixture.config(), job);
 }
 
@@ -6083,7 +6238,7 @@ test "a cancel while a resumed turn's request asks for image support keeps the t
         defer gateway.deinit();
         var job = fixture.job();
         job.history = history[0..];
-        job.recovery_checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
+        job.resumed.checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
 
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -6725,12 +6880,7 @@ test "processQueuedPrompt traces why stale controls are omitted" {
     try std.testing.expect(std.mem.find(u8, trace, "reasoning=unsupported_or_missing") != null);
     try std.testing.expect(std.mem.find(u8, trace, "fast=unsupported_or_missing") != null);
 
-    try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
-    try std.testing.expectEqualStrings(
-        "Effort stale-tier is not available for provider/no-live-controls, so it is not sent.",
-        hooks.session_notices.items[0],
-    );
-    try std.testing.expectEqualStrings("effort", hooks.session_notice_topics.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
 
     var fast_notice_count: usize = 0;
     for (hooks.texts.items) |text| {
@@ -6739,7 +6889,7 @@ test "processQueuedPrompt traces why stale controls are omitted" {
     try std.testing.expectEqual(@as(usize, 0), fast_notice_count);
 }
 
-test "processQueuedPrompt shows control characters in the model name as escapes in the effort notice" {
+test "processQueuedPrompt prints no effort notice for an unlisted effort, whatever the model name" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};
     var gateway = FakeGateway.init(alloc, &completions);
@@ -6754,10 +6904,139 @@ test "processQueuedPrompt shows control characters in the model name as escapes 
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
-    try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
-    const notice = hooks.session_notices.items[0];
-    try std.testing.expect(std.mem.find(u8, notice, "provider/\\x1b[31mevil") != null);
-    try std.testing.expect(std.mem.findScalar(u8, notice, 0x1b) == null);
+    try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
+    try expectBodyNotContains(&gateway, 0, "\"reasoning\"");
+}
+
+fn runLaunchEffortTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, launch: types.ReasoningEffort, session: types.ReasoningEffort, catalog_read: bool) !void {
+    const effort = types.ReasoningEffort.literal;
+    const levels = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high") };
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "provider/three-levels",
+        .capabilities = .{ .context_window = 1_048_576, .catalog_listed = catalog_read, .reasoning_efforts = .fromSlice(&levels) },
+    }};
+    hooks.capability_overrides = &overrides;
+    hooks.launch_effort_catalog_read = catalog_read;
+    hooks.enable_interactive_notices = true;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = launch;
+    config.effort_if_unlisted = session;
+    var job = fixture.job();
+    job.model = @constCast("provider/three-levels");
+    try runFakePrompt(gateway, hooks, config, job);
+}
+
+test "a turn that starts with a launch effort the model does not list runs at the session's effort, says so, and settles it" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    try runLaunchEffortTurn(&gateway, &hooks, .literal("xhigh"), .literal("low"), true);
+
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"low\"");
+    try std.testing.expectEqual(@as(usize, 1), hooks.interactive_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "Reasoning effort \"xhigh\" is not available for model \"provider/three-levels\" (available: low, medium, high). fx uses low instead.",
+        hooks.interactive_notices.items[0].body,
+    );
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("low")}, hooks.settled_launch_efforts.items);
+}
+
+test "a launch effort equal to an unlisted session effort says so and names the level its requests fit to" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    try runLaunchEffortTurn(&gateway, &hooks, .literal("xhigh"), .literal("xhigh"), true);
+
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"high\"");
+    try std.testing.expectEqual(@as(usize, 1), hooks.interactive_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "Reasoning effort \"xhigh\" is not available for model \"provider/three-levels\" (available: low, medium, high). fx uses high instead.",
+        hooks.interactive_notices.items[0].body,
+    );
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("xhigh")}, hooks.settled_launch_efforts.items);
+}
+
+test "a turn that starts with a launch effort the model lists runs at it and settles it, without a notice" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    try runLaunchEffortTurn(&gateway, &hooks, .literal("high"), .literal("low"), true);
+
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"high\"");
+    try std.testing.expectEqual(@as(usize, 0), hooks.interactive_notices.items.len);
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("high")}, hooks.settled_launch_efforts.items);
+}
+
+test "a turn that starts with a launch effort keeps it when the catalog could not be read" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    try runLaunchEffortTurn(&gateway, &hooks, .literal("xhigh"), .literal("low"), false);
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.interactive_notices.items.len);
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("xhigh")}, hooks.settled_launch_efforts.items);
+}
+
+test "a turn with no launch effort to check settles nothing" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.launch_effort_catalog_read = true;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = .literal("xhigh");
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.settled_launch_efforts.items.len);
+}
+
+test "processQueuedPrompt sends the level a saved effort fits to, without a notice" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{ .{ .content = "One" }, .{ .content = "Two" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    const effort = types.ReasoningEffort.literal;
+    const neon_levels = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high"), effort("xhigh") };
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "google/gemini-4-neon",
+        .capabilities = .{ .context_window = 1_048_576, .catalog_listed = true, .reasoning_efforts = .fromSlice(&neon_levels) },
+    }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &overrides;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = effort("max");
+    var job = fixture.job();
+    job.model = @constCast("google/gemini-4-neon");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"xhigh\"");
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"xhigh\"");
+    try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
 }
 
 test "processQueuedPrompt keeps an effort drop quiet when the Gateway catalog failed" {
@@ -6804,7 +7083,7 @@ test "processQueuedPrompt keeps an effort drop quiet when the Gateway catalog is
     try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
 }
 
-test "processQueuedPrompt names an effort drop when a catalog still loading already lists the model" {
+test "processQueuedPrompt keeps an effort drop quiet when a catalog still loading lists the model with no level" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};
     var gateway = FakeGateway.init(alloc, &completions);
@@ -6824,14 +7103,11 @@ test "processQueuedPrompt names an effort drop when a catalog still loading alre
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
-    try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
-    try std.testing.expectEqualStrings(
-        "Effort high is not available for provider/no-live-controls, so it is not sent.",
-        hooks.session_notices.items[0],
-    );
+    try expectBodyNotContains(&gateway, 0, "\"reasoning\"");
+    try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
 }
 
-test "processQueuedPrompt emits the effort notice for Google and keeps Codex and Grok quiet" {
+test "processQueuedPrompt prints no effort notice on Google, Codex, or Grok" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};
     var fixture = PromptFixture{};
@@ -6843,19 +7119,14 @@ test "processQueuedPrompt emits the effort notice for Google and keeps Codex and
         defer hooks.deinit();
         var config = fixture.config();
         config.effort = types.ReasoningEffort.literal("minimal");
-        config.provider_capabilities = .{ .sends_output_limit = false, .declares_effort_levels = true };
+        config.provider_capabilities = .{ .sends_output_limit = false };
         var job = fixture.job();
         job.provider = .google;
         job.model = @constCast("gemini-4-hydrogen");
 
         try runFakePrompt(&gateway, &hooks, config, job);
 
-        try expectBodyNotContains(&gateway, 0, "\"reasoning\"");
-        try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
-        try std.testing.expectEqualStrings(
-            "Effort minimal is not available for gemini-4-hydrogen, so it is not sent.",
-            hooks.session_notices.items[0],
-        );
+        try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
     }
 
     for ([_]model_provider.ProviderId{ .codex, .grok }) |provider| {
@@ -7800,16 +8071,21 @@ test "processQueuedPrompt names the try on each failed call it sends again, and 
     try std.testing.expectEqual(@as(usize, 3), live.len);
     try std.testing.expectEqualStrings("ReadFailed", live[0].failure.?);
     try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
+    try std.testing.expectEqualStrings("Connection lost", live[0].retry_cause.?);
     try std.testing.expectEqualStrings("unavailable", live[1].failure.?);
     try std.testing.expectEqual(@as(?u32, 3), live[1].next_try);
+    try std.testing.expectEqualStrings("Gateway error", live[1].retry_cause.?);
     try std.testing.expectEqual(types.ModelCallOutcome.completed, live[2].outcome);
     try std.testing.expectEqual(@as(?u32, 3), live[2].recovered_on_try);
 
     const saved = hooks.history_turns.items[hooks.history_turns.items.len - 1].assistant.execution.model_calls;
     try std.testing.expectEqual(@as(usize, 3), saved.len);
     try std.testing.expectEqual(@as(?u32, null), saved[0].next_try);
+    try std.testing.expectEqual(@as(?[]const u8, null), saved[0].retry_cause);
     try std.testing.expectEqual(@as(?u32, 2), full_transcript_metadata.savedNextTry(saved, 0));
+    try std.testing.expectEqualStrings("Connection lost", full_transcript_metadata.savedRetryCause(saved, 0).?);
     try std.testing.expectEqual(@as(?u32, 3), full_transcript_metadata.savedNextTry(saved, 1));
+    try std.testing.expectEqualStrings("Gateway error", full_transcript_metadata.savedRetryCause(saved, 1).?);
     try std.testing.expectEqual(@as(?u32, 3), saved[2].recovered_on_try);
 }
 
@@ -7847,6 +8123,10 @@ fn expectReplayMatchesLive(hooks: *const FakeAgentRuntimeDeps) !void {
         try std.testing.expectEqual(shown.outcome, kept.outcome);
         try std.testing.expectEqual(@as(?u32, null), kept.next_try);
         try std.testing.expectEqual(shown.next_try, full_transcript_metadata.savedNextTry(saved, index));
+        try std.testing.expectEqual(@as(?[]const u8, null), kept.retry_cause);
+        const replayed = full_transcript_metadata.savedRetryCause(saved, index);
+        try std.testing.expectEqual(shown.retry_cause == null, replayed == null);
+        if (shown.retry_cause) |words| try std.testing.expectEqualStrings(words, replayed.?);
         try std.testing.expectEqual(shown.recovered_on_try, kept.recovered_on_try);
     }
 }
@@ -7928,7 +8208,7 @@ test "processQueuedPrompt counts a resumed request's tries from the try that was
     defer hooks.deinit();
     var fixture = PromptFixture{};
     var job = fixture.job();
-    job.recovery_resume = .{ .record = on_the_wire };
+    job.resumed.request = .{ .record = on_the_wire };
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -8183,10 +8463,10 @@ test "processQueuedPrompt waits out a 503 Retry-After, capped at 30 seconds" {
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
     try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in 4s · attempt 1");
-    try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · next try in 30s · attempt 2");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in 4s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · retrying in 30s (try 3)");
     for (hooks.route_recovery_statuses.items) |status| {
-        try std.testing.expect(std.mem.find(u8, status.text.slice(), "next try in 10m") == null);
+        try std.testing.expect(std.mem.find(u8, status.text.slice(), "retrying in 10m") == null);
     }
     try expectRecovered(&hooks, 3);
     try std.testing.expectEqualStrings("Recovered answer", hooks.finish_assistant_text.?);
@@ -8922,7 +9202,7 @@ test "processQueuedPrompt regenerates a local tool call that a provider error le
     try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
     try expectBodyContains(&gateway, 1, "fx did not execute that call");
     try expectBodyNotContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
     try expectAnyModuleStatus(&hooks, .retrying, "Gateway error · retrying (try 2)");
     try expectRecovered(&hooks, 2);
 }
@@ -9121,7 +9401,7 @@ test "processQueuedPrompt keeps tools after ReadFailed cut off a provider search
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
     try expectBodyNotContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
     try expectBodyContains(&gateway, 1, "search again if you still need one");
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
@@ -9235,7 +9515,7 @@ test "processQueuedPrompt preserves a confirmed provider tool result across reco
     var restored_job = fixture.job();
     restored_job.credential_source = .fx_login;
     restored_job.account_id = @constCast("acct_1");
-    restored_job.recovery_checkpoint = restored_checkpoint;
+    restored_job.resumed.checkpoint = restored_checkpoint;
 
     try runFakePrompt(&restored_gateway, &restored_hooks, config, restored_job);
 
@@ -9267,7 +9547,7 @@ test "processQueuedPrompt delivers a reply saved before its turn ended without a
     var restored_hooks = FakeAgentRuntimeDeps.init(alloc);
     defer restored_hooks.deinit();
     var restored_job = fixture.job();
-    restored_job.recovery_checkpoint = restored_checkpoint;
+    restored_job.resumed.checkpoint = restored_checkpoint;
 
     try runFakePrompt(&restored_gateway, &restored_hooks, config, restored_job);
 
@@ -9285,8 +9565,8 @@ test "processQueuedPrompt delivers a reply saved before its turn ended without a
     var shown_hooks = FakeAgentRuntimeDeps.init(alloc);
     defer shown_hooks.deinit();
     var shown_job = fixture.job();
-    shown_job.recovery_checkpoint = restored_checkpoint;
-    shown_job.recovery_source_already_presented = true;
+    shown_job.resumed.checkpoint = restored_checkpoint;
+    shown_job.resumed.source_presented = true;
 
     try runFakePrompt(&shown_gateway, &shown_hooks, config, shown_job);
 
@@ -9350,7 +9630,7 @@ test "processQueuedPrompt asks the model again when a steer waits at a saved rep
     restored_hooks.steering_take_at = 1;
     defer restored_hooks.deinit();
     var restored_job = fixture.job();
-    restored_job.recovery_checkpoint = restored_checkpoint;
+    restored_job.resumed.checkpoint = restored_checkpoint;
 
     try runFakePrompt(&restored_gateway, &restored_hooks, config, restored_job);
 
@@ -9474,7 +9754,7 @@ test "processQueuedPrompt Esc while a resend after an unexecuted tool call waits
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
     try std.testing.expectEqual(@as(usize, 1), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
     try std.testing.expectEqual(@as(usize, 1), hooks.route_recovery_clear_count);
     const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
     try std.testing.expectEqual(session_codec.RecoveryToolState.proven_unexecuted, checkpoint.tool_state);
@@ -9567,8 +9847,8 @@ test "processQueuedPrompt retries replay-safe provider errors before success" {
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 1), countText(&hooks, "Recovered"));
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in 1s · attempt 1");
-    try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · next try in 2s · attempt 2");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · retrying in 2s (try 3)");
     try expectAnyModuleStatus(&hooks, .retrying, "Gateway error · retrying (try 3)");
     try expectRecovered(&hooks, 3);
 }
@@ -9600,8 +9880,8 @@ test "processQueuedPrompt retries a gateway stream timeout as a dropped connecti
     try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
     try std.testing.expectEqualStrings("Recovered after timeout", hooks.history_assistant_text.?);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in 1s · attempt 1");
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · next try in 2s · attempt 2");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 2s (try 3)");
     try expectRecovered(&hooks, 3);
 }
 
@@ -9628,10 +9908,10 @@ test "processQueuedPrompt names a custom connection's missing first response and
     const statuses = hooks.route_recovery_statuses.items;
     try std.testing.expect(statuses.len > 2);
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, statuses[0].kind);
-    try std.testing.expectEqualStrings("local did not send a first response within 500 ms; raise timeouts.first_response_ms · next try in 1s · attempt 1", statuses[0].text.slice());
+    try std.testing.expectEqualStrings("local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying in 1s (try 2)", statuses[0].text.slice());
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, statuses[1].kind);
     try std.testing.expectEqualStrings("local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying (try 2)", statuses[1].text.slice());
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · next try in 2s · attempt 2");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 2s (try 3)");
     try expectRecovered(&hooks, 3);
 }
 
@@ -9988,7 +10268,7 @@ test "processQueuedPrompt preserves fast mode after a streamed rate limit" {
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     for (0..2) |index| try expectBodyContains(&gateway, index, "\"speed\":\"fast\"");
-    try expectModuleStatus(&hooks, 0, .waiting, "Rate limited · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Rate limited · retrying in ");
 }
 
 test "processQueuedPrompt keeps provider option fast after one HTTP failure" {
@@ -10016,7 +10296,7 @@ test "processQueuedPrompt keeps provider option fast after one HTTP failure" {
     for (0..2) |index| {
         try expectBodyContains(&gateway, index, "\"providerOptions\":{\"gateway\":{\"speed\":\"fast\",\"caching\":\"auto\"}}");
     }
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
     try expectRecovered(&hooks, 2);
 }
 
@@ -10099,7 +10379,7 @@ test "processQueuedPrompt retries replay-safe ReadFailed before success" {
     try std.testing.expectEqual(@as(usize, 1), countText(&hooks, "Recovered"));
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in 1s · attempt 1");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try expectRecovered(&hooks, 2);
     try std.testing.expectEqual(@as(usize, 1), hooks.route_recovery_clear_count);
@@ -10138,7 +10418,7 @@ test "processQueuedPrompt counts and retries a definitely unsent native setup fa
     try std.testing.expect(!hooks.recovery_checkpoints.items[1].outstanding_reservation);
     const final = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
     try std.testing.expectEqual(types.ModelRecoveryAction.delivering_response, final.action);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try expectRecovered(&hooks, 2);
 }
@@ -10149,10 +10429,10 @@ test "processQueuedPrompt routes native network failure classes through one hear
     const Case = struct {
         err: anyerror,
         stage: Stage,
-        waiting: []const u8 = "Connection lost · next try in 1s · attempt 1",
+        waiting: []const u8 = "Connection lost · retrying in 1s (try 2)",
         retrying: []const u8 = "Connection lost · retrying (try 2)",
     };
-    const offline: Case = .{ .err = error.UnknownHostName, .stage = .before_send, .waiting = "Offline · next try in 1s", .retrying = "Offline · retrying (try 2)" };
+    const offline: Case = .{ .err = error.UnknownHostName, .stage = .before_send, .waiting = "Offline · retrying in 1s (try 2)", .retrying = "Offline · retrying (try 2)" };
     const cases = [_]Case{
         .{ .err = error.TlsInitializationFailed, .stage = .before_send },
         offline,
@@ -10225,7 +10505,7 @@ test "processQueuedPrompt retries a server error event" {
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
     try expectRecovered(&hooks, 2);
 }
 
@@ -10277,7 +10557,7 @@ test "processQueuedPrompt keeps retrying an error event without a code" {
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
     try std.testing.expectEqual(@as(usize, 6), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
     try expectRecovered(&hooks, 6);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
@@ -10375,7 +10655,7 @@ test "processQueuedPrompt reports failed when an HTTP error ends a request that 
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     const statuses = hooks.route_recovery_statuses.items;
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, statuses[statuses.len - 1].kind);
     try std.testing.expectEqual(@as(usize, 2), statuses[statuses.len - 1].attempt);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
@@ -10441,10 +10721,10 @@ test "processQueuedPrompt a network failure after server errors waits as a dropp
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
     try std.testing.expectEqual(@as(usize, 6), gateway.request_models.items.len);
-    try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · next try in 2s · attempt 2");
+    try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · retrying in 2s (try 3)");
     const network_status = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, network_status.kind);
-    try std.testing.expect(std.mem.startsWith(u8, network_status.text.slice(), "Connection lost · next try in "));
+    try std.testing.expect(std.mem.startsWith(u8, network_status.text.slice(), "Connection lost · retrying in "));
     try std.testing.expectEqual(@as(usize, 6), network_status.attempt);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
 }
@@ -10614,7 +10894,7 @@ test "processQueuedPrompt preserves the fallback route until selection changes a
         job.model = @constCast("zai/glm-5.2");
         job.credential_source = .fx_login;
         job.account_id = @constCast("acct_1");
-        job.recovery_checkpoint = checkpoint;
+        job.resumed.checkpoint = checkpoint;
 
         try runFakePrompt(&gateway, &hooks, config, job);
 
@@ -10640,7 +10920,7 @@ test "processQueuedPrompt preserves the fallback route until selection changes a
         job.model = @constCast("zai/glm-5.2");
         job.credential_source = .fx_login;
         job.account_id = @constCast("acct_1");
-        job.recovery_checkpoint = checkpoint;
+        job.resumed.checkpoint = checkpoint;
 
         try runFakePrompt(&gateway, &hooks, config, job);
 
@@ -10679,7 +10959,7 @@ test "processQueuedPrompt fails closed without stable credential authority" {
     defer hooks.deinit();
     var job = fixture.job();
     job.model = @constCast("zai/glm-5.2");
-    job.recovery_checkpoint = checkpoint;
+    job.resumed.checkpoint = checkpoint;
 
     try std.testing.expectError(
         error.RecoveryCredentialAuthorityChanged,
@@ -10723,7 +11003,7 @@ test "processQueuedPrompt counts only failed provider attempts across tool follo
     try std.testing.expectEqual(types.ModelRecoveryCause.provider_unavailable, checkpoint.cause);
     const last = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, last.kind);
-    try std.testing.expect(std.mem.startsWith(u8, last.text.slice(), "Gateway error · next try in "));
+    try std.testing.expect(std.mem.startsWith(u8, last.text.slice(), "Gateway error · retrying in "));
     try std.testing.expectEqual(@as(usize, 2), last.attempt);
 
     fixture.cancel_flag.store(false, .monotonic);
@@ -10738,7 +11018,7 @@ test "processQueuedPrompt counts only failed provider attempts across tool follo
     var continued_job = fixture.job();
     continued_job.credential_source = .fx_login;
     continued_job.account_id = @constCast("acct_1");
-    continued_job.recovery_checkpoint = continued_checkpoint;
+    continued_job.resumed.checkpoint = continued_checkpoint;
     const continued_config = fixture.config();
 
     try runFakePrompt(&continued_gateway, &continued_hooks, continued_config, continued_job);
@@ -10787,7 +11067,7 @@ test "processQueuedPrompt explicit checkpoint continuation starts a fresh attemp
     var continued_job = fixture.job();
     continued_job.credential_source = .fx_login;
     continued_job.account_id = @constCast("acct_1");
-    continued_job.recovery_checkpoint = checkpoint;
+    continued_job.resumed.checkpoint = checkpoint;
     const continued_config = fixture.config();
 
     try runFakePrompt(&second_gateway, &second_hooks, continued_config, continued_job);
@@ -10860,7 +11140,7 @@ test "processQueuedPrompt resumed reply retries a size rejection with fewer imag
     continued_job.prompt = checkpoint.user.text;
     continued_job.images = checkpoint.user.images;
     continued_job.authorized_image_catalog = checkpoint.user.images;
-    continued_job.recovery_checkpoint = checkpoint;
+    continued_job.resumed.checkpoint = checkpoint;
     const continued_config = fixture.config();
 
     try runFakePrompt(&second_gateway, &second_hooks, continued_config, continued_job);
@@ -10904,7 +11184,7 @@ test "a cancel while a resumed reply's resend is rebuilt without its image keeps
         job.prompt = @constCast("Describe the attached image.");
         job.images = &images;
         job.authorized_image_catalog = &images;
-        job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+        job.resumed.checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
 
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -10965,7 +11245,7 @@ test "processQueuedPrompt clears scheduled retry when the next reservation fails
     try std.testing.expectEqual(@as(usize, 1), gateway.admitted_requests);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, hooks.route_recovery_statuses.items[2].kind);
     try std.testing.expectEqual(@as(usize, 2), hooks.route_recovery_statuses.items[2].attempt);
@@ -10998,7 +11278,7 @@ test "processQueuedPrompt replaces scheduled retry after provider pre-admission 
     try std.testing.expectEqual(@as(usize, 1), gateway.admitted_requests);
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try expectRouteStatus(
         &hooks,
@@ -11031,7 +11311,7 @@ test "processQueuedPrompt clears the waiting status when the retrying status can
     try std.testing.expectEqual(@as(usize, 1), gateway.admitted_requests);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 2), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, hooks.route_recovery_statuses.items[1].kind);
     try std.testing.expectEqual(@as(usize, 0), hooks.route_recovery_clear_count);
 }
@@ -11059,8 +11339,8 @@ test "processQueuedPrompt keeps retrying identical ReadFailed failures until one
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in 1s · attempt 1");
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · next try in 4s · attempt 3");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 4s (try 4)");
     try expectRecovered(&hooks, 4);
     try std.testing.expectEqual(@as(usize, 0), hooks.recovery_checkpoint_clears);
 }
@@ -11087,7 +11367,7 @@ test "processQueuedPrompt names a reset and a read failure the same dropped conn
     for (hooks.route_recovery_statuses.items[0 .. hooks.route_recovery_statuses.items.len - 1]) |status| {
         try std.testing.expect(std.mem.startsWith(u8, status.text.slice(), "Connection lost · "));
     }
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · next try in 4s · attempt 3");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 4s (try 4)");
     try expectRecovered(&hooks, 4);
 }
 
@@ -11135,7 +11415,7 @@ test "processQueuedPrompt ends the turn after three OS errors Zig has no name fo
     );
 
     try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in 1s · attempt 1");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
     try expectRouteStatus(
         &hooks,
         hooks.route_recovery_statuses.items.len - 1,
@@ -11182,7 +11462,7 @@ test "processQueuedPrompt clears retry status when a replay is cancelled" {
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 2), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try std.testing.expectEqual(@as(usize, 1), hooks.route_recovery_clear_count);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
@@ -11207,8 +11487,8 @@ test "processQueuedPrompt replaces retry status when replay finish is missing" {
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
     try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in 1s · attempt 1");
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · next try in 4s · attempt 3");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 4s (try 4)");
     try expectRecovered(&hooks, 4);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
@@ -11234,7 +11514,7 @@ test "processQueuedPrompt replaces retry status after an invalid replay completi
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try expectRouteStatus(&hooks, 2, .terminal_provider_error, "⚠ Provider unavailable · invalid provider completion · stopped after 2 attempts");
 }
@@ -11307,9 +11587,9 @@ test "processQueuedPrompt Esc while restarting a whitespace-only response ends t
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in 1s · attempt 1");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
-    try expectModuleStatus(&hooks, 2, .waiting, "Connection lost · next try in 2s · attempt 2");
+    try expectModuleStatus(&hooks, 2, .waiting, "Connection lost · retrying in 2s (try 3)");
     try std.testing.expectEqual(@as(usize, 2), hooks.route_recovery_clear_count);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
 }
@@ -11448,7 +11728,7 @@ test "processQueuedPrompt regenerates and executes a local tool once after ReadF
     try std.testing.expectEqualStrings("read_file", hooks.executed_names.items[0]);
     try std.testing.expectEqualStrings("call_read_recovered", hooks.executed_call_ids.items[0]);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try expectRecovered(&hooks, 2);
     try expectBodyContains(&gateway, 1, "fx did not execute that call");
@@ -11486,7 +11766,7 @@ test "processQueuedPrompt settles an interrupted local tool after a different st
 
     try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in 1s · attempt 1");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
     try expectRecovered(&hooks, 4);
     try expectFailedLifecycleContains(
         hooks.lifecycle_events.items,
@@ -11635,7 +11915,7 @@ test "processQueuedPrompt reconciles ReadFailed after provider-executed tool sta
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try expectRecovered(&hooks, 2);
     try expectBodyContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
@@ -11671,7 +11951,7 @@ test "processQueuedPrompt restarts failed response without committing its partia
     try std.testing.expectEqual(@as(usize, 1), countText(&hooks, "DISCARDED_PREVIEW software"));
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Gateway error · retrying (try 2)");
     try expectRecovered(&hooks, 2);
     try std.testing.expectEqualStrings("A complete replacement response.", hooks.history_turns.items[0].assistant.assistant);
@@ -11702,7 +11982,7 @@ test "processQueuedPrompt recovers provider error after streamed tool start" {
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Gateway error · retrying (try 2)");
     try expectRecovered(&hooks, 2);
     try expectBodyContains(&gateway, 1, "fx did not execute that call");
@@ -12435,7 +12715,7 @@ test "processQueuedPrompt resends a login the gateway refuses after a refresh th
     try std.testing.expectEqualStrings("token-before", gateway.request_api_keys.items[0]);
     for (gateway.request_api_keys.items[1..]) |key| try std.testing.expectEqualStrings("token-after", key);
     try std.testing.expect(needUserText(&hooks) == null);
-    try std.testing.expect(waitingTextStarting(&hooks, "Gateway refused the login · next try in "));
+    try std.testing.expect(waitingTextStarting(&hooks, "Gateway refused the login · retrying in "));
     try std.testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{ .if_needed, .reload, .force, .reload, .reload, .force, .reload }, hooks.credential_refresh_modes.items);
     try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
     try std.testing.expect(std.mem.find(u8, hooks.system_notices.items[0], "refused for now") != null);
@@ -12733,7 +13013,7 @@ test "processQueuedPrompt waits for a sign-in when a refused login's refresh sto
     try runFakePrompt(&gateway, &hooks, config, job);
 
     try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
-    try std.testing.expect(waitingTextStarting(&hooks, "Gateway refused the login · next try in "));
+    try std.testing.expect(waitingTextStarting(&hooks, "Gateway refused the login · retrying in "));
     const asked = needUserText(&hooks) orelse return error.TestExpectedSignInWait;
     try std.testing.expect(std.mem.startsWith(u8, asked, "Sign-in expired · waiting "));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(runtime_deps.CredentialRefreshMode, hooks.credential_refresh_modes.items, &.{.force}));
@@ -13131,7 +13411,7 @@ test "processQueuedPrompt keeps retrying past the old budget without invoking ro
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     try std.testing.expect(hooks.route_recovery_statuses.items.len >= 1);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
 }
 

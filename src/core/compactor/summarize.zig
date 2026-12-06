@@ -80,6 +80,7 @@ pub const Model = struct {
 
 pub const Error = ModelError || error{
     StoreFailed,
+    SessionPersistenceUncertain,
     NothingToCompact,
     EmptySummary,
     InvalidCheckpoint,
@@ -213,7 +214,7 @@ fn foldable(previous: Compacted) bool {
     return open.work.len > 0 or open.tools.len > 0;
 }
 
-fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store) error{ StoreFailed, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
+fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
     const number = previous.ledger_count + 1;
     const text = try checkpoint.render(arena, previous);
     try saveRecord(arena, store, .{ .kind = .ledger, .number = number }, try std.mem.concat(arena, u8, &.{ try ledgerTitle(arena, number, previous), text }));
@@ -793,9 +794,10 @@ fn tokens(texts: []const []const u8) usize {
     return std.math.cast(usize, estimator.estimate()) orelse std.math.maxInt(usize);
 }
 
-fn saveRecord(alloc: Allocator, store: compacted_records.Store, id: compacted_records.Id, content: []const u8) error{ StoreFailed, OutOfMemory }!void {
+fn saveRecord(alloc: Allocator, store: compacted_records.Store, id: compacted_records.Id, content: []const u8) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!void {
     compacted_records.save(alloc, store, id, content) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.SessionPersistenceUncertain => return error.SessionPersistenceUncertain,
         else => {
             trace.log(true, "saving compacted {s} {d} failed err={s}", .{ @tagName(id.kind), id.number, @errorName(err) });
             return error.StoreFailed;

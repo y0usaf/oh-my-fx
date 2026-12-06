@@ -1,4 +1,3 @@
-
 const std = @import("std");
 const fx = @import("benchmark_exports");
 

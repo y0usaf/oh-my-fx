@@ -145,6 +145,7 @@ pub const ServiceError = error{
     AdmissionFailed,
     ProviderFailed,
     Cancelled,
+    ReceiverRestarting,
 };
 
 pub const Services = struct {
@@ -278,6 +279,7 @@ pub const TurnContext = struct {
     ) anyerror!void = null,
     begin_context: ?*anyopaque = null,
     begin_fn: ?*const fn (*anyopaque) bool = null,
+    taken_fn: ?*const fn (*anyopaque) void = null,
     approval_note_context: ?*anyopaque = null,
     approval_note_fn: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) bool = null,
     live_metrics: ?*live_metrics.LiveMetrics = null,
@@ -356,6 +358,11 @@ pub const TurnContext = struct {
         return begin(self.begin_context orelse return true);
     }
 
+    pub fn hostedTurnTaken(self: *TurnContext) void {
+        const taken = self.taken_fn orelse return;
+        taken(self.begin_context orelse return);
+    }
+
     pub fn deinit(self: *TurnContext) void {
         if (self.hosted_release) |hosted| hosted.release();
         self.managed_executions.deinit();
@@ -432,7 +439,7 @@ pub const TurnContext = struct {
     }
 
     pub fn permissionPrompter(self: *TurnContext) permission_prompter.Prompter {
-        return .{ .context = self, .request_fn = requestChildPermission };
+        return .{ .context = self, .request_fn = requestChildPermission, .parent_checks = true };
     }
 
     fn requestChildPermission(

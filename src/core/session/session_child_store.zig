@@ -72,6 +72,8 @@ pub const BlobError = error{
     FileTooBig,
 };
 
+pub const RecordError = BlobError || error{SessionPersistenceUncertain};
+
 pub const Blobs = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
@@ -81,7 +83,7 @@ pub const Blobs = struct {
     pub const VTable = struct {
         put: *const fn (ctx: *anyopaque, bytes: []const u8) BlobError!Hash,
         put_file: *const fn (ctx: *anyopaque, file: std.Io.File, len: u64) BlobError!Hash,
-        put_record: *const fn (ctx: *anyopaque, name: []const u8, bytes: []const u8) BlobError!void,
+        put_record: *const fn (ctx: *anyopaque, name: []const u8, bytes: []const u8) RecordError!void,
         record_names: *const fn (ctx: *anyopaque, arena: Allocator) BlobError![]const []const u8,
         resolve: *const fn (ctx: *anyopaque, kind: ManagedChildKind, name: []const u8) BlobError!Hash,
         get: *const fn (ctx: *anyopaque, alloc: Allocator, hash: []const u8, max_bytes: usize) BlobError![]u8,
@@ -649,7 +651,7 @@ pub const MemoryBlobsForTesting = struct {
         return put(ctx, bytes);
     }
 
-    fn putRecord(ctx: *anyopaque, name: []const u8, bytes: []const u8) BlobError!void {
+    fn putRecord(ctx: *anyopaque, name: []const u8, bytes: []const u8) RecordError!void {
         const self = from(ctx);
         const hash = try put(ctx, bytes);
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -763,7 +765,7 @@ pub const SessionChildCapability = struct {
         return blobs.vtable.put_file(blobs.ctx, file, len);
     }
 
-    pub fn putRecord(self: *SessionChildCapability, name: []const u8, bytes: []const u8) BlobError!void {
+    pub fn putRecord(self: *SessionChildCapability, name: []const u8, bytes: []const u8) RecordError!void {
         const blobs = try self.writableBlobs();
         return blobs.vtable.put_record(blobs.ctx, name, bytes);
     }
@@ -1183,7 +1185,7 @@ pub const SessionChildCapability = struct {
             };
         };
 
-        var names: std.ArrayList([]u8) = .empty;
+        var names: collections.List([]u8) = .empty;
         errdefer {
             for (names.items) |name| alloc.free(name);
             names.deinit(alloc);

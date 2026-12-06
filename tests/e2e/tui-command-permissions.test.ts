@@ -21,6 +21,7 @@ import {
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
 import { latestTraceReportPath, readTraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -364,9 +365,10 @@ function startFakeGateway(
   const confirmationRequests: GatewayRequest[] = [];
   const classifierResponses = [...(options.classifierResponses ?? [])];
   const confirmations = confirmationReplay();
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     port: 0,
-    async fetch(req) {
+    fetch: (req) => untilStopped(pending, (async () => {
       const url = new URL(req.url);
       if (url.pathname === "/v1/models") {
         return Response.json({
@@ -395,7 +397,7 @@ function startFakeGateway(
       const response = responses.shift();
       if (!response) return new Response("unexpected request", { status: 500 });
       return typeof response === "function" ? await response(body) : response;
-    },
+    })(), "fake gateway stopped"),
   });
   const gateway = {
     baseUrl: `http://127.0.0.1:${server.port}`,
@@ -405,6 +407,7 @@ function startFakeGateway(
     confirmationRequests,
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
   gateways.push(gateway);
@@ -2318,7 +2321,7 @@ describe("effect-aware command permissions", () => {
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
-      const commands: Array<[string, string, string]> = [
+      const commands: Array<[string, string, string, Record<string, unknown>?]> = [
         ["trace_run_url_password", "echo ok\nhttps://example.com:8080\nPASSWORD=p@sswordLEAKED999", "sswordLEAKED999"],
         ["trace_run_url_api_key", "echo ok\nhttps://example.com:8080\nAPI_KEY='user@LEAKED_API999'", "LEAKED_API999"],
         ["trace_run_quote_token", "echo ok\nAPI_KEY='a'TOKEN='LEAK_AFTER_QUOTE1'", "LEAK_AFTER_QUOTE1"],
@@ -2331,12 +2334,25 @@ describe("effect-aware command permissions", () => {
         ["trace_run_url_no_at", "echo ok\nhttps://user:LEAKE2\nPASSWORD=p@host.example", "LEAKE2"],
         ["trace_run_escaped_backslash", "echo ok\nAPI_KEY='a\\TOKEN=' LEAK_BSLASH_123456'", "LEAK_BSLASH_123456"],
         ["trace_run_deep_url", `echo ok\nTOKEN='API_KEY=https://user:${"A".repeat(80)}',LEAK_INNER_URL_789@example.com`, "LEAK_INNER_URL_789"],
+        ["trace_run_outer_double", "echo ok\nAPI_KEY='x\"TOKEN=a\n' LEAK_OUTER_DQ_LIVE\"", "LEAK_OUTER_DQ_LIVE"],
+        ["trace_run_cover_double", "echo ok\nTOKEN='API_KEY=x,\"SECRET=a\n' LEAK_COVER_DQ_LIVE\"", "LEAK_COVER_DQ_LIVE"],
+        ["trace_run_double_next_line", "echo ok\nAPI_KEY='x\"TOKEN=a\n' LEAK_DQ_NEXT_LIVE\"\necho BENIGN_NEXT_LINE", "LEAK_DQ_NEXT_LIVE"],
+        ["trace_run_cut_open_quote", "echo ok\nAPI_KEY='x", "LEAK_LIVE_CWD", { cwd: "/tmp/API_KEY='LEAK_LIVE_CWD'" }],
+        ["trace_run_even_quotes", "echo ok\nAPI_KEY='x\"TOKEN=a'b\n' LEAK_1\"\necho hi && TOKEN='LEAK_LIVE_NEXT_LINE'", "LEAK_LIVE_NEXT_LINE"],
       ];
+      const editId = "trace_edit_cut_open_quote";
       const rootPrompt = "Run the secret run fixture.";
       const gateway = startDynamicFakeGateway(async (body) => {
         if (!body.includes(rootPrompt)) return finalText("unexpected request");
-        for (const [id, command] of commands) {
-          if (!body.includes(`"toolCallId":"${id}"`)) return toolCall(command, {}, id);
+        for (const [id, command, , options] of commands) {
+          if (!body.includes(`"toolCallId":"${id}"`)) return toolCall(command, options ?? {}, id);
+        }
+        if (!body.includes(`"toolCallId":"${editId}"`)) {
+          return gatewayToolCall("edit_file", {
+            path: "target.txt",
+            old_string: "echo ok\nAPI_KEY='x",
+            new_string: "API_KEY='LEAK_LIVE_NEW_STR'",
+          }, editId);
         }
         return finalText("secret runs done");
       });
@@ -2375,7 +2391,22 @@ describe("effect-aware command permissions", () => {
         expect(call).toBeDefined();
         expect(String(call!.args)).toContain("echo ok");
         expect(String(call!.args)).not.toContain(leak);
+        if (!/double|cut_open|even_quotes/.test(id)) continue;
+        let parses = true;
+        try {
+          JSON.parse(String(call!.args));
+        } catch {
+          parses = false;
+        }
+        expect({ id, parses }).toEqual({ id, parses: true });
       }
+      const nextLine = calls.find((record) => record.call_id === "trace_run_double_next_line");
+      expect(String(nextLine!.args)).toContain("echo BENIGN_NEXT_LINE");
+      const edit = calls.find((record) => record.call_id === editId);
+      expect(edit).toBeDefined();
+      expect(String(edit!.args)).toContain("echo ok");
+      expect(String(edit!.args)).not.toContain("LEAK_LIVE_NEW_STR");
+      expect(() => JSON.parse(String(edit!.args))).not.toThrow();
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       await activeSession.sendText("/quit");
@@ -4105,6 +4136,72 @@ describe("effect-aware command permissions", () => {
       expect(await activeSession.waitForSessionEnd()).toBe(true);
       await activeSession.kill();
       activeSession = null;
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI provider_strict sends its provider list on the session title and the safety review",
+    async () => {
+      const root = createIsolatedRoot();
+      const order = ["azure", "anthropic"];
+      const marker = join(root.workspace, "strict-reviewed.txt");
+      let titleSent!: () => void;
+      const titled = new Promise<void>((resolve) => (titleSent = resolve));
+      let calls = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        calls += 1;
+        if (calls > 1) return finalText("TUI strict routing reviewed.");
+        await titled;
+        return toolCall(`printf strict > ${JSON.stringify(marker)}`, {}, "strict_review_1");
+      }, {
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+        titleResponses: [() => {
+          titleSent();
+          return fakeGatewayTitleDefault();
+        }],
+      });
+      try {
+        activeSession = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: {
+            HOME: root.home,
+            AI_GATEWAY_API_KEY: "fake-command-permission-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_MODEL: MODEL,
+            FX_AUTO_UPGRADE: "0",
+            NO_COLOR: "1",
+            FX_PERMISSION_MODE: "auto",
+            FX_PROVIDER_ORDER: order.join(","),
+            FX_PROVIDER_STRICT: "true",
+          },
+          width: 160,
+          height: 40,
+        });
+        await activeSession.waitForComposer(TIMEOUT);
+        await activeSession.sendText("Run the strict routing fixture.");
+        await activeSession.waitForText("TUI strict routing reviewed.", TIMEOUT);
+        expect(readFileSync(marker, "utf8")).toBe("strict");
+        const only = (body: string) => {
+          const options = JSON.parse(body).providerOptions?.gateway ?? {};
+          return { order: options.order, only: options.only };
+        };
+        const strict = { order: undefined, only: order };
+        expect(gateway.requests.map((request) => only(request.body))).toEqual([strict, strict]);
+        expect(gateway.titleRequests.map((request) => only(request.body))).toEqual([strict]);
+        expect(gateway.classifierRequests.map((request) => only(request.body))).toEqual([strict]);
+
+        await activeSession.sendText("/quit");
+        expect(await activeSession.waitForSessionEnd()).toBe(true);
+        await activeSession.kill();
+        activeSession = null;
+      } finally {
+        gateway.stop();
+      }
     },
     TIMEOUT,
   );

@@ -1,12 +1,9 @@
 const std = @import("std");
 const server = @import("server.zig");
 const host_target = @import("../core/hosts/target.zig");
-const skill_loading = @import("../core/skills/skill_loading.zig");
-const builtin_skills = @import("../builtins/skills.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
-const skill_runtime = @import("../core/skills/skill_runtime.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 
 const Allocator = std.mem.Allocator;
@@ -22,12 +19,10 @@ pub const PrepareError = Allocator.Error || error{
 pub const Binding = struct {
     root: []u8,
     access: workspace_access.WorkspaceAccess,
-    skills: skill_loading.LoadedSkills,
 
     pub fn deinit(self: *Binding, alloc: Allocator) void {
         alloc.free(self.root);
         self.access.deinit(alloc);
-        self.skills.deinit(alloc);
         self.* = undefined;
     }
 };
@@ -67,14 +62,9 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch return error.CwdUnavailable;
     dir.close(io_mod.getIo());
 
-    var access = try loadAccess(state, alloc, root);
-    errdefer access.deinit(alloc);
-    var skills = try skill_loading.loadSkills(alloc, root, builtin_skills.root_policy);
-    errdefer skills.deinit(alloc);
-    skill_runtime.traceDiagnostics("acp_session_workspace", skills.diagnostics);
-
+    const access = try loadAccess(state, alloc, root);
     root_owned = false;
-    return .{ .root = root, .access = access, .skills = skills };
+    return .{ .root = root, .access = access };
 }
 
 fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const u8) PrepareError!workspace_access.WorkspaceAccess {
@@ -105,10 +95,9 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
     };
 }
 
-pub fn commit(state: *server.ServerState, binding: *Binding) Allocator.Error!void {
+pub fn commit(state: *server.ServerState, binding: *Binding) !void {
     std.debug.assert(state.active_session == null);
-    try state.skills.replaceLoadedWithMods(state.alloc, binding.skills.dir, binding.skills.skills, binding.skills.diagnostics, binding.skills.mod_pins);
-    binding.skills = .{};
+    if (comptime !host_target.is_wasm) try server.startSkillsLoad(state, binding.root);
     debug_trace.logf("acp", "session workspace rebound bytes={d}", .{binding.root.len});
     if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = binding.root;

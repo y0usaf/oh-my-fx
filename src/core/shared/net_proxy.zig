@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("fmt_rt.zig");
 const url_authority = @import("url_authority.zig");
 const builtin = @import("builtin");
 const io_mod = @import("io.zig");
@@ -8,6 +9,7 @@ const tls_roots = @import("tls_roots.zig");
 const net_connect = @import("net_connect.zig");
 const poll_once = @import("poll_once.zig");
 const ipv6_loopback = @import("ipv6_loopback.zig");
+const close_latch = @import("close_latch.zig");
 
 const HostName = std.Io.net.HostName;
 const Protocol = std.http.Client.Protocol;
@@ -63,7 +65,7 @@ fn parseInto(route: *Route, value: []const u8) Parsed {
     const url = if (std.mem.find(u8, value, "://") != null)
         value
     else
-        std.mem.print(&url_buf, "http://{s}", .{value}) catch return .invalid;
+        fmt_rt.bufPrint(&url_buf, "http://{s}", .{value}) catch return .invalid;
     if (url_authority.bracketedAuthorityIsBad(url)) return .invalid;
     const uri = std.Uri.parse(url) catch return .invalid;
     const protocol = Protocol.fromUri(uri) orelse return .{ .unsupported_scheme = uri.scheme };
@@ -95,7 +97,7 @@ fn basicAuthorization(uri: std.Uri, out: *[basic.max_value_len]u8) ?[]const u8 {
     const password = (uri.password orelse std.Uri.Component.empty).toRaw(&password_buf) catch return null;
     if (user.len > basic.max_user_len or password.len > basic.max_password_len) return null;
     var pair_buf: [basic.max_user_len + 1 + basic.max_password_len]u8 = undefined;
-    const pair = std.mem.print(&pair_buf, "{s}:{s}", .{ user, password }) catch return null;
+    const pair = fmt_rt.bufPrint(&pair_buf, "{s}:{s}", .{ user, password }) catch return null;
     return std.mem.print(out, "Basic {b64}", .{pair}) catch null;
 }
 
@@ -152,11 +154,13 @@ pub fn ignoredProxyNote(alloc: std.mem.Allocator, lookup: Lookup) std.mem.Alloca
         break;
     }
     const found = first orelse return null;
-    if (scheme) |s| return try alloc.print(
+    if (scheme) |s| return try fmt_rt.allocPrint(
+        alloc,
         "{s} names a {s} proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.",
         .{ found.name, s },
     );
-    return try alloc.print(
+    return try fmt_rt.allocPrint(
+        alloc,
         "{s} is not a valid proxy URL, so fx connects directly.",
         .{found.name},
     );
@@ -263,6 +267,7 @@ pub const OpenError = std.http.Client.RequestError || TunnelError;
 pub const ConnectError = std.http.Client.ConnectError || TunnelError;
 
 pub fn connect(client: *std.http.Client, host: HostName, port: u16, protocol: Protocol) ConnectError!*Connection {
+    close_latch.holdWhileClosing("connection");
     switch (protocol) {
         .plain => if (plainNeedsDirect(client, host.bytes)) return connectPlainDirect(client, host, port),
         .tls => if (tunnelRoute(host.bytes)) |route| return tunnel(client, route, host, port),
@@ -276,6 +281,7 @@ pub fn open(
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
 ) OpenError!std.http.Client.Request {
+    close_latch.holdWhileClosing("request");
     if (options.connection != null) return ipv6_loopback.request(client, method, uri, options);
     const protocol = Protocol.fromUri(uri) orelse return ipv6_loopback.request(client, method, uri, options);
     var host_buf: [HostName.max_len]u8 = undefined;
@@ -380,8 +386,8 @@ fn writeConnect(w: *std.Io.Writer, host: []const u8, port: u16, authorization: ?
     const bracket = std.mem.findScalar(u8, host, ':') != null;
     const open_b: []const u8 = if (bracket) "[" else "";
     const close_b: []const u8 = if (bracket) "]" else "";
-    try w.print("CONNECT {s}{s}{s}:{d} HTTP/1.1\r\nHost: {s}{s}{s}:{d}\r\n", .{ open_b, host, close_b, port, open_b, host, close_b, port });
-    if (authorization) |value| try w.print("Proxy-Authorization: {s}\r\n", .{value});
+    try fmt_rt.print(w, "CONNECT {s}{s}{s}:{d} HTTP/1.1\r\nHost: {s}{s}{s}:{d}\r\n", .{ open_b, host, close_b, port, open_b, host, close_b, port });
+    if (authorization) |value| try fmt_rt.print(w, "Proxy-Authorization: {s}\r\n", .{value});
     try w.writeAll("\r\n");
     try w.flush();
 }
@@ -730,17 +736,19 @@ fn namedBy(list: []const u8, host: []const u8) bool {
 }
 
 test "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzProxyNoProxy, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "example.com,.internal.example.com",
-            "localhost,127.0.0.1,::1",
-            "*",
-            "proxy.test:8080,10.0.0.0/8",
-            "",
-            ",,,",
-            ".example.com",
-        }) ++ @import("fuzz_corpus").proxy_no_proxy.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "api.example.com" }}, &.{.{ .bytes = "localhost" }}, &.{.{ .bytes = "[::1]" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "example.com,.internal.example.com",
+        "localhost,127.0.0.1,::1",
+        "*",
+        "proxy.test:8080,10.0.0.0/8",
+        "",
+        ",,,",
+        ".example.com",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzProxyNoProxy, &seeds);
+    try std.testing.fuzz({}, fuzzProxyNoProxy, .{ .corpus = &(seeds ++ @import("fuzz_corpus").proxy_no_proxy.*) });
 }
 
 test "every saved input of the proxy_no_proxy fuzz target starts with the length of the bytes it holds" {
@@ -812,6 +820,53 @@ fn testClient() std.http.Client {
     var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
     client.now = std.Io.Clock.real.now(std.testing.io);
     return client;
+}
+
+test "once a close saved, a request holds before it connects, and connects only when the hold ends" {
+    if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = std.testing.io;
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    var client = testClient();
+    defer client.deinit();
+    const Opener = struct {
+        client: *std.http.Client,
+        uri: std.Uri,
+        opened: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var request = open(self.client, .GET, self.uri, .{ .keep_alive = false }) catch |err| {
+                self.failure = err;
+                return;
+            };
+            request.deinit();
+            self.opened.store(true, .seq_cst);
+        }
+    };
+    var opener = Opener{
+        .client = &client,
+        .uri = .{ .scheme = "http", .host = .{ .raw = "127.0.0.1" }, .port = server.socket.address.getPort(), .path = .{ .raw = "/" } },
+    };
+    close_latch.close();
+    const thread = try std.Thread.spawn(.{}, Opener.run, .{&opener});
+    while (close_latch.heldForTest() == 0) {
+        std.Thread.yield() catch {};
+    }
+    var fds = [_]std.posix.pollfd{.{ .fd = server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const while_held = try poll_once.pollOnce(&fds, 100);
+    const opened_while_held = opener.opened.load(.seq_cst);
+    close_latch.resetForTest();
+    thread.join();
+    try std.testing.expectEqual(poll_once.Outcome.timed_out, while_held);
+    try std.testing.expect(!opened_while_held);
+    try std.testing.expectEqual(@as(?anyerror, null), opener.failure);
+    try std.testing.expect(opener.opened.load(.seq_cst));
+    const stream = try server.accept(io);
+    stream.close(io);
 }
 
 test "a proxy that takes the connection and never answers CONNECT fails the tunnel by its deadline" {

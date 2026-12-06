@@ -270,6 +270,7 @@ pub const Grid = struct {
     cursor_visible: bool = true,
     cursor_shape: contracts.CursorShape = .block,
     cursor_blinking: bool = true,
+    default_foreground: ?u24 = null,
     scroll_top: u16,
     scroll_bottom: u16,
     origin_mode: bool = false,
@@ -849,6 +850,17 @@ pub const Grid = struct {
 
     fn dispatchOsc(self: *Grid) !void {
         const payload = self.osc_buffer.items;
+        if (std.mem.eql(u8, payload, "110")) {
+            self.default_foreground = null;
+            return;
+        }
+        if (std.mem.startsWith(u8, payload, "10;")) {
+            const spec = payload["10;".len..];
+            if (spec.len == 7 and spec[0] == '#') {
+                self.default_foreground = std.fmt.parseInt(u24, spec[1..], 16) catch self.default_foreground;
+            }
+            return;
+        }
         if (payload.len < 2 or payload[0] != '8' or payload[1] != ';') return;
         var i: usize = 2;
         while (i < payload.len and payload[i] != ';') : (i += 1) {}
@@ -1081,6 +1093,7 @@ pub const Grid = struct {
             &.{};
         self.replaceActiveHyperlinkParams(params);
         self.current_style = source.current_style;
+        self.default_foreground = source.default_foreground;
     }
 
     pub fn copySavedNormalScreenFrom(self: *Grid, source: Grid) !void {
@@ -1910,6 +1923,7 @@ pub const Grid = struct {
     fn resetTerminal(self: *Grid) void {
         if (self.saved_normal_screen != null) self.leaveAlternateScreen();
         @memset(self.cells, .{});
+        self.default_foreground = null;
         self.row_origin = 0;
         self.cursor_row = 1;
         self.cursor_col = 1;
@@ -2496,7 +2510,7 @@ pub const Grid = struct {
                     cur_hyperlink = cell.style.hyperlink_id;
                 }
                 if (cell.codepoint == '│') try out.print("\x1b[{d}G", .{col});
-                if (after_regional_indicator and isRegionalIndicator(cell.codepoint)) {
+                if (after_regional_indicator and display_width.isRegionalIndicator(cell.codepoint)) {
                     try out.print("\x1b[{d}G", .{col});
                 }
                 const suffix = next.combiningSuffix(cell.combining_suffix_id);
@@ -2508,7 +2522,7 @@ pub const Grid = struct {
                 const disputed_width = suffix != null and hasVariationSelector(suffix.?);
                 if (disputed_width and cell.width == 2) try out.writeAll("\x1b[2X");
                 try emitCodepoint(out, cell.codepoint);
-                after_regional_indicator = isRegionalIndicator(cell.codepoint);
+                after_regional_indicator = display_width.isRegionalIndicator(cell.codepoint);
                 if (suffix) |bytes| {
                     try out.writeAll(bytes);
                 }
@@ -3292,10 +3306,6 @@ fn cellsEqual(a_grid: Grid, a: Cell, b_grid: Grid, b: Cell) bool {
     const a_params = a_grid.hyperlinkParams(a.style.hyperlink_id) orelse return false;
     const b_params = b_grid.hyperlinkParams(b.style.hyperlink_id) orelse return false;
     return std.mem.eql(u8, a_url, b_url) and std.mem.eql(u8, a_params, b_params);
-}
-
-fn isRegionalIndicator(codepoint: u21) bool {
-    return codepoint >= 0x1F1E6 and codepoint <= 0x1F1FF;
 }
 
 fn hasVariationSelector(suffix: []const u8) bool {
@@ -5637,4 +5647,22 @@ test "bounded deterministic corrupt checkpoint fuzz" {
         ) catch continue;
         restored.deinit();
     }
+}
+
+test "OSC 10 sets the default text color the grid records, and OSC 110 and RIS clear it" {
+    var grid = try Grid.init(testing.allocator, 10, 2);
+    defer grid.deinit();
+    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
+    try grid.feed("\x1b]10;#c80df5\x1b\\");
+    try testing.expectEqual(@as(?u24, 0xc80df5), grid.default_foreground);
+    try grid.feed("\x1b]10;?\x1b\\\x1b]10;rgb:ff/ff/ff\x07\x1b]10;#zzzzzz\x07");
+    try testing.expectEqual(@as(?u24, 0xc80df5), grid.default_foreground);
+    var copy = try Grid.init(testing.allocator, 10, 2);
+    defer copy.deinit();
+    try copy.copyPresentationStateFrom(grid);
+    try testing.expectEqual(@as(?u24, 0xc80df5), copy.default_foreground);
+    try grid.feed("\x1b]110\x1b\\");
+    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
+    try grid.feed("\x1b]10;#010203\x07\x1bc");
+    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
 }

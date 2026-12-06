@@ -17,7 +17,7 @@ pub const LogoutResult = struct {
 pub const LocalLogout = struct {
     result: LogoutResult,
     refresh_token: ?[]u8 = null,
-    kept: bool = false,
+    kept: ?pending_revocation.Lease = null,
 };
 
 pub fn Provider(
@@ -66,11 +66,11 @@ pub fn Provider(
                 revoke(alloc, transport, token) catch |err| {
                     debug_trace.logf("auth", "{s} logout revocation failed err={s}", .{ trace_label, @errorName(err) });
                     result.revocation_failed = true;
-                    result.retry_kept = local.kept and pending_revocation.retryable(err);
-                    if (local.kept and !result.retry_kept) pending_revocation.forgetIn(alloc, place, token);
+                    result.retry_kept = local.kept != null and pending_revocation.retryable(err);
+                    if (local.kept != null and !result.retry_kept) pending_revocation.forgetIn(alloc, place, token);
                     return result;
                 };
-                if (local.kept) pending_revocation.forgetIn(alloc, place, token);
+                if (local.kept != null) pending_revocation.forgetIn(alloc, place, token);
             }
             return result;
         }
@@ -84,7 +84,7 @@ pub fn Provider(
             var revocation_failed = false;
             var refresh_token: ?[]u8 = null;
             errdefer if (refresh_token) |token| secret.zeroAndFree(alloc, token);
-            var kept = false;
+            var kept: ?pending_revocation.Lease = null;
             const loaded_session = mutation.load(alloc) catch |err| blk: {
                 debug_trace.logf("auth", "{s} logout could not load the saved credential err={s}", .{ trace_label, @errorName(err) });
                 revocation_failed = true;
@@ -97,7 +97,7 @@ pub fn Provider(
                 kept = pending_revocation.keepIn(alloc, place, .{ .refresh_token = session.refresh_token });
             }
             const deletion = mutation.delete() catch |err| {
-                if (kept) pending_revocation.forgetIn(alloc, place, refresh_token.?);
+                if (kept != null) pending_revocation.forgetIn(alloc, place, refresh_token.?);
                 return err;
             };
             return .{

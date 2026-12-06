@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { onlySessionId } from "./saved-sessions";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
+import { stdoutFrames } from "./render-lab/tape";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewaySse, startFakeGateway, tmuxAvailable,
@@ -268,8 +269,8 @@ describe("Ctrl+O full detail", () => {
       expectNoClutter(rows);
       expectInOrder(rows, [
         ["┃ Try the flaky route"],
-        ["rate limited · retrying (try 2)"],
-        ["gateway", MODEL],
+        ["Rate limited · retrying (try 2)"],
+        ["gateway", MODEL, "rate limited"],
         ["Recovered answer."],
         [MODEL, "in 90", "out 4", "recovered on try 2", genId(7)],
         ["Turn ·"],
@@ -285,7 +286,8 @@ describe("Ctrl+O full detail", () => {
     const blocked = fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
     const cutOff = fakeGatewaySse([{ type: "text-delta", id: "answer_1", delta: "CUT_OFF_PART" }]);
     const env = setup([blocked, cutOff, textReply("Recovered answer.", 90, 4, genId(9))]);
-    const callRows = (rows: string[]) => rows.filter((row) => / · (retrying \(try|recovered on try)|Error · /.test(row)).map((row) => row.replace(/\d\d:\d\d:\d\d/, "T"));
+    const callRows = (rows: string[]) =>
+      rows.filter((row) => / · (retrying \(try|recovered on try)|Error · |^ {4}gateway · /.test(row)).map((row) => row.replace(/\d\d:\d\d:\d\d/, "T"));
     let session: Session | undefined;
     try {
       session = await start(shellQuote(binary), env.workspace, env.env);
@@ -294,8 +296,10 @@ describe("Ctrl+O full detail", () => {
       expectNoClutter(live);
       expectInOrder(live, [
         ["┃ Try the blocked route"],
-        ["content filter · retrying (try 2)"],
-        ["interrupted · retrying (try 3)"],
+        ["Blocked by the content filter · retrying (try 2)"],
+        [`    gateway · ${MODEL} · content filter · no gen ID returned`],
+        ["Connection lost · retrying (try 3)"],
+        [`    gateway · ${MODEL} · interrupted · no gen ID returned`],
         ["Recovered answer."],
         [MODEL, "in 90", "out 4", "recovered on try 3", genId(9)],
         ["Turn ·"],
@@ -325,8 +329,8 @@ describe("Ctrl+O full detail", () => {
       },
       textReply("Answered after the crash.", 40, 3, genId(10)),
     ]);
-    const retryRow = /^  \d\d:\d\d:\d\d · unavailable · retrying \(try 2\)$/;
-    const hintRow = `    gateway · ${MODEL} · server asked to wait 1 s · no gen ID returned`;
+    const retryRow = /^  \d\d:\d\d:\d\d · Gateway error · retrying \(try 2\)$/;
+    const hintRow = `    gateway · ${MODEL} · unavailable · server asked to wait 1 s · no gen ID returned`;
     let session: Session | undefined;
     try {
       session = await start(shellQuote(binary), env.workspace, env.env);
@@ -347,7 +351,7 @@ describe("Ctrl+O full detail", () => {
       expect(resumed.filter((row) => retryRow.test(row))).toEqual(liveRetry);
       expect(resumed.filter((row) => row === hintRow)).toHaveLength(1);
       expect(resumed.some((row) => row.includes("Error ·"))).toBe(false);
-      expectInOrder(resumed, [["┃ Retry, then die"], ["unavailable · retrying (try 2)"], ["Answered after the crash."], [MODEL, "recovered on try 3", genId(10)]]);
+      expectInOrder(resumed, [["┃ Retry, then die"], ["Gateway error · retrying (try 2)"], ["Answered after the crash."], [MODEL, "recovered on try 3", genId(10)]]);
     } finally {
       await session?.kill();
       env.cleanup();
@@ -364,7 +368,7 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(binary), env.workspace, env.env);
       await session.sendText("Wait, then stop");
-      await session.waitForText("next try in", TIMEOUT);
+      await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText("What can fx do differently?", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
@@ -398,7 +402,7 @@ describe("Ctrl+O full detail", () => {
       const live = await fullDetail(session);
       expectInOrder(live, [
         ["┃ Block me four times"],
-        ["content filter · retrying (try 4)"],
+        ["Blocked by the content filter · retrying (try 4)"],
         ["KEPT_BLOCKED_PART"],
         ["Error ·", "content filter"],
         ["▪ Cancelled"],
@@ -425,12 +429,12 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(binary), env.workspace, env.env);
       await session.sendText("Wait, then stop");
-      await session.waitForText("next try in", TIMEOUT);
+      await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText("What can fx do differently?", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
-      await session.waitForText("Skills", TIMEOUT);
+      await session.waitForText(/^skills\s/m, TIMEOUT);
       await session.sendKeys("Escape");
       await session.waitForComposer(TIMEOUT);
       const live = await fullDetail(session);
@@ -463,6 +467,32 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
+  test.skipIf(!tmuxAvailable())("a detail row cut before a word too long for any row ends at its last word", async () => {
+    const env = setup([anonymousReply("Answered without an ID.")]);
+    const tapePath = join(env.home, "detail.fxtape");
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(binary), env.workspace, { ...env.env, NO_COLOR: undefined, FX_RECORD: tapePath });
+      await ask(session, "Answer without an ID", "Answered without an ID.");
+      await session.resizeWindow(11, 70);
+      await session.sendHexBytes(["0f"]);
+      await session.waitForPane((pane) => pane.includes("gen ID") && pane.includes("returne"), TIMEOUT);
+      await session.sendHexBytes(["1b"]);
+      await session.resizeWindow(120, 70);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+      const drawn = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
+      const after = [...drawn.matchAll(/(?: {4}|\x1b\[\d+;5H)gen ID(.)/gs)].map((match) => match[1]);
+      expect(after.length).toBeGreaterThan(0);
+      expect(after.filter((next) => next !== "\x1b")).toEqual([]);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("a server error then a success shows each attempt in order", async () => {
     const env = setup([serverError(), textReply("Second try worked.", 30, 3, genId(8))]);
     let session: Session | undefined;
@@ -471,7 +501,7 @@ describe("Ctrl+O full detail", () => {
       await ask(session, "Try the broken route", "Second try worked.");
       const rows = await fullDetail(session);
       expectNoClutter(rows);
-      expectInOrder(rows, [["┃ Try the broken route"], ["retrying (try 2)"], ["gateway", MODEL], ["Second try worked."], [MODEL, "in 30", "out 3", "recovered on try 2", genId(8)]]);
+      expectInOrder(rows, [["┃ Try the broken route"], ["Gateway error · retrying (try 2)"], ["gateway", MODEL], ["Second try worked."], [MODEL, "in 30", "out 3", "recovered on try 2", genId(8)]]);
       expect(rows.some((row) => row.includes("Error ·"))).toBe(false);
     } finally {
       await session?.kill();

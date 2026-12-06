@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const monitor = @import("../../core/monitor/monitor.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
@@ -45,7 +46,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         .start => if (std.mem.trim(u8, command, " \t\r\n").len == 0)
             return .{ .failure = try ctx.allocator.dupe(u8, "monitor start requires a command") }
         else if (command.len > monitor.saved.max_command_bytes)
-            return .{ .failure = try ctx.allocator.print("monitor command is longer than {d} bytes: put it in a script and run that", .{monitor.saved.max_command_bytes}) },
+            return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor command is longer than {d} bytes: put it in a script and run that", .{monitor.saved.max_command_bytes}) },
         .stop => if (id.len == 0)
             return .{ .failure = try ctx.allocator.dupe(u8, "monitor stop requires the id that start returned") },
         .list => {},
@@ -55,7 +56,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     input.* = .{ .action = action };
     errdefer input.deinit(ctx.allocator);
     input.command = try ctx.allocator.dupe(u8, command);
-    input.label = try cleanLabel(ctx.allocator, if (label.len > 0) label else command);
+    input.label = try cleanLabel(ctx.allocator, ctx.scratch_allocator, if (label.len > 0) label else command);
     input.id = try ctx.allocator.dupe(u8, id);
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }
@@ -66,9 +67,9 @@ fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {
     alloc.destroy(input);
 }
 
-fn cleanLabel(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
-    var encoded = try text_utils.encodeTerminalSafeInline(alloc, raw, max_label_bytes);
-    defer encoded.deinit(alloc);
+fn cleanLabel(alloc: Allocator, scratch: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    var encoded = try text_utils.encodeTerminalSafeInline(scratch, raw, max_label_bytes);
+    defer encoded.deinit(scratch);
     return alloc.dupe(u8, encoded.bytes);
 }
 
@@ -86,7 +87,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
 
 fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (registry.count() >= monitor.max_monitors) return .{
-        .failure = try ctx.allocator.print("monitor limit reached: {d} monitors run. Stop one first.", .{monitor.max_monitors}),
+        .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run. Stop one first.", .{monitor.max_monitors}),
     };
     const shell_args = try shellArguments(ctx.allocator, .{ .action = "run", .command = input.command, .yield_time_ms = 0 });
     defer ctx.allocator.free(shell_args);
@@ -105,11 +106,11 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
         },
         .success => |body| {
             defer ctx.allocator.free(body);
-            const id = sessionId(ctx.allocator, body) catch |err| {
+            const id = sessionId(ctx.allocator, ctx.scratch_allocator, body) catch |err| {
                 if (shell_commit) |token| tool_dispatch.reportResultCommit(ctx, token);
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
-                    error.NoSessionId => .{ .failure = try endedAtOnce(ctx.allocator, body) },
+                    error.NoSessionId => .{ .failure = try endedAtOnce(ctx.allocator, ctx.scratch_allocator, body) },
                 };
             };
             defer ctx.allocator.free(id);
@@ -119,11 +120,12 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
                 stopQuietly(ctx, id);
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
-                    error.TooManyMonitors => .{ .failure = try ctx.allocator.print("monitor limit reached: {d} monitors run.", .{monitor.max_monitors}) },
+                    error.TooManyMonitors => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run.", .{monitor.max_monitors}) },
                 };
             };
             debug_trace.logf("monitor", "event=start id={s} command_bytes={d}", .{ id, input.command.len });
-            return .{ .success = try ctx.allocator.print(
+            return .{ .success = try fmt_rt.allocPrint(
+                ctx.allocator,
                 "Monitor {s} ({s}) started. Its output arrives as messages from it, at most one every {d} seconds. While you are busy or blocked on a prompt, the newest {d} wait and older ones are dropped, so read the file each message names with read_file for everything it printed: the newest 4 to 8 MiB. Stop it with action=stop and id={s}.",
                 .{ id, input.label, @divTrunc(monitor.event.min_gap_ms, 1000), monitor.event.max_held, id },
             ) };
@@ -157,8 +159,8 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
     return try endedText(ctx.allocator, snapshot.output_delta, monitor.endedOf(snapshot.state));
 }
 
-fn endedAtOnce(alloc: Allocator, body: []const u8) Allocator.Error![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+fn endedAtOnce(alloc: Allocator, scratch: Allocator, body: []const u8) Allocator.Error![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return endedText(alloc, "", .unknown),
     };
@@ -175,18 +177,20 @@ fn endedAtOnce(alloc: Allocator, body: []const u8) Allocator.Error![]u8 {
 
 fn endedText(alloc: Allocator, output: []const u8, ended: monitor.event.Ended) Allocator.Error![]u8 {
     const how = switch (ended) {
-        .exit_code => |code| try alloc.print("it exited with code {d}", .{code}),
-        .signal => |number| try alloc.print("it was killed by signal {d}", .{number}),
+        .exit_code => |code| try fmt_rt.allocPrint(alloc, "it exited with code {d}", .{code}),
+        .signal => |number| try fmt_rt.allocPrint(alloc, "it was killed by signal {d}", .{number}),
         .unknown => try alloc.dupe(u8, "it is no longer running"),
     };
     defer alloc.free(how);
     const composed = try monitor.event.compose(alloc, output);
     defer composed.deinit(alloc);
-    if (composed.text.len == 0) return alloc.print(
+    if (composed.text.len == 0) return fmt_rt.allocPrint(
+        alloc,
         "monitor not started: the command ended within {d} seconds and printed nothing; {s}. Fix the command, or run it with the shell tool to see why.",
         .{ @divTrunc(first_look_ms, 1000), how },
     );
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "monitor not started: the command ended within {d} seconds; {s}. Its output:\n{s}",
         .{ @divTrunc(first_look_ms, 1000), how, composed.text },
     );
@@ -196,7 +200,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
     const shell_args = try shellArguments(ctx.allocator, .{ .action = "stop", .session_id = input.id });
     defer ctx.allocator.free(shell_args);
     const kept = registry.removeKeeping(input.id) orelse return .{
-        .failure = try ctx.allocator.print("No monitor has id {s}. Use action=list to see them.", .{input.id}),
+        .failure = try fmt_rt.allocPrint(ctx.allocator, "No monitor has id {s}. Use action=list to see them.", .{input.id}),
     };
     const stopped = runShell(ctx, shell_args) catch |err| {
         registry.restore(input.id, kept);
@@ -207,7 +211,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
             ctx.allocator.free(body);
             registry.freeCopy(kept);
             debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
-            return .{ .success = try ctx.allocator.print("Monitor {s} stopped.", .{input.id}) };
+            return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
         },
         .failure, .rich => {
             if (stillRunning(ctx, input.id)) {
@@ -217,7 +221,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
             stopped.deinit(ctx.allocator);
             registry.freeCopy(kept);
             debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
-            return .{ .success = try ctx.allocator.print("Monitor {s} stopped.", .{input.id}) };
+            return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
         },
     }
 }
@@ -257,8 +261,8 @@ fn shellArguments(alloc: Allocator, value: anytype) Allocator.Error![]u8 {
     return out.toOwnedSlice();
 }
 
-fn sessionId(alloc: Allocator, body: []const u8) error{ OutOfMemory, NoSessionId }![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+fn sessionId(alloc: Allocator, scratch: Allocator, body: []const u8) error{ OutOfMemory, NoSessionId }![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.NoSessionId,
     };
@@ -351,6 +355,20 @@ test "monitor decode parses its arguments in the scratch allocator and leaves on
     try std.testing.expect(turn.requested_bytes < 4096);
 }
 
+test "monitor start with a 64 KB label cuts it and leaves only its input in the turn" {
+    const arguments = "{\"action\":\"start\",\"command\":\"x\",\"label\":\"" ++ text_utils.repeat("a", 64 * 1024) ++ "\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(Action.start, input.action);
+    try std.testing.expectEqualStrings("x", input.command);
+    try std.testing.expect(input.label.len <= max_label_bytes);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
 test "start reads its command and label, and a missing label is the command" {
     const input = try testDecode("{\"action\":\"start\",\"command\":\"gh pr checks 9 --watch\",\"label\":\"ci\"}");
     defer input.deinit(std.testing.allocator);
@@ -416,11 +434,32 @@ test "list and stop work on the registry, and stop of an unknown id fails" {
 }
 
 test "the session id comes from a running shell result" {
-    const id = try sessionId(std.testing.allocator, "{\"session_id\":\"shell-3\",\"state\":\"running\"}");
+    const id = try sessionId(std.testing.allocator, std.testing.allocator, "{\"session_id\":\"shell-3\",\"state\":\"running\"}");
     defer std.testing.allocator.free(id);
     try std.testing.expectEqualStrings("shell-3", id);
-    try std.testing.expectError(error.NoSessionId, sessionId(std.testing.allocator, "{\"state\":\"completed\"}"));
-    try std.testing.expectError(error.NoSessionId, sessionId(std.testing.allocator, "not json"));
+    try std.testing.expectError(error.NoSessionId, sessionId(std.testing.allocator, std.testing.allocator, "{\"state\":\"completed\"}"));
+    try std.testing.expectError(error.NoSessionId, sessionId(std.testing.allocator, std.testing.allocator, "not json"));
+}
+
+test "monitor session id parses the shell result in the scratch allocator and leaves only the id in the turn" {
+    const body = "{\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0],\"session_id\":\"shell-3\"}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const id = try sessionId(turn.allocator(), std.testing.allocator, body);
+    try std.testing.expectEqualStrings("shell-3", id);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "monitor ended-at-once text parses the shell result in the scratch allocator and leaves only the text in the turn" {
+    const body = "{\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0],\"exit_code\":1,\"output_delta\":\"done\"}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const text = try endedAtOnce(turn.allocator(), std.testing.allocator, body);
+    try std.testing.expectEqualStrings(
+        "monitor not started: the command ended within 2 seconds; it exited with code 1. Its output:\ndone",
+        text,
+    );
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "a quiet stop releases its own hold and leaves the caller's sink empty" {

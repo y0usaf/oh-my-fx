@@ -165,9 +165,67 @@ fn nextBreak(text: []const u8, width: usize) Break {
     }
     if (index == 0) {
         const len = display_width.decodeNextRune(text, 0).len;
-        return .{ .end = len, .next = len };
+        return .{ .end = len, .next = skipSpaces(text, len) };
     }
-    if (last_space) |space| if (space > 0) return .{ .end = space, .next = space + 1 };
-    if (last_slash) |slash| return .{ .end = slash, .next = slash };
-    return .{ .end = index, .next = if (text[index] == ' ') index + 1 else index };
+    if (last_space) |space| {
+        if (space > 0) {
+            const run_start = spaceRunStart(text, space);
+            return .{
+                .end = if (run_start > 0) run_start else space,
+                .next = skipSpaces(text, space + 1),
+            };
+        }
+    }
+    if (last_slash) |slash| return .{ .end = slash, .next = skipSpaces(text, slash) };
+    return .{ .end = index, .next = skipSpaces(text, index) };
+}
+
+fn spaceRunStart(text: []const u8, space: usize) usize {
+    var run_start = space;
+    while (run_start > 0 and text[run_start - 1] == ' ') run_start -= 1;
+    return run_start;
+}
+
+fn skipSpaces(text: []const u8, index: usize) usize {
+    var after = index;
+    while (after < text.len and text[after] == ' ') after += 1;
+    return after;
+}
+
+test "a panel value cut at a run of spaces ends at its last word and starts its next line after the run" {
+    const Case = struct { text: []const u8, width: usize, first: []const u8, rest: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "aaaa  bbbb", .width = 5, .first = "aaaa", .rest = "bbbb" },
+        .{ .text = "aaaa   bbbb", .width = 6, .first = "aaaa", .rest = "bbbb" },
+        .{ .text = "aaaaa  bbbb", .width = 5, .first = "aaaaa", .rest = "bbbb" },
+        .{ .text = "aaaa   ", .width = 5, .first = "aaaa", .rest = "" },
+        .{ .text = "   bbbbbbbb", .width = 5, .first = "  ", .rest = "bbbbbbbb" },
+        .{ .text = "/tmp/aaaa/bbbb", .width = 10, .first = "/tmp/aaaa/", .rest = "bbbb" },
+        .{ .text = "/tmp/aaaa/  bbbb", .width = 10, .first = "/tmp/aaaa/", .rest = "bbbb" },
+        .{ .text = "\u{754c}  bb", .width = 1, .first = "\u{754c}", .rest = "bb" },
+    };
+    for (cases) |case| {
+        const cut = nextBreak(case.text, case.width);
+        try std.testing.expectEqualStrings(case.first, case.text[0..cut.end]);
+        try std.testing.expectEqualStrings(case.rest, case.text[cut.next..]);
+    }
+}
+
+test "a panel value with runs of spaces draws no blank line and no shifted line" {
+    const Case = struct { value: []const u8, width: usize, lines: []const []const u8 };
+    const cases = [_]Case{
+        .{ .value = "aaaa  bbbb  cccc  dddd  eeee", .width = 11, .lines = &.{ "aaaa  bbbb", "cccc  dddd", "eeee" } },
+        .{ .value = "aaaa   bbbb   cccc   dddd", .width = 5, .lines = &.{ "aaaa", "bbbb", "cccc", "dddd" } },
+        .{ .value = "aaaa   bbbb   cccc   dddd", .width = 12, .lines = &.{ "aaaa   bbbb", "cccc   dddd" } },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.lines.len, wrappedLineCount(case.value, case.width));
+        var rest = case.value;
+        for (case.lines) |want| {
+            const cut = nextBreak(rest, case.width);
+            try std.testing.expectEqualStrings(want, rest[0..cut.end]);
+            rest = rest[cut.next..];
+        }
+        try std.testing.expectEqualStrings("", rest);
+    }
 }

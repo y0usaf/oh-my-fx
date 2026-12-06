@@ -1,4 +1,6 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -394,7 +396,7 @@ pub const Store = struct {
             boundary - 1,
         );
         var ignore_incomplete_tail = last_count != 1 or last[0] != '\n';
-        var entries: std.ArrayList(LoadedPromptHistoryEntry) = .empty;
+        var entries: collections.List(LoadedPromptHistoryEntry) = .empty;
         errdefer {
             for (entries.items) |entry| alloc.free(entry.text);
             entries.deinit(alloc);
@@ -589,7 +591,7 @@ fn serializeRecord(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"schema_version\":1,\"timestamp_ms\":");
-    try out.writer.print("{d}", .{timestamp_ms});
+    try fmt_rt.print(&out.writer, "{d}", .{timestamp_ms});
     try out.writer.writeAll(",\"workspace_root\":");
     try text_utils.writeJsonCompact(workspace_root, &out.writer);
     try out.writer.writeAll(",\"text\":");
@@ -641,7 +643,7 @@ fn processReverseLine(
     pending_oversized: bool,
     workspace_root: []const u8,
     limit: usize,
-    entries: *std.ArrayList(LoadedPromptHistoryEntry),
+    entries: *collections.List(LoadedPromptHistoryEntry),
 ) !void {
     if (entries.items.len >= limit or pending_oversized) return;
     if (piece.len + pending.items.len + 1 > max_record_bytes) return;
@@ -660,7 +662,7 @@ fn processCompleteLine(
     alloc: Allocator,
     line: []const u8,
     workspace_root: []const u8,
-    entries: *std.ArrayList(LoadedPromptHistoryEntry),
+    entries: *collections.List(LoadedPromptHistoryEntry),
 ) !void {
     if (line.len + 1 > max_record_bytes) return;
     if (!mayBelongToWorkspace(line, workspace_root)) return;
@@ -799,7 +801,7 @@ fn compactRecords(
     file: std.Io.File,
     length: u64,
 ) ![]u8 {
-    var retained: std.ArrayList([]u8) = .empty;
+    var retained: collections.List([]u8) = .empty;
     defer {
         for (retained.items) |line| alloc.free(line);
         retained.deinit(alloc);
@@ -918,7 +920,8 @@ fn fixtureLine(
     workspace_root: []const u8,
     text: []const u8,
 ) ![]u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{{\"schema_version\":1,\"timestamp_ms\":{d},\"workspace_root\":\"{s}\",\"text\":\"{s}\"}}\n",
         .{ timestamp_ms, workspace_root, text },
     );

@@ -81,7 +81,7 @@ try {
 
   at = performance.now();
   if (!existsSync(binary)) {
-    stage("binary", false, `missing ${binary}; run zig build first or set FX_BIN`);
+    stage("binary", false, `missing ${binary}; run zig build first or set FX_TLA_BIN`);
   } else {
     const run = await binaryStage(join(out, "binary"));
     report.binary = run;

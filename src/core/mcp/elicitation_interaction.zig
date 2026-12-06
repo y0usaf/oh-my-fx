@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const elicitation = @import("elicitation.zig");
 const mrtr = @import("mrtr.zig");
@@ -77,14 +78,14 @@ const Speaker = struct {
 
     fn subject(self: Speaker, alloc: Allocator, name: []const u8) Allocator.Error![]u8 {
         return switch (self.kind) {
-            .mcp_server => alloc.print("MCP server {s}", .{name}),
+            .mcp_server => fmt_rt.allocPrint(alloc, "MCP server {s}", .{name}),
             .host => alloc.dupe(u8, "fx"),
         };
     }
 
     fn request(self: Speaker, alloc: Allocator, name: []const u8) Allocator.Error![]u8 {
         return switch (self.kind) {
-            .mcp_server => alloc.print("MCP server {s} requests", .{name}),
+            .mcp_server => fmt_rt.allocPrint(alloc, "MCP server {s} requests", .{name}),
             .host => alloc.dupe(u8, "fx asks"),
         };
     }
@@ -107,7 +108,7 @@ pub fn declinedText(alloc: Allocator, server: []const u8, err: anyerror) Allocat
         else => "something went wrong",
     };
     const name = (try text_utils.encodeTerminalSafeInline(alloc, server, 160)).bytes;
-    return try alloc.print("MCP server '{s}' asked for input, and fx declined it: {s}.", .{ name, reason });
+    return try fmt_rt.allocPrint(alloc, "MCP server '{s}' asked for input, and fx declined it: {s}.", .{ name, reason });
 }
 
 fn hangUpAsk(_: *anyopaque, _: Allocator, _: []const types.QuestionBatchEntry, _: i64, _: ?*const std.atomic.Value(bool)) anyerror!?[][]u8 {

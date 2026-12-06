@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const collections = @import("../../shared/collections.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const io_mod = @import("../../shared/io.zig");
@@ -258,7 +259,7 @@ fn startGeneration(ctx: *Context, session: *Session) Error![]const u8 {
 }
 
 fn checkGeneration(ctx: *Context, session: *Session) Error!Generation {
-    const marker = try ctx.alloc.print("{s}{s}", .{ ctx.repo_root, marker_suffix });
+    const marker = try fmt_rt.allocPrint(ctx.alloc, "{s}{s}", .{ ctx.repo_root, marker_suffix });
     const read = try runCommandInner(ctx, session, .{ .step = "generation", .command = "cat", .args = &.{marker} }, .marker);
     const seen: ?[]const u8 = if (read.exit_code == 0) validGeneration(std.mem.trim(u8, read.stdout, " \r\n\t")) else null;
     const expected = (try readManifest(ctx)).generation;
@@ -268,10 +269,7 @@ fn checkGeneration(ctx: *Context, session: *Session) Error!Generation {
 }
 
 pub fn writeArchive(ctx: *Context, session: *Session, length: u64, source: *std.Io.Reader) Error!transport.Response {
-    const path = try ctx.alloc.print("/v2/sandboxes/sessions/{s}/fs/write?teamId={s}", .{
-        try escaped(ctx, session.state.session_id),
-        try escaped(ctx, ctx.team_id),
-    });
+    const path = sessionPath(ctx.alloc, ctx.team_id, session.state.session_id, "fs/write", "") catch |err| return refuseError(ctx, "push", err);
     const headers = [_]std.http.Header{.{ .name = "x-cwd", .value = ctx.repo_root }};
     return stream.callBuffered(ctx.alloc, ctx.cancel, ctx.base, ctx.token, ctx.trace, .{
         .step = "push",
@@ -388,21 +386,33 @@ pub fn extendBeforeExec(ctx: *Context, session: *Session) (stream.StreamError ||
 }
 
 fn extendOnce(ctx: *Context, session: *Session) (stream.StreamError || Error)!u16 {
-    const status = try extendTime(ctx.alloc, ctx.cancel, ctx.base, ctx.token, ctx.trace, ctx.team_id, session.state.session_id);
+    const status = extendTime(ctx.alloc, ctx.cancel, ctx.base, ctx.token, ctx.trace, ctx.team_id, session.state.session_id) catch |err| switch (err) {
+        error.UnsafePathSegment => return refuse(ctx, "extend", 0, api.unsafe_segment_detail),
+        else => |other| return other,
+    };
     if (status == 404 or status == 410) markGone(ctx);
     return status;
 }
 
-pub fn sessionPath(alloc: Allocator, team_id: []const u8, session_id: []const u8, rest: []const u8, query: []const u8) Allocator.Error![]u8 {
-    const session = try api.escapeComponent(alloc, session_id);
+pub fn sessionPath(alloc: Allocator, team_id: []const u8, session_id: []const u8, rest: []const u8, query: []const u8) api.PathError![]u8 {
+    const session = try api.pathSegment(alloc, session_id);
     defer alloc.free(session);
     const team = try api.escapeComponent(alloc, team_id);
     defer alloc.free(team);
-    return alloc.print("/v2/sandboxes/sessions/{s}/{s}?{s}teamId={s}", .{ session, rest, query, team });
+    return fmt_rt.allocPrint(alloc, "/v2/sandboxes/sessions/{s}/{s}?{s}teamId={s}", .{ session, rest, query, team });
 }
 
-pub fn commandPath(ctx: *Context, session_id: []const u8) Allocator.Error![]u8 {
+pub fn commandPath(ctx: *Context, session_id: []const u8) api.PathError![]u8 {
     return sessionPath(ctx.alloc, ctx.team_id, session_id, "cmd", "");
+}
+
+pub fn commandIdPath(alloc: Allocator, team_id: []const u8, session_id: []const u8, command_id: []const u8, tail: []const u8, query: []const u8) api.PathError![]u8 {
+    const command = try api.pathSegment(alloc, command_id);
+    defer alloc.free(command);
+    const separator: []const u8 = if (tail.len == 0) "" else "/";
+    const rest = try fmt_rt.allocPrint(alloc, "cmd/{s}{s}{s}", .{ command, separator, tail });
+    defer alloc.free(rest);
+    return sessionPath(alloc, team_id, session_id, rest, query);
 }
 
 pub const manifest_temp_prefix = ".manifest.json.tmp.";
@@ -414,7 +424,7 @@ const ExtendBody = struct {
     duration: i64,
 };
 
-pub fn extendTime(alloc: Allocator, cancel: *std.atomic.Value(bool), base: transport.BaseUrl, token: credentials.Token, trace: credentials.Trace, team_id: []const u8, session_id: []const u8) stream.StreamError!u16 {
+pub fn extendTime(alloc: Allocator, cancel: *std.atomic.Value(bool), base: transport.BaseUrl, token: credentials.Token, trace: credentials.Trace, team_id: []const u8, session_id: []const u8) (stream.StreamError || api.PathError)!u16 {
     const path = try sessionPath(alloc, team_id, session_id, "extend-timeout", "");
     defer alloc.free(path);
     const body = try encodeJson(alloc, ExtendBody{ .duration = extend_duration_ms });
@@ -435,12 +445,8 @@ const KillBody = struct {
     signal: u8,
 };
 
-pub fn killCommand(alloc: Allocator, cancel: *std.atomic.Value(bool), base: transport.BaseUrl, token: credentials.Token, trace: credentials.Trace, team_id: []const u8, session_id: []const u8, id: []const u8, signal: u8, limits: stream.Limits) stream.StreamError!u16 {
-    const escaped_id = try api.escapeComponent(alloc, id);
-    defer alloc.free(escaped_id);
-    const rest = try alloc.print("cmd/{s}/kill", .{escaped_id});
-    defer alloc.free(rest);
-    const path = try sessionPath(alloc, team_id, session_id, rest, "");
+pub fn killCommand(alloc: Allocator, cancel: *std.atomic.Value(bool), base: transport.BaseUrl, token: credentials.Token, trace: credentials.Trace, team_id: []const u8, session_id: []const u8, id: []const u8, signal: u8, limits: stream.Limits) (stream.StreamError || api.PathError)!u16 {
+    const path = try commandIdPath(alloc, team_id, session_id, id, "kill", "");
     defer alloc.free(path);
     const body = try encodeJson(alloc, KillBody{ .signal = signal });
     defer alloc.free(body);
@@ -457,7 +463,7 @@ pub fn killCommand(alloc: Allocator, cancel: *std.atomic.Value(bool), base: tran
 }
 
 fn execCommand(ctx: *Context, session_id: []const u8, command: Command) Error!Output {
-    const path = try commandPath(ctx, session_id);
+    const path = commandPath(ctx, session_id) catch |err| return refuseError(ctx, command.step, err);
     const body = try encodeJsonOmitNulls(ctx.alloc, CommandBody{
         .command = command.command,
         .args = command.args,
@@ -536,7 +542,7 @@ fn parseLine(arena: Allocator, bytes: []const u8) reply.ParseError!Line {
 }
 
 fn createSandbox(ctx: *Context) Error!State {
-    const path = try ctx.alloc.print("/v3/sandboxes?teamId={s}", .{try escaped(ctx, ctx.team_id)});
+    const path = try fmt_rt.allocPrint(ctx.alloc, "/v3/sandboxes?teamId={s}", .{try escaped(ctx, ctx.team_id)});
     const body = try encodeJsonOmitNulls(ctx.alloc, CreateBody{
         .name = ctx.name,
         .projectId = ctx.project_id,
@@ -548,8 +554,8 @@ fn createSandbox(ctx: *Context) Error!State {
 }
 
 fn resumeSandbox(ctx: *Context) Error!State {
-    const path = try ctx.alloc.print("/v2/sandboxes/{s}?projectId={s}&resume=true&teamId={s}", .{
-        try escaped(ctx, ctx.name),
+    const path = try fmt_rt.allocPrint(ctx.alloc, "/v2/sandboxes/{s}?projectId={s}&resume=true&teamId={s}", .{
+        try segment(ctx, "resume", ctx.name),
         try escaped(ctx, ctx.project_id),
         try escaped(ctx, ctx.team_id),
     });
@@ -559,8 +565,8 @@ fn resumeSandbox(ctx: *Context) Error!State {
 
 fn patchSize(ctx: *Context, wanted: u32) Error!Answer {
     if (wanted < 1 or wanted > max_vcpus) return refuse(ctx, "size", 0, "the size is out of range");
-    const path = try ctx.alloc.print("/v2/sandboxes/{s}?projectId={s}&teamId={s}", .{
-        try escaped(ctx, ctx.name),
+    const path = try fmt_rt.allocPrint(ctx.alloc, "/v2/sandboxes/{s}?projectId={s}&teamId={s}", .{
+        try segment(ctx, "size", ctx.name),
         try escaped(ctx, ctx.project_id),
         try escaped(ctx, ctx.team_id),
     });
@@ -601,7 +607,7 @@ fn answerOf(ctx: *Context, step: []const u8, response: transport.Response) Error
         error.OutOfMemory => return error.OutOfMemory,
         error.BadReply => {
             const reason = try problem.describe(ctx.alloc);
-            return refuse(ctx, step, response.status, try ctx.alloc.print("{s}: the answer is malformed: {s}", .{ step, reason }));
+            return refuse(ctx, step, response.status, try fmt_rt.allocPrint(ctx.alloc, "{s}: the answer is malformed: {s}", .{ step, reason }));
         },
     };
     answer.status = response.status;
@@ -612,7 +618,7 @@ pub fn refuseStatus(ctx: *Context, step: []const u8, response: transport.Respons
     const message = try errorMessage(ctx.alloc, response.body);
     const names_vcpus = response.status == 400 and
         (std.mem.find(u8, response.body, "vcpus") != null or std.mem.find(u8, response.body, "resources") != null);
-    const detail = if (names_vcpus) try ctx.alloc.print("vcpus: {s}", .{message}) else message;
+    const detail = if (names_vcpus) try fmt_rt.allocPrint(ctx.alloc, "vcpus: {s}", .{message}) else message;
     return refuse(ctx, step, response.status, detail);
 }
 
@@ -642,7 +648,7 @@ fn parseSandbox(arena: Allocator, bytes: []const u8, problem: *reply.Problem) re
     if (sandbox.get("expiresAt")) |value| answer.expires_at_ms = try reply.integerField(value, "sandbox.expiresAt", problem);
     if (root.get("session")) |session_value| {
         const session = try reply.objectField(session_value, "session", problem);
-        answer.session_id = try reply.textField(arena, session.get("id"), "session.id", api.max_id_bytes, problem);
+        answer.session_id = try api.idField(arena, session.get("id"), "session.id", api.max_id_bytes, problem);
         if (answer.expires_at_ms == null) {
             const started = try reply.integerField(session.get("startedAt"), "session.startedAt", problem);
             const timeout = try reply.integerField(session.get("timeout"), "session.timeout", problem);
@@ -676,7 +682,7 @@ fn parseState(arena: Allocator, bytes: []const u8) reply.ParseError!State {
     } else null;
     return .{
         .name = try reply.requiredText(arena, object.get("name"), api.max_name_bytes),
-        .session_id = try reply.requiredText(arena, object.get("session_id"), api.max_id_bytes),
+        .session_id = try api.idField(arena, object.get("session_id"), "session_id", api.max_id_bytes, &problem),
         .expires_at_ms = expires,
         .vcpus = try vcpuCount(object.get("vcpus"), "vcpus", &problem),
         .vcpus_requested = requested,
@@ -698,10 +704,15 @@ fn escaped(ctx: *Context, text: []const u8) Allocator.Error![]u8 {
     return api.escapeComponent(ctx.alloc, text);
 }
 
+fn segment(ctx: *Context, step: []const u8, text: []const u8) Error![]u8 {
+    return api.pathSegment(ctx.alloc, text) catch |err| refuseError(ctx, step, err);
+}
+
 pub fn refuseError(ctx: *Context, step: []const u8, err: anyerror) Error {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     if (err == error.Refused) return error.Refused;
     if (err == error.Canceled) return refuse(ctx, step, 0, "Cancelled");
+    if (err == error.UnsafePathSegment) return refuse(ctx, step, 0, api.unsafe_segment_detail);
     return refuse(ctx, step, 0, @errorName(err));
 }
 
@@ -739,7 +750,7 @@ pub const NetworkBody = struct {
 };
 
 pub fn createIsolated(ctx: *Context, network: NetworkBody) Error!State {
-    const path = try ctx.alloc.print("/v3/sandboxes?teamId={s}", .{try escaped(ctx, ctx.team_id)});
+    const path = try fmt_rt.allocPrint(ctx.alloc, "/v3/sandboxes?teamId={s}", .{try escaped(ctx, ctx.team_id)});
     const body = try encodeJsonOmitNulls(ctx.alloc, CreateBody{
         .name = ctx.name,
         .projectId = ctx.project_id,
@@ -753,8 +764,8 @@ pub fn createIsolated(ctx: *Context, network: NetworkBody) Error!State {
 }
 
 pub fn deleteSandboxNamed(ctx: *Context, name: []const u8) Error!void {
-    const path = try ctx.alloc.print("/v2/sandboxes/{s}?projectId={s}&teamId={s}", .{
-        try escaped(ctx, name),
+    const path = try fmt_rt.allocPrint(ctx.alloc, "/v2/sandboxes/{s}?projectId={s}&teamId={s}", .{
+        try segment(ctx, "delete", name),
         try escaped(ctx, ctx.project_id),
         try escaped(ctx, ctx.team_id),
     });
@@ -766,10 +777,10 @@ pub fn listIsolatedPage(ctx: *Context, prefix: []const u8, cursor: ?[]const u8) 
     const team = try escaped(ctx, ctx.team_id);
     const project = try escaped(ctx, ctx.project_id);
     const name_prefix = try escaped(ctx, prefix);
-    const path = if (cursor) |until|
-        try ctx.alloc.print("/v2/sandboxes?project={s}&sortBy=name&namePrefix={s}&until={s}&teamId={s}", .{ project, name_prefix, try escaped(ctx, until), team })
+    const path = if (cursor) |next|
+        try fmt_rt.allocPrint(ctx.alloc, "/v2/sandboxes?project={s}&sortBy=name&namePrefix={s}&cursor={s}&teamId={s}", .{ project, name_prefix, try escaped(ctx, next), team })
     else
-        try ctx.alloc.print("/v2/sandboxes?project={s}&sortBy=name&namePrefix={s}&teamId={s}", .{ project, name_prefix, team });
+        try fmt_rt.allocPrint(ctx.alloc, "/v2/sandboxes?project={s}&sortBy=name&namePrefix={s}&teamId={s}", .{ project, name_prefix, team });
     return callJson(ctx, "list", .GET, path, null);
 }
 
@@ -878,11 +889,11 @@ pub fn sizeRefusal(alloc: Allocator, manifest: *const Manifest) Allocator.Error!
 fn refusalWithin(alloc: Allocator, manifest: *const Manifest, max_files: usize, max_bytes: usize) Allocator.Error!?[]const u8 {
     const files = manifest.files.count();
     if (files > max_files) {
-        return try alloc.print("{d} files, more than the {d} a sync record can hold", .{ files, max_files });
+        return try fmt_rt.allocPrint(alloc, "{d} files, more than the {d} a sync record can hold", .{ files, max_files });
     }
     const bytes = try encodeManifest(alloc, manifest);
     if (bytes.len > max_bytes) {
-        return try alloc.print("{d} files make a sync record of {d} bytes, more than the {d} it can hold", .{ files, bytes.len, max_bytes });
+        return try fmt_rt.allocPrint(alloc, "{d} files make a sync record of {d} bytes, more than the {d} it can hold", .{ files, bytes.len, max_bytes });
     }
     return null;
 }
@@ -1142,7 +1153,7 @@ pub fn validRunIdHex(run_id: []const u8) bool {
 }
 
 pub fn stampName(alloc: Allocator, run_id: []const u8) Allocator.Error![]const u8 {
-    return alloc.print("{s}{s}", .{ stamp_prefix, run_id });
+    return fmt_rt.allocPrint(alloc, "{s}{s}", .{ stamp_prefix, run_id });
 }
 
 pub fn validStampName(name: []const u8) bool {
@@ -1340,7 +1351,7 @@ const ok_out = "{\"stream\":\"stdout\",\"data\":\"ok\\n\"}\n{\"command\":{\"id\"
 const size_answer = "{\"sandbox\":{\"name\":\"fx-test\",\"vcpus\":4,\"expiresAt\":7000}}";
 
 fn baseFor(buffer: []u8, port: u16) !transport.BaseUrl {
-    return transport.resolveBaseUrl(try std.mem.print(buffer, "http://127.0.0.1:{d}", .{port}));
+    return transport.resolveBaseUrl(try fmt_rt.bufPrint(buffer, "http://127.0.0.1:{d}", .{port}));
 }
 
 test "a damaged manifest is read as empty, and the trace says so (V5)" {
@@ -2002,6 +2013,118 @@ test "a malformed sandbox.json is rebuilt through create, and the rebuilt file i
     try std.testing.expectEqualStrings("sess_1", session.state.session_id);
     const rebuilt = (try readVerified(arena, &state_dir, state_file, max_state_bytes)).?;
     try std.testing.expectEqualStrings("sess_1", (try parseState(arena, rebuilt)).session_id);
+}
+
+test "a create answer whose session id is . or .. is refused by its field, with one request and nothing written (V3, N1)" {
+    for ([_][]const u8{ ".", ".." }) |session_id| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+
+        const body = try arena.print("{{\"sandbox\":{{\"name\":\"fx-test\",\"vcpus\":4}},\"session\":{{\"id\":\"{s}\",\"startedAt\":1000,\"timeout\":2700000}}}}", .{session_id});
+        var server: test_server.Server = .{ .replies = &.{
+            .{ .body = body },
+            .{ .mode = .lines_then_close, .body = user_out },
+        } };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buffer: [64]u8 = undefined;
+        const base = try baseFor(&buffer, server.port());
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
+
+        const failure = try expectFailed(Session, ensure(&ctx));
+        try std.testing.expectEqualStrings("create", failure.step);
+        try std.testing.expectEqualStrings("create: the answer is malformed: session.id is . or ..", failure.detail);
+        server.close();
+        try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+        try std.testing.expect((try readVerified(arena, &state_dir, state_file, max_state_bytes)) == null);
+    }
+}
+
+test "a sandbox.json whose session id is . or .. is rebuilt through create, and no request names it (V3)" {
+    for ([_][]const u8{ ".", ".." }) |session_id| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+        var seeded = existingState(arena);
+        seeded.session_id = session_id;
+        try seedState(arena, &state_dir, seeded);
+
+        var server: test_server.Server = .{ .replies = &.{
+            .{ .body = create_answer },
+            .{ .mode = .lines_then_close, .body = user_out },
+            .{ .mode = .lines_then_close, .body = exit_zero },
+            .{ .mode = .lines_then_close, .body = exit_zero },
+            .{ .mode = .lines_then_close, .body = marker_fresh },
+        } };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buffer: [64]u8 = undefined;
+        const base = try baseFor(&buffer, server.port());
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
+
+        const session = try expectOk(Session, ensure(&ctx));
+        try std.testing.expectEqualStrings("sess_1", session.state.session_id);
+        server.close();
+        try std.testing.expect(std.mem.find(u8, server.head(0), "POST /v3/sandboxes?teamId=team_fake") != null);
+        for (1..server.servedCount()) |index| {
+            try std.testing.expect(std.mem.find(u8, server.head(index), "POST /v2/sandboxes/sessions/sess_1/cmd?teamId=team_fake") != null);
+        }
+        const rebuilt = (try readVerified(arena, &state_dir, state_file, max_state_bytes)).?;
+        try std.testing.expectEqualStrings("sess_1", (try parseState(arena, rebuilt)).session_id);
+    }
+}
+
+test "a session or command id of . or .. is refused by every session call before any request (V6, V10, V12)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    var server: test_server.Server = .{ .replies = &.{.{ .body = "{}" }} };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
+
+    for ([_][]const u8{ ".", ".." }) |bad| {
+        try std.testing.expectError(error.UnsafePathSegment, sessionPath(arena, "team_fake", bad, "cmd", ""));
+        try std.testing.expectError(error.UnsafePathSegment, commandPath(&ctx, bad));
+        try std.testing.expectError(error.UnsafePathSegment, extendTime(arena, &cancel, base, ctx.token, ctx.trace, "team_fake", bad));
+        try std.testing.expectError(error.UnsafePathSegment, killCommand(arena, &cancel, base, ctx.token, ctx.trace, "team_fake", bad, "cmd_1", 15, stream.buffered_limits));
+        try std.testing.expectError(error.UnsafePathSegment, killCommand(arena, &cancel, base, ctx.token, ctx.trace, "team_fake", "sess_1", bad, 15, stream.buffered_limits));
+        try std.testing.expectError(error.UnsafePathSegment, commandIdPath(arena, "team_fake", "sess_1", bad, "logs", ""));
+
+        var session: Session = .{ .state = existingState(arena), .generation = .kept, .size_note = .none };
+        session.state.session_id = bad;
+        var source: std.Io.Reader = .fixed("");
+        try std.testing.expectError(error.Refused, writeArchive(&ctx, &session, 0, &source));
+        try std.testing.expectEqualStrings("push", ctx.failure.step);
+        try std.testing.expectEqualStrings(api.unsafe_segment_detail, ctx.failure.detail);
+    }
+    server.close();
+    try std.testing.expectEqual(@as(usize, 0), server.servedCount());
 }
 
 test "a size that differs is patched with memory 2048 MiB per vCPU, and the note says it applies next session (V3, N18)" {

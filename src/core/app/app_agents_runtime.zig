@@ -298,6 +298,31 @@ fn parentMayResend(need: @FieldType(types.RouteRecoveryStatus, "need")) bool {
 
 const message_dropped_for_restart_notice = "a message from {s} came while fx waits to restart and was not delivered";
 
+const FastModeFakeApp = struct {
+    main_agent: agents.Agent = .{},
+    main_screen: ScreenSlot = .{},
+    fast_mode: bool = false,
+    screen_owner: ?*agents.Agent = null,
+    child_agents: struct { items: []const *ChildAgent = &.{} } = .{},
+    instances: struct { first_open: bool = true } = .{},
+};
+
+test "a closed first instance reads no fast mode from the instance on show" {
+    var shown: agents.Agent = .{};
+    var app: FastModeFakeApp = .{
+        .fast_mode = true,
+        .main_screen = .{ .fast_mode = true },
+        .screen_owner = &shown,
+        .instances = .{ .first_open = false },
+    };
+
+    try std.testing.expect(!Runtime(FastModeFakeApp).fastModeOf(&app, &app.main_agent));
+    try std.testing.expect(Runtime(FastModeFakeApp).fastModeOf(&app, &shown));
+    Runtime(FastModeFakeApp).setFastModeFor(&app, &app.main_agent, false);
+    try std.testing.expect(app.main_screen.fast_mode);
+    try std.testing.expect(app.fast_mode);
+}
+
 test "the notice for a message dropped while fx waits to restart never says fx restarts" {
     const NoticeApp = struct {
         alloc: std.mem.Allocator,
@@ -572,7 +597,7 @@ pub const Post = struct {
 
     settled: std.Io.Event = .unset,
 
-    pub const State = enum(u8) { posted, taken, failed, closed };
+    pub const State = enum(u8) { posted, taken, failed, restarting, closed };
 
     pub fn settle(self: *Post, state: State) void {
         self.settled.set(io_mod.getIo());
@@ -580,7 +605,7 @@ pub const Post = struct {
     }
 };
 
-pub const PostError = error{ OutOfMemory, Cancelled, Failed };
+pub const PostError = error{ OutOfMemory, Cancelled, Failed, ReceiverRestarting };
 
 pub fn postAndWait(handoffs: *Handoffs, post: *Post, cancel: *std.atomic.Value(bool)) PostError!void {
     {
@@ -593,6 +618,7 @@ pub fn postAndWait(handoffs: *Handoffs, post: *Post, cancel: *std.atomic.Value(b
         switch (post.state.load(.acquire)) {
             .taken => return,
             .failed => return error.Failed,
+            .restarting => return error.ReceiverRestarting,
             .closed => return error.Cancelled,
             .posted => {},
         }
@@ -906,13 +932,14 @@ pub fn Runtime(comptime App: type) type {
                 handOnClosedFirstCues(app);
             } else if (app.agent_on_screen != null and
                 (app.main_agent.worker.hasPendingEvents() or app.main_screen.pacer.hasPending() or
-                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false)))
+                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false) or
+                    mcpCallWaits(&app.main_agent)))
             {
                 if (handoff_pending) deferred += 1 else try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
-                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child)) continue;
+                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child) and !mcpCallWaits(&child.agent)) continue;
                 if (handoff_pending) {
                     deferred += 1;
                     continue;
@@ -1001,6 +1028,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        fn mcpCallWaits(agent: *agents.Agent) bool {
+            if (comptime !agents.hasAgentField(App, "mcp_call")) return false;
+            return agent.mcp_call.hasPending();
+        }
+
         fn approvalOutOfDate(agent: *agents.Agent, lent: bool) bool {
             const prompt = &agent.approval_prompt;
             const shown = lent or (prompt.isActive() and prompt.rule_management == null);
@@ -1033,7 +1065,7 @@ pub fn Runtime(comptime App: type) type {
             var run = try app_agent_runtime.Runtime(App).prepareOwnTurnRun(app, child.id, host.authorityResolver(), admitted.instructions, admitted.admission);
             errdefer run.deinit(app.alloc);
             if (child.agent.child_run) |*previous| endUserWork(app.alloc, host, previous, .cancelled, "");
-            installChildRun(app, child, run);
+            try installChildRun(app, child, run);
             debug_trace.eventf("host", "own_turn_admitted", .{}, "agent={s} model={s} permission_mode={s}", .{
                 child.id,
                 child.agent.child_run.?.admission.model,
@@ -1251,7 +1283,12 @@ pub fn Runtime(comptime App: type) type {
         pub fn fastModeOf(app: *App, agent: *const AppAgent) bool {
             if (comptime !@hasField(App, "fast_mode")) return false;
             if (agent == agents.screenAgentOf(app)) return app.fast_mode;
-            const slot = hiddenSlotOf(app, agent) orelse return app.fast_mode;
+            const slot = hiddenSlotOf(app, agent) orelse {
+                if (comptime @hasField(App, "main_screen")) {
+                    if (agent == &app.main_agent) return false;
+                }
+                return app.fast_mode;
+            };
             return slot.fast_mode;
         }
 
@@ -1658,10 +1695,16 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn restartWaits(app: *App) bool {
-            return app.main_agent.worker.stopsForRestart();
+            return app.restart_phase.waits();
+        }
+
+        pub fn shareRestartPhase(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "restart_phase")) return;
+            agent.worker.restart_phase = &app.restart_phase;
         }
 
         pub fn requestYields(app: *App) void {
+            app.restart_phase.ask();
             yieldStepOnRestartAgents(app, .request);
         }
 
@@ -1670,6 +1713,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn cancelYields(app: *App) void {
+            if (!app.restart_phase.takeBack()) return;
             yieldStepOnRestartAgents(app, .cancel);
         }
 
@@ -1682,9 +1726,9 @@ pub fn Runtime(comptime App: type) type {
 
         fn yieldStep(worker: anytype, comptime step: YieldStep) void {
             switch (step) {
-                .request => worker.requestYield(),
+                .request => worker.noteRestartAsked(),
                 .release => worker.releaseYield(),
-                .cancel => worker.cancelYield(),
+                .cancel => worker.noteRestartCancelled(),
             }
         }
 
@@ -1710,7 +1754,17 @@ pub fn Runtime(comptime App: type) type {
                 const worker = &child.agent.worker;
                 if (workerBusy(worker, held_counts_as_stopped)) return true;
             }
-            return deliveriesPending(app, null);
+            return deliveriesPending(app, null) or anyStartInFlight(app);
+        }
+
+        fn anyStartInFlight(app: *App) bool {
+            if (app_session_runtime.Runtime(App).subagentHost(app)) |host| if (host.startInFlight()) return true;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                for (app.child_agents.items) |child| {
+                    if (child.agent.session_persistence.subagent_host) |host| if (host.startInFlight()) return true;
+                }
+            }
+            return false;
         }
 
         fn workerBusy(worker: anytype, comptime held_counts_as_stopped: bool) bool {
@@ -2063,6 +2117,7 @@ pub fn Runtime(comptime App: type) type {
             try switchList(app, &order);
             if (order.items.len == 0) return true;
             const menu = &app.instances.agents_menu;
+            menu.window_start = agents_menu_presentation.windowStart(menuProjection(app), row_budget);
             const current = @min(menu.selected, order.items.len - 1);
             if (delta < 0 and current == 0) {
                 endMenu(app);
@@ -2350,6 +2405,7 @@ pub fn Runtime(comptime App: type) type {
             for (set) |entry| {
                 entry.agent.worker.requestCancel();
                 entry.agent.worker.requestShutdown();
+                if (comptime agents.hasAgentField(App, "mcp_call")) entry.agent.mcp_call.end();
                 entry.agent.managed_executions.shutdown();
             }
             for (set) |entry| {
@@ -2373,9 +2429,7 @@ pub fn Runtime(comptime App: type) type {
         fn effortLabel(app: *App, agent: *const AppAgent, model: []const u8) []const u8 {
             if (agent.effort.isDefault()) return "";
             const capabilities = model_capabilities.resolveForApp(App, app, model);
-            if (capabilities.reasoning_efforts.len == 0) return "";
-            if (!model_capabilities.reasoningEffortSupported(capabilities, agent.effort)) return "";
-            return agent.effort.displayLabel();
+            return model_capabilities.effectiveEffortLabel(capabilities, &agent.effort);
         }
 
         pub fn pollSessionTitles(app: *App) !bool {
@@ -2473,6 +2527,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn parentRoutedApproval(child: *const ChildAgent) bool {
             const run = if (child.agent.child_run) |*value| value else return false;
+            if (child.agent.approval_prompt.any_time) return false;
             return run.turn != null and run.startedByParent();
         }
 
@@ -2484,6 +2539,7 @@ pub fn Runtime(comptime App: type) type {
             const from = app.agent_on_screen;
             if (from == target) return;
             if (comptime @hasDecl(App, "closeQueryMenus")) app.closeQueryMenus(if (from) |child| &child.agent else &app.main_agent, "agent_switched");
+            if (comptime @hasDecl(App, "dropHeldModelQueryForScreenChange")) app.dropHeldModelQueryForScreenChange();
             attach(app, target);
             if (target) |child| {
                 if (!child.session_attached) attachSession(app, agents.screenAgentOf(app), child) catch |err| {
@@ -2511,8 +2567,12 @@ pub fn Runtime(comptime App: type) type {
         fn buildSavedView(app: *App, agent: *AppAgent, child: *ChildAgent) void {
             child.view_built = true;
             if (child.agent.role == .instance) {
-                buildView(app, agent, child.agent.session.agent.history.items) catch |err| {
+                const instance_history = child.agent.session.agent.history.items;
+                buildView(app, agent, instance_history) catch |err| {
                     debug_trace.logf("host", "instance view failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                };
+                if (instance_history.len == 0) app_session_runtime.Runtime(App).writeSessionsUnsavedNotice(app, &child.agent) catch |err| {
+                    debug_trace.logf("host", "instance unsaved notice failed agent={s} err={s}", .{ child.id, @errorName(err) });
                 };
                 return;
             }
@@ -2541,7 +2601,6 @@ pub fn Runtime(comptime App: type) type {
             if (searching) putDraftBack(app);
             leaving.draft = composer_stash.State.capture(app.input_runtime.composerStashView());
             app.shell.swapSlot(&leaving.transcript);
-            TranscriptRuntime.slotLeftScreen(&leaving.transcript);
             std.mem.swap(AssistantPacer, &app.pacer, &leaving.pacer);
             std.mem.swap(bool, &app.fast_mode, &leaving.fast_mode);
             app.shell.swapSlot(&arriving.transcript);
@@ -2684,6 +2743,7 @@ pub fn Runtime(comptime App: type) type {
             closeHandoffs(app);
             for (app.child_agents.items) |child| {
                 child.agent.worker.requestShutdown();
+                if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
                 child.agent.managed_executions.shutdown();
             }
             for (app.child_agents.items) |child| _ = child.bound.waitReleased(releaseTimeoutMs());
@@ -2720,6 +2780,7 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| {
                 child.agent.worker.requestCancel();
                 child.agent.worker.requestShutdown();
+                if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
                 switch (mode) {
                     .cooperative => child.agent.managed_executions.shutdown(),
                     .force => child.agent.managed_executions.terminateForProcessExit(),
@@ -2813,7 +2874,7 @@ pub fn Runtime(comptime App: type) type {
                 defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
                 break :blk receiverOf(app, host, from_owner) orelse return error.AgentGone;
             };
-            if (receiver.worker.yield_requested.load(.seq_cst)) return error.ReceiverRestarting;
+            if (receiver.worker.stopsForRestart()) return error.ReceiverRestarting;
             if (!receiver.worker.reserveAgentMessage()) return error.QueueFull;
         }
 
@@ -2909,7 +2970,11 @@ pub fn Runtime(comptime App: type) type {
                     post.settle(.taken);
                 } else |err| {
                     debug_trace.eventf("host", "child_handoff_failed", .{}, "agent={s} kind={s} reason={s}", .{ post.turn.child_id orelse "", kind, @errorName(err) });
-                    post.settle(if (err == error.Cancelled) .closed else .failed);
+                    post.settle(switch (err) {
+                        error.Cancelled => .closed,
+                        error.ReceiverRestarting => .restarting,
+                        else => .failed,
+                    });
                 }
             }
             if (held.items.len == 0) return;
@@ -2981,13 +3046,14 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("host", "child run refused agent={s} work_id={s}: its stop came first, so its turn does not begin and the stop counted its messages", .{ child.id, post.run.?.work_id });
                 return error.Cancelled;
             }
-            installChildRun(app, child, post.run.?);
+            try installChildRun(app, child, post.run.?);
             post.run = null;
             const start: Start = .{ .post = post, .child = child };
             visit(app, child, start, startInContext) catch |err| {
                 finishRun(&child.agent.child_run.?, .failed);
                 return err;
             };
+            post.turn.hostedTurnTaken();
             debug_trace.eventf("host", "child_run_started", .{}, "agent={s} work_id={s}", .{ child.id, child.agent.child_run.?.work_id });
         }
 
@@ -3007,14 +3073,6 @@ pub fn Runtime(comptime App: type) type {
             try buildView(app, agent, history);
             child.view_built = true;
             debug_trace.eventf("host", "agent_view_rebuilt", .{}, "agent={s} turns={d}", .{ child.id, history.len });
-            releaseHiddenResumeFlow(app, child, "hidden_first_run");
-        }
-
-        pub fn releaseHiddenResumeFlow(app: *App, child: *ChildAgent, reason: []const u8) void {
-            if (app.agent_on_screen != child) {
-                const released = app.shell.releaseUnpaintedResumeSource(app.alloc);
-                if (released > 0) debug_trace.logf("host", "resume flow released before first show agent={s} bytes={d} reason={s}", .{ child.id, released, reason });
-            }
         }
 
         fn startInContext(start: Start, app: *App, agent: *agents.Agent) anyerror!void {
@@ -3075,6 +3133,7 @@ pub fn Runtime(comptime App: type) type {
             errdefer app.alloc.destroy(child);
             child.* = .{ .id = try app.alloc.dupe(u8, id), .agent = .{ .app = @ptrCast(app), .role = .subagent, .screen_id = takeScreenId(app) } };
             errdefer app.alloc.free(child.id);
+            shareRestartPhase(app, &child.agent);
             {
                 app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
                 defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
@@ -3092,6 +3151,7 @@ pub fn Runtime(comptime App: type) type {
             errdefer app.alloc.destroy(child);
             child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance, .screen_id = takeScreenId(app) } };
             errdefer app.alloc.free(child.id);
+            shareRestartPhase(app, &child.agent);
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
             try app.child_agents.append(app.alloc, child);
@@ -3238,6 +3298,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn dropHosted(app: *App, child: *ChildAgent) void {
             child.agent.worker.requestShutdown();
+            if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
             child.agent.managed_executions.shutdown();
             const released = child.bound.waitReleased(releaseTimeoutMs());
             const closed = if (released) visit(app, child, {}, shutdownInContext) else visit(app, child, {}, closeInContext);
@@ -3467,16 +3528,54 @@ pub fn Runtime(comptime App: type) type {
             finishRun(run, completionOf(ended));
         }
 
-        pub fn installChildRun(app: *App, child: *ChildAgent, run: agents.ChildRun) void {
+        pub fn installChildRun(app: *App, child: *ChildAgent, run: agents.ChildRun) !void {
+            const settings = try worker_runtime.AgentTurnSettings.forChild(
+                std.heap.c_allocator,
+                (firstInstance(app) orelse &app.main_agent).worker.agent_turn_settings,
+                .{
+                    .effort = run.admission.effort,
+                    .fast_mode = child.agent.worker.agent_turn_settings.fast_mode,
+                    .ultrafast_allowed = run.admission.ultrafast_mode,
+                },
+            );
+            child.agent.worker.adoptTurnSettings(std.heap.c_allocator, settings);
             if (child.agent.child_run) |*previous| previous.deinit(app.alloc);
-            var settings = (firstInstance(app) orelse &app.main_agent).worker.agent_turn_settings;
-            settings.effort = run.admission.effort;
-            settings.fast_mode = child.agent.worker.agent_turn_settings.fast_mode;
-            settings.ultrafast_mode = settings.ultrafast_mode and run.admission.ultrafast_mode;
-            child.agent.worker.agent_turn_settings = settings;
             var owned = run;
             if (owned.subagent_id == 0) owned.subagent_id = debug_trace.nextSubagentId();
+            setProgramIdentity(app, child, &owned);
             child.agent.child_run = owned;
+        }
+
+        fn setProgramIdentity(app: *App, child: *const ChildAgent, run: *agents.ChildRun) void {
+            const chat = app_session_runtime.Runtime(App).activeSessionId(rootInstance(app, child)) orelse "";
+            const chat_copy = app.alloc.dupe(u8, chat) catch {
+                debug_trace.logf("host", "subagent run without program identity agent={s} err=OutOfMemory: its programs name no chat", .{child.id});
+                return;
+            };
+            const path = agentPath(app, child) catch {
+                app.alloc.free(chat_copy);
+                debug_trace.logf("host", "subagent run without program identity agent={s} err=OutOfMemory: its programs name no chat", .{child.id});
+                return;
+            } orelse blk: {
+                debug_trace.logf("host", "subagent run without agent path agent={s}: a subagent in its tree has no name, so its programs name only the chat", .{child.id});
+                break :blk @as([]u8, &.{});
+            };
+            app.alloc.free(run.program_chat_id);
+            app.alloc.free(run.program_agent_path);
+            run.program_chat_id = chat_copy;
+            run.program_agent_path = path;
+        }
+
+        fn agentPath(app: *App, child: *const ChildAgent) Allocator.Error!?[]u8 {
+            var names: std.ArrayList([]const u8) = .empty;
+            defer names.deinit(app.alloc);
+            var current: ?*const ChildAgent = child;
+            while (current) |agent| : (current = parentSubagent(app, agent)) {
+                if (agent.name.len == 0) return null;
+                try names.append(app.alloc, agent.name);
+            }
+            std.mem.reverse([]const u8, names.items);
+            return try std.mem.join(app.alloc, "/", names.items);
         }
 
         fn finalizeInstancePersistence(app: *App, agent: *agents.Agent) void {
@@ -3503,9 +3602,11 @@ pub fn Runtime(comptime App: type) type {
 
         fn closeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.worker.requestShutdown();
+            if (comptime agents.hasAgentField(App, "mcp_call")) agent.mcp_call.end();
             agent.managed_executions.shutdown();
             if (agent.worker_thread) |thread| thread.join();
             agent.worker_thread = null;
+            agent.session.closeCacheWarmer();
             app_worker_runtime.Runtime(App).settleFinishedPromptsForShutdown(app, agent) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(agent, err);
             };
@@ -3600,6 +3701,15 @@ test "a hand-off withdrawn on cancel, or posted after shutdown, never reaches th
     cancel.store(false, .seq_cst);
     try std.testing.expectError(error.Cancelled, postAndWait(&handoffs, &post, &cancel));
     try std.testing.expectEqual(@as(usize, 0), handoffs.posts.items.len);
+}
+
+test "a run the agent's worker refused for fx's restart hears that cause, not a failure" {
+    var handoffs: Handoffs = .{};
+    defer handoffs.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var post = Post{ .turn = undefined };
+    post.settle(.restarting);
+    try std.testing.expectError(error.ReceiverRestarting, postAndWait(&handoffs, &post, &cancel));
 }
 
 test "a hand-off whose cancel is already set is never queued for the main loop" {

@@ -106,7 +106,8 @@ pub const TurnFinalizationGuard = struct {
         return with_records;
     }
 
-    pub fn recordModelCall(self: *TurnFinalizationGuard, record: types.ModelCallRecord) void {
+    pub fn recordModelCall(self: *TurnFinalizationGuard, settled: types.ModelCallRecord) void {
+        const record = types.withShowableRetryCauses(settled);
         if (!session_event.modelCallRecordReadable(record)) {
             debug_trace.logf("agent", "model call record dropped turn={d} model_len={d} dropped=saved_call_record reason=session_would_not_read", .{ self.turn_id, record.model.len });
             return;
@@ -477,6 +478,24 @@ test "a call record the session would not read back is not kept for a save" {
     guard.recordModelCall(.{ .at_ms = 2_000, .provider = "gateway", .model = "m" });
     try std.testing.expectEqual(@as(usize, 1), guard.model_calls.items.len);
     try std.testing.expectEqualStrings("m", guard.model_calls.items[0].model);
+}
+
+test "a call record whose retry cause the session would refuse is kept without it, with its tries" {
+    const alloc = std.testing.allocator;
+    var guard: TurnFinalizationGuard = .{
+        .deps = undefined,
+        .turn_id = 1,
+        .lifecycle = undefined,
+        .lease_allocator = alloc,
+        .compacted_execution = .{ .tool_steps = 1 },
+    };
+    defer guard.deinit();
+    guard.recordModelCall(.{ .at_ms = 1_000, .provider = "gateway", .model = "m", .recovered_on_try = 2, .resent_as_try = 2, .resent_cause = "x\x1b[2J" });
+    try std.testing.expectEqual(@as(usize, 1), guard.model_calls.items.len);
+    const kept = guard.model_calls.items[0];
+    try std.testing.expectEqual(@as(?[]const u8, null), kept.resent_cause);
+    try std.testing.expectEqual(@as(?u32, 2), kept.resent_as_try);
+    try std.testing.expectEqual(@as(?u32, 2), kept.recovered_on_try);
 }
 
 test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTurn.input_id" {

@@ -4,6 +4,7 @@ const text_util = @import("../agent/presentation/text_util.zig");
 const ansi = @import("../agent/presentation/ansi.zig");
 const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const command_lex = @import("../shell_command/command_lex.zig");
 
 pub const Target = struct {
     name: []const u8,
@@ -380,13 +381,21 @@ const ShellCommand = struct {
         ansi_c,
         backquote,
         command,
+        subshell,
+        pattern,
         parameter,
     };
     const max_depth = 16;
+    const joined_capacity = 256;
 
     open: [max_depth]Context = undefined,
     depth: usize = 0,
     word_start: bool = true,
+    pending_dollar: ?bool = null,
+    pending_angle: bool = false,
+    joined: [joined_capacity]u8 = undefined,
+    joined_len: usize = 0,
+    empty_parens: bool = false,
 
     const Step = union(enum) {
         word,
@@ -397,18 +406,34 @@ const ShellCommand = struct {
     };
 
     fn continuesAfter(self: *ShellCommand, line: []const u8) bool {
+        var after_angle = self.pending_angle;
+        self.pending_angle = false;
         var i: usize = 0;
         while (i < line.len) : (i += 1) {
             const byte = line[i];
+            const follows_angle = after_angle;
+            after_angle = false;
             const innermost: ?Context = if (self.depth == 0) null else self.open[self.depth - 1];
             if (byte == '\\' and innermost != .single) {
-                if (i + 1 == line.len) return true;
+                if (i + 1 == line.len) {
+                    self.pending_angle = follows_angle;
+                    return true;
+                }
+                self.pending_dollar = null;
+                self.join(line[i .. i + 2]);
                 i += 1;
                 self.word_start = false;
+                self.empty_parens = false;
                 continue;
             }
             const next: u8 = if (i + 1 < line.len) line[i + 1] else '\n';
-            const step: Step = if (innermost) |context| switch (context) {
+            const after_dollar: ?Step = if (self.pending_dollar) |ansi_c| blk: {
+                self.pending_dollar = null;
+                const opened = expansion(byte, ansi_c);
+                break :blk if (opened == .opens) opened else null;
+            } else null;
+            if (byte == '$' and next == '\\' and i + 2 == line.len) self.pending_dollar = dollarQuotes(self, innermost);
+            const step: Step = if (after_dollar) |opened| opened else if (innermost) |context| switch (context) {
                 .single, .ansi_c => if (byte == '\'') .closes else .word,
                 .backquote => if (byte == '`') .closes else .word,
                 .double => switch (byte) {
@@ -425,33 +450,58 @@ const ShellCommand = struct {
                     '$' => expansion(next, !self.inDoubleQuotes()),
                     else => .word,
                 },
-                .command => switch (byte) {
-                    '(' => .{ .opens = .command },
+                .command, .subshell => switch (byte) {
+                    '(' => .{ .opens = if (follows_angle) .command else if (self.opensPattern()) .pattern else .subshell },
                     ')' => .closes,
                     else => self.commandStep(byte, next),
                 },
+                .pattern => switch (byte) {
+                    '(' => .{ .opens = if (follows_angle) .command else .pattern },
+                    ')' => .closes,
+                    '#' => .word,
+                    else => self.commandStep(byte, next),
+                },
             } else switch (byte) {
-                '(', ')' => .separator,
+                '(' => if (follows_angle) .{ .opens = .command } else if (self.opensPattern()) .{ .opens = .pattern } else .separator,
+                ')' => .separator,
                 else => self.commandStep(byte, next),
             };
+            if (byte != ' ' and byte != '\t' and step != .closes) self.empty_parens = false;
+            const from = i;
             switch (step) {
                 .word => self.word_start = false,
-                .separator => self.word_start = true,
+                .separator => {
+                    self.word_start = true;
+                    after_angle = byte == '<' or byte == '>';
+                },
                 .opens => |context| {
                     if (self.depth == max_depth) return false;
+                    self.empty_parens = context == .pattern and innermost != .pattern and !self.followsPatternOperator();
                     self.open[self.depth] = context;
                     self.depth += 1;
                     if (byte == '$') i += 1;
-                    self.word_start = context == .command;
+                    self.word_start = context == .command or context == .subshell;
                 },
                 .closes => {
                     self.depth -= 1;
-                    self.word_start = false;
+                    const closed = self.open[self.depth];
+                    self.word_start = closed == .subshell or (closed == .pattern and self.empty_parens);
+                    self.empty_parens = false;
                 },
-                .comment => return self.depth > 0,
+                .comment => {
+                    self.join("\n");
+                    return self.depth > 0;
+                },
             }
+            self.join(line[from .. i + 1]);
         }
-        if (self.depth > 0 and self.open[self.depth - 1] == .command) self.word_start = true;
+        self.pending_dollar = null;
+        self.empty_parens = false;
+        self.join("\n");
+        if (self.depth > 0) switch (self.open[self.depth - 1]) {
+            .command, .subshell => self.word_start = true,
+            else => {},
+        };
         return self.depth > 0;
     }
 
@@ -465,6 +515,41 @@ const ShellCommand = struct {
             ' ', '\t', ';', '&', '|', '<', '>' => .separator,
             else => .word,
         };
+    }
+
+    fn dollarQuotes(self: *const ShellCommand, innermost: ?Context) ?bool {
+        const context = innermost orelse return true;
+        return switch (context) {
+            .single, .ansi_c, .backquote => null,
+            .double => false,
+            .parameter => !self.inDoubleQuotes(),
+            .command, .subshell, .pattern => true,
+        };
+    }
+
+    fn opensPattern(self: *const ShellCommand) bool {
+        return !self.word_start and !command_lex.opensArrayAt(self.joined[0..self.joined_len], self.joined_len);
+    }
+
+    fn followsPatternOperator(self: *const ShellCommand) bool {
+        return command_lex.followsPatternOperator(self.joined[0..self.joined_len], self.joined_len);
+    }
+
+    fn join(self: *ShellCommand, bytes: []const u8) void {
+        for (bytes) |byte| {
+            if (self.joined_len == joined_capacity) {
+                var start: usize = joined_capacity - joined_capacity / 2;
+                var backslashes: usize = 0;
+                while (backslashes < start and self.joined[start - 1 - backslashes] == '\\') backslashes += 1;
+                if (backslashes % 2 == 1) start -= 1;
+                const keep = joined_capacity - start;
+                @memmove(self.joined[1 .. keep + 1], self.joined[start..]);
+                self.joined[0] = 0;
+                self.joined_len = keep + 1;
+            }
+            self.joined[self.joined_len] = byte;
+            self.joined_len += 1;
+        }
     }
 
     fn expansion(next: u8, ansi_c: bool) Step {
@@ -482,7 +567,7 @@ const ShellCommand = struct {
             i -= 1;
             switch (self.open[i]) {
                 .double => return true,
-                .command => return false,
+                .command, .subshell => return false,
                 else => {},
             }
         }
@@ -1361,6 +1446,65 @@ test "prompted command edges: escaped quotes, joined lines, comments in substitu
     );
 }
 
+test "a $ before a line continuation opens the substitution on the next line" {
+    const reply = "```bash\n$ echo $\\\n(echo a;\necho b)\na b\n$ echo done\ndone\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("echo $\\\n(echo a;\necho b)\necho done\n", targets[1].text);
+    const escaped = "```bash\n$ echo $\\\n\\(echo a;\necho b)\n$ echo done\ndone\n```\n";
+    const plain = try collect(std.testing.allocator, &.{escaped});
+    defer free(std.testing.allocator, plain);
+    try std.testing.expectEqualStrings("echo $\\\n\\(echo a;\necho done\n", plain[1].text);
+}
+
+test "a $ that a line continuation carries onto an empty line opens nothing" {
+    const Case = struct { reply: []const u8, name: []const u8, commands: []const u8 };
+    for ([_]Case{
+        .{
+            .reply = "```bash\n$ echo \"$\\\n\n(hello\"\n$\n(hello\n$ echo done\ndone\n```\n",
+            .name = "cmd_echo",
+            .commands = "echo \"$\\\n\n(hello\"\necho done\n",
+        },
+        .{
+            .reply = "```bash\n$ printf \"${x:-$\\\n\n(hello}\"\n$\n(hello\n$ echo done\ndone\n```\n",
+            .name = "cmd_printf_x",
+            .commands = "printf \"${x:-$\\\n\n(hello}\"\necho done\n",
+        },
+    }) |case| {
+        const targets = try collect(std.testing.allocator, &.{case.reply});
+        defer free(std.testing.allocator, targets);
+        errdefer std.debug.print("reply: {s}\n", .{case.reply});
+        try std.testing.expectEqualStrings(case.commands, (findTarget(targets, case.name) orelse return error.TestExpectedEqual).text);
+    }
+}
+
+test "a $ before line continuations opens what the next line starts" {
+    const Case = struct { reply: []const u8, name: []const u8, commands: []const u8 };
+    for ([_]Case{
+        .{
+            .reply = "```bash\n$ echo $\\\n\\\n(echo a;\necho b)\na b\n$ echo done\ndone\n```\n",
+            .name = "cmd_echo",
+            .commands = "echo $\\\n\\\n(echo a;\necho b)\necho done\n",
+        },
+        .{
+            .reply = "```bash\n$ echo $\\\n{x:-a\nb}\na\nb\n$ echo done\ndone\n```\n",
+            .name = "cmd_echo",
+            .commands = "echo $\\\n{x:-a\nb}\necho done\n",
+        },
+        .{
+            .reply = "```bash\n$ echo $\\\n'a\nb'\na\nb\n$ echo done\ndone\n```\n",
+            .name = "cmd_echo",
+            .commands = "echo $\\\n'a\nb'\necho done\n",
+        },
+    }) |case| {
+        const targets = try collect(std.testing.allocator, &.{case.reply});
+        defer free(std.testing.allocator, targets);
+        errdefer std.debug.print("reply: {s}\n", .{case.reply});
+        try std.testing.expectEqualStrings(case.commands, (findTarget(targets, case.name) orelse return error.TestExpectedEqual).text);
+    }
+}
+
 test "a # that starts a line inside $(...) starts a comment" {
     try expectPromptedCommands(
         "$ x=$(echo a\n" ++
@@ -1381,6 +1525,264 @@ test "a # that starts a line inside $(...) starts a comment" {
             "y=$(echo a\n# don't print\necho b)\necho after\n" ++
             "z=$(echo \"a\nb\"#c)\necho end\n",
     );
+}
+
+test "a # after a subshell's ) starts a comment, and after a process substitution's ) it does not" {
+    try expectPromptedCommands(
+        "$ echo $( (echo 2)# don't\n" ++
+            ")\n" ++
+            "2\n" ++
+            "$ echo next\n" ++
+            "next\n",
+        "echo $( (echo 2)# don't\n)\necho next\n",
+    );
+    try expectPromptedCommands(
+        "$ echo <(echo 1)#2 'a\n" ++
+            "b'\n" ++
+            "/dev/fd/63#2 a\n" ++
+            "b\n" ++
+            "$ echo 2>(cat)#x 'a\n" ++
+            "b'\n" ++
+            "2/dev/fd/63#x a\n" ++
+            "b\n" ++
+            "$ echo $(printf %s <(echo 1)#2)\n" ++
+            "/dev/fd/63#2\n" ++
+            "$ echo $(( 1 + 1 ))#2 'a\n" ++
+            "b'\n" ++
+            "2#2 a\n" ++
+            "b\n" ++
+            "$ echo next\n" ++
+            "next\n",
+        "echo <(echo 1)#2 'a\nb'\n" ++
+            "echo 2>(cat)#x 'a\nb'\n" ++
+            "echo $(printf %s <(echo 1)#2)\n" ++
+            "echo $(( 1 + 1 ))#2 'a\nb'\n" ++
+            "echo next\n",
+    );
+}
+
+test "a line continuation between a < or > and its ( keeps the process substitution" {
+    try expectPromptedCommands(
+        "$ echo b1 <\\\n(echo 1)#2 'a\nb'\n/dev/fd/63#2 a\nb\n" ++
+            "$ echo b2 >\\\n(cat >/dev/null)#2 'a\nb'\n/dev/fd/63#2 a\nb\n" ++
+            "$ echo b3 $(printf %s <\\\n(echo 1)#2)\n/dev/fd/63#2\n" ++
+            "$ echo b4 <\\\n\\\n(echo 1)#2 'a\nb'\n/dev/fd/63#2 a\nb\n" ++
+            "$ echo next\nnext\n",
+        "echo b1 <\\\n(echo 1)#2 'a\nb'\n" ++
+            "echo b2 >\\\n(cat >/dev/null)#2 'a\nb'\n" ++
+            "echo b3 $(printf %s <\\\n(echo 1)#2)\n" ++
+            "echo b4 <\\\n\\\n(echo 1)#2 'a\nb'\n" ++
+            "echo next\n",
+    );
+}
+
+test "an escaped byte, an empty line, or a real newline after a < or > opens no process substitution" {
+    try expectPromptedCommands(
+        "$ echo c1 <\\\n\\(echo 1)#2 'a\nb'\n" ++
+            "$ echo c2 $(printf %s <\\\n\n(echo 1)#2 'a\n)\n" ++
+            "$ echo c3 $(printf %s <\n(echo 1)#2 'a\n)\n" ++
+            "$ echo c4 $(printf %s <\\\n(echo 1)#2\n(echo 2)# don't\n)\nc4 /dev/fd/63#22\n" ++
+            "$ echo next\nnext\n",
+        "echo c1 <\\\n\\(echo 1)#2 'a\n" ++
+            "echo c2 $(printf %s <\\\n\n(echo 1)#2 'a\n)\n" ++
+            "echo c3 $(printf %s <\n(echo 1)#2 'a\n)\n" ++
+            "echo c4 $(printf %s <\\\n(echo 1)#2\n(echo 2)# don't\n)\n" ++
+            "echo next\n",
+    );
+}
+
+test "a # in a pattern or right after its ) starts no comment, and a newline in it goes on" {
+    try expectPromptedCommands(
+        "$ echo @( )#'q\nr'\n@( )#q\nr\n" ++
+            "$ echo *()#'q\nr'\n*()#q\nr\n" ++
+            "$ echo @(a|b)#'multi\nline'\n@(a|b)#multi\nline\n" ++
+            "$ echo test(N)#'multi\nline'\ntest(N)#multi\nline\n" ++
+            "$ echo $(printf %s @(a|b)#2 | wc -c)\n8\n" ++
+            "$ echo @(a|\nb)#2\n@(a|\nb)#2\n" ++
+            "$ echo @(#a|b)#2 'x\ny'\n@(#a|b)#2 x\ny\n" ++
+            "$ echo 'a'(N)#'q\nr'\na(N)#q\nr\n" ++
+            "$ echo @\\\n(a|b)#'q\nr'\n@(a|b)#q\nr\n" ++
+            "$ echo next\nnext\n",
+        "echo @( )#'q\nr'\n" ++
+            "echo *()#'q\nr'\n" ++
+            "echo @(a|b)#'multi\nline'\n" ++
+            "echo test(N)#'multi\nline'\n" ++
+            "echo $(printf %s @(a|b)#2 | wc -c)\n" ++
+            "echo @(a|\nb)#2\n" ++
+            "echo @(#a|b)#2 'x\ny'\n" ++
+            "echo 'a'(N)#'q\nr'\n" ++
+            "echo @\\\n(a|b)#'q\nr'\n" ++
+            "echo next\n",
+    );
+    try expectPromptedCommands(
+        "$ a=(1 2) #x 'q\nout\n" ++
+            "$ a=(1 2)#x 'q\nout\n" ++
+            "$ a+=(3)#x 'q\nout\n" ++
+            "$ f()# don't\nout\n" ++
+            "$ f( )# don't\nout\n" ++
+            "$ echo next\nnext\n",
+        "a=(1 2) #x 'q\n" ++
+            "a=(1 2)#x 'q\n" ++
+            "a+=(3)#x 'q\n" ++
+            "f()# don't\n" ++
+            "f( )# don't\n" ++
+            "echo next\n",
+    );
+}
+
+test "a redirection's target name=( ) is a pattern, also after a blank, so a # after its ) starts no comment" {
+    try expectPromptedCommands(
+        "$ echo hi > a=(x)#'q\nr'\nout\n" ++
+            "$ echo hi >| a=(x)#'q\nr'\nout\n" ++
+            "$ echo next\nnext\n",
+        "echo hi > a=(x)#'q\nr'\n" ++
+            "echo hi >| a=(x)#'q\nr'\n" ++
+            "echo next\n",
+    );
+}
+
+test "an array after a here-string's - keeps its comment rule, so its ' opens no quote" {
+    try expectPromptedCommands(
+        "$ <<<- a=(1 2)#x 'q\nout\n" ++
+            "$ echo next\nnext\n",
+        "<<<- a=(1 2)#x 'q\n" ++
+            "echo next\n",
+    );
+}
+
+test "a \\ before a ksh pattern's operator makes its ( a function's (), so the # after its ) starts a comment" {
+    try expectPromptedCommands(
+        "$ f\\@()# don't\nout\n" ++
+            "$ f\\@( )# don't\nout\n" ++
+            "$ f\\*()# don't\nout\n" ++
+            "$ f\\@\\\n()# don't\nout\n" ++
+            "$ echo f\\\\@()#'q\nr'\nf\\@()#q\nr\n" ++
+            "$ echo next\nnext\n",
+        "f\\@()# don't\n" ++
+            "f\\@( )# don't\n" ++
+            "f\\*()# don't\n" ++
+            "f\\@\\\n()# don't\n" ++
+            "echo f\\\\@()#'q\nr'\n" ++
+            "echo next\n",
+    );
+    try expectPromptedCommands(
+        "$ f\\?()# don't\nout\n" ++
+            "$ f\\+( )# don't\nout\n" ++
+            "$ f\\!()# don't\nout\n" ++
+            "$ echo f\\\\+()#'q\nr'\nf\\+()#q\nr\n" ++
+            "$ echo next\nnext\n",
+        "f\\?()# don't\n" ++
+            "f\\+( )# don't\n" ++
+            "f\\!()# don't\n" ++
+            "echo f\\\\+()#'q\nr'\n" ++
+            "echo next\n",
+    );
+}
+
+test "a blank or an operator that a \\ quotes is part of the word before a # or a (" {
+    try expectPromptedCommands(
+        "$ echo x\\ #'q\nr'\nx #q\nr\n" ++
+            "$ echo x\\;#'q\nr'\nx;#q\nr\n" ++
+            "$ echo x\\ (#qN)#'q\nr'\nout\n" ++
+            "$ echo x\\\\ # don't\nx\\\n" ++
+            "$ echo next\nnext\n",
+        "echo x\\ #'q\nr'\n" ++
+            "echo x\\;#'q\nr'\n" ++
+            "echo x\\ (#qN)#'q\nr'\n" ++
+            "echo x\\\\ # don't\n" ++
+            "echo next\n",
+    );
+}
+
+test "a line continuation in a pattern's, an array's, or a function's ( changes nothing" {
+    try expectPromptedCommands(
+        "$ echo a1 @\\\n( )#'q\nr'\na1 @( )#q\nr\n" ++
+            "$ echo a2 *\\\n()#'q\nr'\na2 *()#q\nr\n" ++
+            "$ echo a3 @\\\n\\\n()#'q\nr'\na3 @()#q\nr\n" ++
+            "$ echo a4 $(printf %s @\\\n( )#2 | wc -c)\na4 6\n" ++
+            "$ echo a5 test(\\\nN)#'q\nr'\na5 test(N)#q\nr\n" ++
+            "$ echo next\nnext\n",
+        "echo a1 @\\\n( )#'q\nr'\n" ++
+            "echo a2 *\\\n()#'q\nr'\n" ++
+            "echo a3 @\\\n\\\n()#'q\nr'\n" ++
+            "echo a4 $(printf %s @\\\n( )#2 | wc -c)\n" ++
+            "echo a5 test(\\\nN)#'q\nr'\n" ++
+            "echo next\n",
+    );
+    try expectPromptedCommands(
+        "$ echo b1 $(a=\\\n(1 # 'q\n2); echo \"${#a[@]}\")\nb1 2\n" ++
+            "$ echo b2 $(a\\\n=(1 # 'q\n2); echo \"${#a[@]}\")\nb2 2\n" ++
+            "$ echo b3 $(a+\\\n=(1 # 'q\n2); echo \"${#a[@]}\")\nb3 2\n" ++
+            "$ echo b4 $(fi\\\nles=(1 # 'q\n2); echo \"${#files[@]}\")\nb4 2\n" ++
+            "$ f(\\\n)# don't\nout\n" ++
+            "$ f( \\\n )# don't\nout\n" ++
+            "$ f(\t\\\n\\\n)# don't\nout\n" ++
+            "$ echo next\nnext\n",
+        "echo b1 $(a=\\\n(1 # 'q\n2); echo \"${#a[@]}\")\n" ++
+            "echo b2 $(a\\\n=(1 # 'q\n2); echo \"${#a[@]}\")\n" ++
+            "echo b3 $(a+\\\n=(1 # 'q\n2); echo \"${#a[@]}\")\n" ++
+            "echo b4 $(fi\\\nles=(1 # 'q\n2); echo \"${#files[@]}\")\n" ++
+            "f(\\\n)# don't\n" ++
+            "f( \\\n )# don't\n" ++
+            "f(\t\\\n\\\n)# don't\n" ++
+            "echo next\n",
+    );
+    try expectPromptedCommands(
+        "$ echo c1 @\\\r\n( )#'q\r\nr'\r\nc1 @( )#q\r\nr\r\n" ++
+            "$ echo c2 $(a=\\\r\n(1 # 'q\r\n2); echo \"${#a[@]}\")\r\nc2 2\r\n" ++
+            "$ f(\\\r\n)# don't\r\nout\r\n" ++
+            "$ echo next\r\nnext\r\n",
+        "echo c1 @\\\r\n( )#'q\r\nr'\r\n" ++
+            "echo c2 $(a=\\\r\n(1 # 'q\r\n2); echo \"${#a[@]}\")\r\n" ++
+            "f(\\\r\n)# don't\r\n" ++
+            "echo next\r\n",
+    );
+}
+
+test "a long command keeps the end of its joined text, so an array after it opens no pattern" {
+    const alloc = std.testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    var words: std.ArrayList(u8) = .empty;
+    defer words.deinit(alloc);
+    for (0..100) |_| try words.appendSlice(alloc, "word \\\n");
+    var name: std.ArrayList(u8) = .empty;
+    defer name.deinit(alloc);
+    try name.appendNTimes(alloc, 'n', 100);
+    const command = "echo $(echo {s}; a=\\\n(1 # 'q\n2); {s}\\\n=(1 # 'q\n2); echo 2)\n";
+    try body.print(alloc, "$ " ++ command ++ "out\n$ echo next\nnext\n", .{ words.items, name.items });
+    try expected.print(alloc, command ++ "echo next\n", .{ words.items, name.items });
+    try expectPromptedCommands(body.items, expected.items);
+}
+
+test "a run of \\ that the joined text's cut splits keeps its parity, so a ksh operator after it reads as bash reads it" {
+    const alloc = std.testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    var command: std.ArrayList(u8) = .empty;
+    defer command.deinit(alloc);
+    for ([_]usize{ 0, 1, 64, 100, 122, 126, 127, 128, 129, 200 }) |lead| {
+        for ([_]usize{ 127, 128, 129, 130, 131, 255, 256 }) |count| {
+            body.clearRetainingCapacity();
+            expected.clearRetainingCapacity();
+            command.clearRetainingCapacity();
+            const odd = count % 2 == 1;
+            if (!odd) try command.appendSlice(alloc, "echo ");
+            try command.appendNTimes(alloc, 'a', lead);
+            try command.appendNTimes(alloc, '\\', count);
+            try command.appendSlice(alloc, if (odd) "@()# don't\n" else "@()#'q\nr'\n");
+            try body.print(alloc, "$ {s}out\nr\n$ echo next\nnext\n", .{command.items});
+            try expected.print(alloc, "{s}echo next\n", .{command.items});
+            expectPromptedCommands(body.items, expected.items) catch |err| {
+                std.debug.print("lead: {d}, backslashes: {d}\n", .{ lead, count });
+                return err;
+            };
+        }
+    }
 }
 
 test "nesting deeper than ShellCommand.max_depth ends the command at its line" {
@@ -1541,6 +1943,7 @@ test "copy targets keep safe unique names and bounded text for fuzzed replies" {
             "~~~~\n```\nunclosed\r\n",
             "```bash\n\r$ echo \"a # b\n c\" # d \\\nout\n$ x '\\\n' \\\\\n```\n",
             "```sh\n$ echo \"$(printf \"%s\" \"${x:-'y'}\" `a # b` $'c\\'d') # e\" \\\n$((1#2)) (f)\nout\n$ x=$(y # )\nz)\n```\n",
+            "```sh\n$ echo @(a|@(#b|\nc))#'x\ny' $(ls test(#qN)#2 | wc -l) \\\n(d)#e\n$ a=(1 2)#z f( )# don't\nout\n```\n",
             "- [X]   ```python\n  def f():\n      return 1\n  ```\n- [ ]     ~~~\n          x\n  ~~~\n-   ```\n  y\n",
         }) ++ @import("fuzz_corpus").copy_targets.*),
     });

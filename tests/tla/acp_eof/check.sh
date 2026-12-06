@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -20,4 +20,12 @@ AcpEof mutant-b-no-loop NoWaitAfterEof
 AcpEof mutant-drop-answered AnsweredNeverEndsCancelled
 AcpEof simulate-ideal simulate $sim
 AcpEof simulate-nonideal simulate $sim
+CatalogWait catalog-wait-current temporal
+CatalogWait catalog-wait-design -
+CatalogWait catalog-wait-mutant-eof-ignored temporal
+CatalogWait catalog-wait-mutant-skip-buffered temporal
+CatalogWait catalog-wait-mutant-no-join OneReader
+CatalogWait catalog-wait-mutant-drop-buffered InOrder
+CatalogWait catalog-wait-mutant-any-cancel OnlyItsCancel
+CatalogWait catalog-wait-mutant-reread-after-end deadlock
 EOF

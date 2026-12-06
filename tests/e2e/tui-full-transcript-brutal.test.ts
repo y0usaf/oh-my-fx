@@ -1205,7 +1205,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
           ...gatewayEnv(paths.home, resumedGateway),
           FX_TRACE_LOG: paths.resumedTracePath,
           FX_TRACE_SCOPES:
-            "full_transcript_cache,full_transcript,scroll,frame_render,terminal_diff,frame_schedule,frame_plan,resize",
+            "full_transcript_cache,full_transcript,scroll,frame_render,terminal_diff,frame_schedule,frame_plan,resize,session",
         },
         stderrPath: paths.resumedStderrPath,
         width: 96,
@@ -1214,7 +1214,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
         startupWaitMs: 0,
       });
       await waitForTraceAfter(paths.resumedTracePath, 0, [
-        "transcript_transition_commit state=recovering",
+        "resumed history owed rows=",
       ]);
       const resumeTraceStart = traceSize(paths.resumedTracePath);
       const resumeInputStarted = performance.now();
@@ -1226,9 +1226,9 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
           "depth_transition from=inline to=full route=root trigger=ctrl_o",
         ],
       );
-      expect(resumeInputTrace).not.toContain(
-        "transcript_transition_commit state=stable",
-      );
+      expect(
+        resumeInputTrace.split("transcript_transition_commit state=stable").length - 1,
+      ).toBeLessThanOrEqual(1);
       await waitForMode(session, "full", RESUME_DRAFT);
       expect(performance.now() - resumeInputStarted).toBeLessThan(
         INPUT_SANITY_BUDGET_MS,

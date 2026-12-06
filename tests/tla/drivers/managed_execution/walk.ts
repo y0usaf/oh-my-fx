@@ -12,7 +12,6 @@ type Result = {
   running: boolean;
   waiting: boolean;
   armed: boolean;
-  held: boolean;
   quiet_ms: number;
   end: string | null;
   crossed: boolean | null;
@@ -115,14 +114,12 @@ async function loadGraph(out: string): Promise<Graph> {
   return { states, next, init };
 }
 
-const codeView = (s: Model) => JSON.stringify([s.cmd, s.quiet, s.waiting, s.ceil, s.waitAge, s.armed, s.polled, s.held, s.steerDue]);
+const codeView = (s: Model) => JSON.stringify([s.cmd, s.quiet, s.waiting, s.ceil, s.waitAge, s.armed, s.polled, s.steerDue]);
 
 function opsFor(label: string, t: Model, now: number): Op[] {
   switch (label) {
     case "Output": return [{ op: "output", now }];
     case "Finish": return [{ op: "finish", now }];
-    case "Hold": return [{ op: "hold", now }];
-    case "Release": return [{ op: "release", now }];
     case "Begin": return [{ op: "begin", now, ceiling: t.ceil * TickMs }];
     case "Poll": return [{ op: "poll", now }];
     case "Steer": return [{ op: "steer", now }];
@@ -241,7 +238,6 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       if (step.label === "Init") return;
       expect("running", t.cmd === "running", real.running);
       expect("waiting", t.waiting, real.waiting);
-      expect("held", t.held, real.held);
       expect("quiet ticks", t.quiet, Math.min(Math.floor(real.quiet_ms / TickMs), QSat));
       if (t.waiting) expect("armed", t.armed, real.armed);
       if (step.label !== "Poll" && step.label !== "Steer") return;

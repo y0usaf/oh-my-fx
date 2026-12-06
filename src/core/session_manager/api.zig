@@ -10,66 +10,67 @@ const diag = @import("diag.zig");
 
 pub const Role = schema.Role;
 pub const Host = schema.Host;
-pub const Reason = schema.Reason;
+const Reason = schema.Reason;
 pub const Outcome = schema.Outcome;
 pub const SetKey = schema.SetKey;
-pub const Kind = schema.Kind;
+const Kind = schema.Kind;
 pub const Body = schema.Body;
 pub const Event = fold.Event;
 pub const Piece = fold.Piece;
 pub const State = fold.State;
 pub const Child = fold.Child;
 pub const Diagnostic = diag.Event;
-pub const DiagnosticKind = diag.Kind;
-pub const Diagnostics = diag.Sink;
+const DiagnosticKind = diag.Kind;
+const Diagnostics = diag.Sink;
 pub const Page = session_mod.Page;
 pub const Entry = session_mod.Entry;
 pub const Cursor = session_mod.Cursor;
 pub const From = session_mod.From;
 pub const Direction = session_mod.Direction;
 pub const ForkPoint = session_mod.ForkPoint;
-pub const Verified = session_mod.Verified;
+const Verified = session_mod.Verified;
 pub const VerifyOptions = session_mod.VerifyOptions;
 pub const Stop = session_mod.Stop;
-pub const LockStatus = session_mod.LockStatus;
+const LockStatus = session_mod.LockStatus;
 pub const Summary = catalog_mod.Summary;
-pub const ListPage = catalog_mod.Page;
+const ListPage = catalog_mod.Page;
 pub const ListCursor = catalog_mod.Cursor;
 pub const Filter = catalog_mod.Filter;
-pub const Rebuilt = catalog_mod.Rebuilt;
-pub const BlobHash = [schema.blob_hash_len]u8;
+const Rebuilt = catalog_mod.Rebuilt;
+const BlobHash = [schema.blob_hash_len]u8;
 pub const max_blob_bytes = session_mod.max_blob_bytes;
 pub const new_id_len = schema.new_id_len;
 pub const newId = schema.newId;
 pub const validId = schema.validId;
-pub const max_value_bytes: usize = log_mod.max_line_bytes - 64 * 1024;
+const max_value_bytes: usize = log_mod.max_line_bytes - 64 * 1024;
 const max_text_bytes = 4096;
 
 pub const IoFault = storage.IoFault;
 pub const OpenError = error{ InvalidArgument, NotFound, Busy, ChildSession, Corrupt, UnsupportedVersion, InvalidForkPoint, Exists, OutOfMemory } || storage.IoFault;
 pub const AppendError = error{ InvalidArgument, InvalidTransition, SessionClosed, TooLarge, OutOfMemory } || storage.IoFault;
-pub const CloseError = error{OutOfMemory} || storage.IoFault;
-pub const ReadError = error{ InvalidArgument, NotFound, OutOfMemory } || storage.IoFault;
-pub const SessionReadError = error{ InvalidArgument, SessionClosed, OutOfMemory } || storage.IoFault;
+const CloseError = error{OutOfMemory} || storage.IoFault;
+const ReadError = error{ InvalidArgument, NotFound, OutOfMemory } || storage.IoFault;
+const SessionReadError = error{ InvalidArgument, SessionClosed, OutOfMemory } || storage.IoFault;
 pub const BlobError = error{ InvalidArgument, NotFound, Corrupt, OutOfMemory } || storage.IoFault;
-pub const ListError = error{ Busy, OutOfMemory } || storage.IoFault;
-pub const DeleteError = error{ InvalidArgument, NotFound, Busy, OutOfMemory } || storage.IoFault;
-pub const DiscardError = error{InvalidArgument} || storage.IoFault;
-pub const VerifyError = error{ InvalidArgument, NotFound, OutOfMemory } || storage.IoFault;
-pub const RebuildError = error{ Busy, OutOfMemory } || storage.IoFault;
+const ListError = error{ Busy, OutOfMemory } || storage.IoFault;
+const DeleteError = error{ InvalidArgument, NotFound, Busy, OutOfMemory } || storage.IoFault;
+const DiscardError = error{InvalidArgument} || storage.IoFault;
+const VerifyError = error{ InvalidArgument, NotFound, OutOfMemory } || storage.IoFault;
+const RebuildError = error{ Busy, OutOfMemory } || storage.IoFault;
 
-pub const Backend = enum { posix };
+const Backend = enum { posix };
 
-pub const InitOptions = struct {
+const InitOptions = struct {
     root: []const u8,
     backend: Backend = .posix,
     diagnostics: ?Diagnostics = null,
     lock_wait_ms: u64 = 2000,
     snapshot_every_bytes: u64 = session_mod.default_snapshot_every_bytes,
     index_compact_bytes: u64 = 1 << 20,
+    message_types: []const []const u8 = &.{},
 };
 
-pub const NewOptions = struct {
+const NewOptions = struct {
     workspace: []const u8,
     host: Host,
     role: Role = .root,
@@ -77,7 +78,7 @@ pub const NewOptions = struct {
     id: ?[]const u8 = null,
 };
 
-pub const ResumeTarget = union(enum) {
+const ResumeTarget = union(enum) {
     id: []const u8,
     last,
     last_opened: Host,
@@ -91,7 +92,7 @@ pub const ResumeOptions = struct {
     lock_wait_ms: ?u64 = null,
 };
 
-pub const ForkOptions = struct {
+const ForkOptions = struct {
     source: []const u8,
     at: ForkPoint,
     workspace: []const u8,
@@ -101,7 +102,7 @@ pub const ForkOptions = struct {
 
 pub const ChildCopy = session_mod.ChildCopy;
 
-pub const ImportOptions = struct {
+const ImportOptions = struct {
     id: []const u8,
     workspace: []const u8,
     host: Host,
@@ -147,6 +148,7 @@ pub const Manager = struct {
                     .lock_wait_ms = options.lock_wait_ms,
                     .snapshot_every_bytes = options.snapshot_every_bytes,
                     .index_compact_bytes = options.index_compact_bytes,
+                    .message_types = options.message_types,
                 },
                 .diagnostics = options.diagnostics,
             },
@@ -482,6 +484,10 @@ pub const Session = struct {
         return result.last_seq;
     }
 
+    pub fn failedCause(s: Session) ?IoFault {
+        return s.inner.failedCause();
+    }
+
     pub fn putBlob(s: Session, bytes: []const u8) AppendError!BlobHash {
         return s.inner.putBlob(bytes);
     }
@@ -593,12 +599,26 @@ fn checkJsonString(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
 
 fn checkLanguage(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
     try checkJsonString(gpa, raw);
-    const parsed = std.json.parseFromSlice([]const u8, gpa, raw, .{}) catch |err| return switch (err) {
+    var scanner = std.json.Scanner.initCompleteInput(gpa, raw);
+    defer scanner.deinit();
+    const token = scanner.nextAlloc(gpa, .alloc_if_needed) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidArgument,
     };
-    defer parsed.deinit();
-    if (parsed.value.len == 0 or parsed.value.len > max_language_bytes) return error.InvalidArgument;
+    defer switch (token) {
+        .allocated_string => |s| gpa.free(s),
+        else => {},
+    };
+    const text = switch (token) {
+        .string, .allocated_string => |s| s,
+        else => return error.InvalidArgument,
+    };
+    const trailing = scanner.next() catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidArgument,
+    };
+    if (trailing != .end_of_document) return error.InvalidArgument;
+    if (text.len == 0 or text.len > max_language_bytes) return error.InvalidArgument;
 }
 
 test "checkLanguage reports running out of memory, never a bad language" {
@@ -611,7 +631,7 @@ const max_language_bytes = 24;
 fn checkEvents(gpa: std.mem.Allocator, events: []const Event, import: bool) AppendError!void {
     if (events.len == 0) return error.InvalidArgument;
     for (events) |event| switch (event) {
-        .turn_started, .turn_committed => {},
+        .turn_started, .turn_committed, .turn_cancelling => {},
         .item => |piece| {
             if (!schema.validItemType(piece.type)) return error.InvalidArgument;
             try checkJson(gpa, piece.data);
@@ -817,6 +837,7 @@ const api_tests = struct {
             f.recorder = .{};
             f.manager = try api.Manager.init(gpa, io, .{
                 .root = f.root,
+                .message_types = &test_message_types,
                 .diagnostics = f.recorder.sink(),
                 .lock_wait_ms = 50,
                 .index_compact_bytes = index_compact_bytes,
@@ -835,6 +856,7 @@ const api_tests = struct {
         }
     };
 
+    const test_message_types = [_][]const u8{ "user", "assistant", "steering" };
     const piece: api.Event = .{ .item = .{ .type = "assistant", .data = "{\"text\":\"hi\"}" } };
 
     fn nextMillisecond() !void {
@@ -1460,7 +1482,7 @@ const api_tests = struct {
         try testing.expectEqual(@as(usize, 1), listed.items.len);
         try testing.expectEqualStrings("1786460757753-v1", listed.items[0].id);
         try testing.expectEqual(@as(u64, 1000), listed.items[0].created_ms);
-        try testing.expectEqual(@as(u64, 3000), listed.items[0].updated_ms);
+        try testing.expectEqual(@as(u64, 2000), listed.items[0].updated_ms);
     }
 
     test "an import stages its blobs, publishes once, and leaves nothing visible when abandoned (D59)" {
@@ -1613,7 +1635,7 @@ const api_tests = struct {
         try testing.expectEqual(forked.created_ms, forked.updated_ms);
     }
 
-    test "a turn's end writes the index at once, and an open handle leaves it right (D104)" {
+    test "a turn's end writes the index at once, and an open handle leaves it right (D107, D110)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1623,6 +1645,7 @@ const api_tests = struct {
         _ = try s.append(&.{.turn_started});
         try nextMillisecond();
         _ = try s.append(&.{piece});
+        const said = try newestTs(m, s.id());
         try nextMillisecond();
         _ = try s.append(&.{.turn_committed});
         var listed = try m.list(gpa, .all, null, 10);
@@ -1630,10 +1653,11 @@ const api_tests = struct {
         try testing.expectEqual(@as(usize, 1), listed.items.len);
         try testing.expectEqualStrings(s.id(), listed.items[0].id);
         try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
-        try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
+        try testing.expectEqual(said, listed.items[0].updated_ms);
+        try testing.expect(try newestTs(m, s.id()) > said);
     }
 
-    test "a cancelled turn writes the index at once, with its time and count (D104, D107)" {
+    test "a cancelled turn writes the index at once, with its count, and moves no time (D107, D110)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1649,8 +1673,8 @@ const api_tests = struct {
         try testing.expectEqual(@as(usize, 1), listed.items.len);
         try testing.expectEqualStrings(s.id(), listed.items[0].id);
         try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
-        try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
-        try testing.expect(listed.items[0].updated_ms > before);
+        try testing.expectEqual(listed.items[0].created_ms, listed.items[0].updated_ms);
+        try testing.expect(try newestTs(m, s.id()) > before);
     }
 
     test "a clean close writes the log's own stamp, and the first listing after it writes nothing (D107)" {
@@ -1693,6 +1717,7 @@ const api_tests = struct {
         _ = try s.append(&.{.turn_started});
         try nextMillisecond();
         _ = try s.append(&.{piece});
+        const said = try newestTs(m, s.id());
         try nextMillisecond();
         _ = try s.append(&.{.turn_committed});
 
@@ -1701,7 +1726,7 @@ const api_tests = struct {
         var snapshot = try s.inner.indexSnapshot(arena.allocator());
         defer snapshot.state.deinit(arena.allocator());
         try testing.expectEqual(@as(u64, 1), snapshot.state.committed);
-        try testing.expectEqual(try newestTs(m, s.id()), snapshot.state.updated_ms);
+        try testing.expectEqual(said, snapshot.state.updated_ms);
         try testing.expect(snapshot.log.len > 0);
     }
 
@@ -1867,7 +1892,7 @@ const api_tests = struct {
         }
     }
 
-    test "a close that interrupts a running turn moves the time, and a fork at turn 0 keeps its created time (D104)" {
+    test "a close that interrupts a running turn keeps its message's time, and a fork at turn 0 keeps its created time (D110)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1884,8 +1909,8 @@ const api_tests = struct {
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
         try testing.expectEqualStrings(id, listed.items[0].id);
-        try testing.expect(listed.items[0].updated_ms > running.updated_ms);
-        try testing.expectEqual(try newestTs(m, id), listed.items[0].updated_ms);
+        try testing.expectEqual(running.updated_ms, listed.items[0].updated_ms);
+        try testing.expect(try newestTs(m, id) > listed.items[0].updated_ms);
 
         const fork = try m.openFork(.{ .source = id, .at = .{ .turn = 0 }, .workspace = "/w", .host = .app });
         const fork_id = try gpa.dupe(u8, fork.id());
@@ -1899,6 +1924,139 @@ const api_tests = struct {
         var peeked = try m.peek(gpa, fork_id);
         defer peeked.deinit(gpa);
         try testing.expectEqual(forked.created_ms, peeked.state.updated_ms);
+    }
+
+    const user_item: api.Event = .{ .item = .{ .type = "user", .data = "{\"text\":\"fix it\"}" } };
+    const steering_item: api.Event = .{ .item = .{ .type = "steering", .data = "{\"text\":\"and the docs\"}" } };
+    const tool_call_item: api.Event = .{ .item = .{ .type = "tool_call", .data = "{}" } };
+    const tool_result_item: api.Event = .{ .item = .{ .type = "tool_result", .data = "{}" } };
+    const recovery_item: api.Event = .{ .item = .{ .type = "recovery", .data = "{}" } };
+
+    fn expectListedTimes(m: *api.Manager, expected: []const struct { []const u8, u64 }) !void {
+        var ids: [4][]const u8 = undefined;
+        for (expected, 0..) |want, i| ids[i] = want[0];
+        for (0..2) |pass| {
+            if (pass == 1) _ = try m.rebuild();
+            var listed = try m.list(gpa, .all, null, 10);
+            defer listed.deinit();
+            try expectListedExactly(listed.items, ids[0..expected.len]);
+            for (expected, listed.items) |want, item| try testing.expectEqual(want[1], item.updated_ms);
+            for (expected) |want| {
+                var peeked = try m.peek(gpa, want[0]);
+                defer peeked.deinit(gpa);
+                try testing.expectEqual(want[1], peeked.state.updated_ms);
+            }
+        }
+    }
+
+    test "a session's time is its newest message, not its newest line (D110)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const worked = "1786460757753-worked";
+        const other = "1786460757753-other1";
+        {
+            const s = try m.openImport(.{ .id = worked, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, user_item, piece, .turn_committed }, 2000);
+            _ = try s.appendAt(&.{ .turn_started, tool_call_item, tool_result_item, recovery_item, .turn_committed }, 3000);
+            _ = try s.appendAt(&.{ .turn_started, .{ .turn_interrupted = .cancel } }, 4000);
+            try s.publishImport();
+            var st = try s.state(gpa);
+            defer st.deinit(gpa);
+            try testing.expectEqual(@as(u64, 2000), st.updated_ms);
+        }
+        {
+            const s = try m.openImport(.{ .id = other, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, user_item, piece, .turn_committed }, 2500);
+            try s.publishImport();
+        }
+        try expectListedTimes(m, &.{ .{ other, 2500 }, .{ worked, 2000 } });
+
+        {
+            const r = try m.openResume(.{ .target = .{ .id = worked }, .workspace = "/w", .host = .app });
+            defer r.release();
+            _ = try r.append(&.{ .turn_started, tool_call_item, tool_result_item, .turn_committed });
+            var st = try r.state(gpa);
+            defer st.deinit(gpa);
+            try testing.expectEqual(@as(u64, 2000), st.updated_ms);
+        }
+        try expectListedTimes(m, &.{ .{ other, 2500 }, .{ worked, 2000 } });
+
+        const answered = blk: {
+            const r = try m.openResume(.{ .target = .{ .id = worked }, .workspace = "/w", .host = .app });
+            defer r.release();
+            _ = try r.append(&.{ .turn_started, piece, .turn_committed });
+            break :blk try newestTs(m, worked);
+        };
+        try testing.expect(answered > 4000);
+        try expectListedTimes(m, &.{ .{ worked, answered }, .{ other, 2500 } });
+    }
+
+    test "an entry an older fx wrote is repaired by the next list, though its stamp matches (D110)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const worked = "1786460757753-older1";
+        {
+            const s = try m.openImport(.{ .id = worked, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, user_item, piece, .turn_committed }, 2000);
+            _ = try s.appendAt(&.{ .turn_started, tool_call_item, .turn_committed }, 3000);
+            try s.publishImport();
+        }
+        try expectListedTimes(m, &.{.{ worked, 2000 }});
+
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        var root = try f.dir();
+        defer root.close(io);
+        const index = try root.readFileAlloc(io, "index.jsonl", a, .limited(1 << 20));
+        var stamp: ?session_mod.LogStamp = null;
+        var lines = std.mem.splitScalar(u8, index, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const record = (try catalog_mod.decodeRecord(a, try std.mem.concat(a, u8, &.{ line, "\n" }))) orelse continue;
+            if (record == .put and std.mem.eql(u8, record.put.id, worked)) stamp = record.put.log;
+        }
+        const log = stamp.?;
+        var older: std.ArrayList(u8) = .empty;
+        try log_mod.appendFramed(a, &older, try a.print("{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1000,\"updated\":3000,\"turns\":2,\"opened\":[0,0,0,0,0],\"log\":{d},\"log_mtime\":{d}", .{ worked, log.len, log.mtime_ms }));
+        try root.writeFile(io, .{ .sub_path = "index.jsonl", .data = older.items });
+
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try expectListedExactly(listed.items, &.{worked});
+        try testing.expectEqual(@as(u64, 2000), listed.items[0].updated_ms);
+    }
+
+    test "a steering note is a message, and so is a person's message alone (D110)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const steered = "1786460757753-steer1";
+        const asked = "1786460757753-asked1";
+        {
+            const s = try m.openImport(.{ .id = steered, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, user_item }, 2000);
+            _ = try s.appendAt(&.{ tool_call_item, steering_item }, 3000);
+            _ = try s.appendAt(&.{ tool_result_item, .turn_committed }, 4000);
+            try s.publishImport();
+        }
+        {
+            const s = try m.openImport(.{ .id = asked, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, user_item }, 2500);
+            _ = try s.appendAt(&.{ tool_call_item, .{ .turn_interrupted = .failed } }, 5000);
+            try s.publishImport();
+        }
+        try expectListedTimes(m, &.{ .{ steered, 3000 }, .{ asked, 2500 } });
     }
 
     test "opening a session and leaving it without a turn keeps its time, its place in the list, and -c (D104)" {
@@ -2334,7 +2492,9 @@ const api_tests = struct {
         };
         try testing.expect(try Timed.busyAfterMs(m, id, 400) >= 400);
         try testing.expect(try Timed.busyAfterMs(m, id, 0) < 400);
-        try testing.expect(try Timed.busyAfterMs(m, id, null) < 400);
+        const default_ms = try Timed.busyAfterMs(m, id, null);
+        try testing.expect(default_ms >= @as(i64, @intCast(m.env.options.lock_wait_ms)));
+        try testing.expect(default_ms < 400);
 
         held.release();
         released = true;

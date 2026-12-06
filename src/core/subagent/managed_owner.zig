@@ -45,6 +45,8 @@ const Slot = struct {
     closed_by_user: bool = false,
     ended: bool = false,
     unstarted: usize = 0,
+    begun_messages: usize = 0,
+    turn_begun: bool = false,
     ending: bool = false,
     leftovers: std.ArrayList(child_state.ActiveWork) = .empty,
     leftovers_counted: usize = 0,
@@ -111,10 +113,21 @@ pub const WorkEnd = struct {
     leftovers: []const child_state.ActiveWork = &.{},
     dropped_by_user: usize = 0,
     closed_by_user: bool = false,
-    start_failure: ?[]const u8 = null,
-    start_messages: usize = 1,
     start_held: bool = false,
+
+    pub fn startFailure(self: *const WorkEnd) ?[]const u8 {
+        const failure = if (self.failure) |*value| value.view() else return null;
+        const prefix = start_failed_code ++ ": ";
+        if (!std.mem.startsWith(u8, failure, prefix)) return null;
+        return failure[prefix.len..];
+    }
+
+    pub fn startMessages(self: *const WorkEnd) usize {
+        return self.end.unrun_messages orelse 1;
+    }
 };
+
+pub const start_failed_code = "start_failed";
 
 pub const EndHook = struct {
     context: *anyopaque,
@@ -140,6 +153,7 @@ pub const Owner = struct {
     max_history_turns: usize = 8,
     mutex: std.Io.Mutex = .init,
     waiters_changed: std.Io.Condition = .init,
+    start_changes: std.atomic.Value(u32) = .init(0),
     slots: std.ArrayList(*Slot) = .empty,
     feedback: std.ArrayList(*Feedback) = .empty,
     closed: bool = false,
@@ -200,6 +214,21 @@ pub const Owner = struct {
             } else index += 1;
         }
         if (forgotten > 0) debug_trace.eventf("subagent", "feedback_forgotten", .{}, "child_id={s} count={d}", .{ child_id, forgotten });
+    }
+
+    pub fn startChanges(self: *const Owner) u32 {
+        return self.start_changes.load(.acquire);
+    }
+
+    pub fn noteStartChange(self: *Owner) void {
+        _ = self.start_changes.fetchAdd(1, .release);
+        io_mod.getIo().futexWake(u32, &self.start_changes.raw, std.math.maxInt(u32));
+    }
+
+    pub fn awaitStartChange(self: *Owner, seen: u32, timeout: std.Io.Timeout) void {
+        io_mod.getIo().futexWaitTimeout(u32, &self.start_changes.raw, seen, timeout) catch |err| switch (err) {
+            error.Canceled => {},
+        };
     }
 
     pub fn steer(
@@ -425,7 +454,17 @@ pub const Owner = struct {
             slot.continues_yielded = false;
             slot.ended = false;
             slot.unstarted = messages;
+            slot.turn_begun = false;
         }
+    }
+
+    pub fn startInFlight(self: *Owner) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.slots.items) |slot| {
+            if (slot.completion == .running and !slot.ended and !slot.turn_begun) return true;
+        }
+        return false;
     }
 
     pub fn markEnding(self: *Owner, child_id: []const u8) void {
@@ -486,6 +525,7 @@ pub const Owner = struct {
         expected_work_id: ?[]const u8,
         err: anyerror,
         owes_report: bool,
+        messages: usize,
     ) ?UnstartedEnd {
         var lock = self.state_store.acquireLock();
         defer lock.release();
@@ -511,8 +551,8 @@ pub const Owner = struct {
             return null;
         };
         const owed = owes_report and !self.tree_closed and reports.reportable(child.report_rule, active.started_by, .failed, false);
-        const end: child_state.EndFacts = if (owed) .{ .started_by = active.started_by } else .{};
-        registry.finishWithReport(self.alloc, child_id, work_id, .failed, execution.failureDiagnosticValue("start_failed", @errorName(err)), owed, end) catch |finish_err| {
+        const end: child_state.EndFacts = if (owed) .{ .started_by = active.started_by, .unrun_messages = messages } else .{};
+        registry.finishWithReport(self.alloc, child_id, work_id, .failed, execution.failureDiagnosticValue(start_failed_code, @errorName(err)), owed, end) catch |finish_err| {
             unstartedFailure(child_id, work_id, "state_finish", finish_err);
             self.alloc.free(work_id);
             return null;
@@ -530,7 +570,10 @@ pub const Owner = struct {
         defer self.mutex.unlock(io_mod.getIo());
         for (self.slots.items) |slot| {
             if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
-            if (slot.completion == .running) slot.stopped_by_user = true;
+            if (slot.completion == .running) {
+                slot.stopped_by_user = true;
+                self.noteStartChange();
+            }
             return;
         }
     }
@@ -704,6 +747,7 @@ pub const Owner = struct {
     pub fn deinit(self: *Owner) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         self.closed = true;
+        self.noteStartChange();
         for (self.slots.items) |slot| {
             slot.shutdown.store(true, .seq_cst);
             slot.cancel.store(true, .seq_cst);
@@ -880,6 +924,7 @@ const TeardownTest = struct {
         slot.completion = .unpublished;
         slot.done.set(io_mod.getIo());
         owner.waiters_changed.broadcast(io_mod.getIo());
+        owner.noteStartChange();
         owner.mutex.unlock(io_mod.getIo());
     }
 
@@ -1032,9 +1077,71 @@ test "a work whose turn has not begun answers starting until its worker processe
     try std.testing.expect((try owner.steer("child", "work", "after-end", fingerprint, "text")) == .waiting);
 }
 
-test "a steer into a child whose restart was asked is refused and never queued" {
+test "a turn that begins on a starting work's worker wakes a message waiting for it at once" {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .worker = &worker, .work_id = "work" };
+    try owner.slots.append(alloc, slot);
+    worker.watchTurnBegins(&owner.start_changes);
+    defer {
+        worker.watchTurnBegins(null);
+        slot.worker = null;
+        worker.deinit(alloc);
+        owner.deinit();
+    }
+    const fingerprint: [32]u8 = @splat(1);
+    const limit_ms = 5_000;
+
+    const seen = owner.startChanges();
+    try std.testing.expect((try owner.steer("child", "work", "before-begin", fingerprint, "text")) == .starting);
+    const Begin = struct {
+        fn run(on: *worker_runtime.WorkerRuntime) void {
+            _ = on.beginDirectProcessing(1);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Begin.run, .{&worker});
+    defer thread.join();
+    const asked_ms = io_mod.milliTimestamp();
+    owner.awaitStartChange(seen, .{ .duration = .{ .raw = .fromMilliseconds(limit_ms), .clock = .awake } });
+    const waited_ms = io_mod.milliTimestamp() - asked_ms;
+    if (waited_ms >= limit_ms / 2) {
+        std.debug.print("the wait for the turn's begin took {d} ms: nothing signalled it\n", .{waited_ms});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-begin", fingerprint, "text")).receipt);
+}
+
+test "a work's start is in flight from the host's choice until its turn begins or its end is saved" {
+    const alloc = std.testing.allocator;
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .unstarted = 1 };
+    try owner.slots.append(alloc, slot);
+    defer owner.deinit();
+
+    try std.testing.expect(owner.startInFlight());
+    try std.testing.expect(hostedTurnBegins(slot));
+    try std.testing.expect(owner.startInFlight());
+    hostedTurnTaken(slot);
+    try std.testing.expect(!owner.startInFlight());
+
+    slot.ended = true;
+    try std.testing.expect(!owner.startInFlight());
+    owner.markNext("child", 1);
+    try std.testing.expect(owner.startInFlight());
+    slot.cancel.store(true, .seq_cst);
+    try std.testing.expect(!hostedTurnBegins(slot));
+    try std.testing.expect(owner.startInFlight());
+    slot.ended = true;
+    try std.testing.expect(!owner.startInFlight());
+}
+
+test "a steer into a child whose restart was asked is refused and never queued" {
+    const alloc = std.testing.allocator;
+    var phase: worker_runtime.RestartPhase = .{};
+    var worker = worker_runtime.WorkerRuntime{ .restart_phase = &phase };
     var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
     const slot = try alloc.create(Slot);
     slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .worker = &worker, .work_id = "work" };
@@ -1047,12 +1154,14 @@ test "a steer into a child whose restart was asked is refused and never queued" 
     const fingerprint: [32]u8 = @splat(1);
     try std.testing.expect(worker.beginDirectProcessing(1));
 
-    worker.requestYield();
+    phase.ask();
+    worker.noteRestartAsked();
     try std.testing.expect((try owner.steer("child", "work", "during-restart", fingerprint, "steer text")) == .restarting);
     try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
     try std.testing.expectEqual(@as(usize, 0), owner.feedback.items.len);
 
-    worker.cancelYield();
+    _ = phase.takeBack();
+    worker.noteRestartCancelled();
     try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-cancel", fingerprint, "steer text")).receipt);
 }
 
@@ -1151,6 +1260,7 @@ fn slotMain(slot: *Slot) void {
         slot.continues_yielded = false;
         const end: child_state.EndFacts = .{
             .started_by = outcome.started_by,
+            .unrun_messages = outcome.unrun_messages,
             .cause = if (slot.closed_by_user and (outcome.outcome == .cancelled or outcome.outcome == .completed))
                 .user_close
             else
@@ -1193,6 +1303,7 @@ fn slotMain(slot: *Slot) void {
         slot.completion = if (finished.observation) |value| .{ .published = value } else .unpublished;
         slot.done.set(io_mod.getIo());
         owner.waiters_changed.broadcast(io_mod.getIo());
+        owner.noteStartChange();
         owner.mutex.unlock(io_mod.getIo());
         return;
     }
@@ -1203,6 +1314,7 @@ const OneOutcome = struct {
     started_by: reports.StartedBy = .parent,
     outcome: child_state.Outcome,
     failure: ?types.ModelFailureDiagnostic = null,
+    unrun_messages: ?usize = null,
 
     fn deinit(self: OneOutcome, alloc: Allocator) void {
         alloc.free(self.work_id);
@@ -1253,6 +1365,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     turn.phase_fn = Owner.phaseTransition;
     turn.begin_context = slot;
     turn.begin_fn = hostedTurnBegins;
+    turn.taken_fn = hostedTurnTaken;
     if (snapshot.active.started_by == .parent) {
         if (owner.approval_note) |hook| {
             turn.approval_note_context = hook.context;
@@ -1266,11 +1379,17 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     } else failedOutcome(work_id, "hosted_agent", err);
     if (start_test_controls.armed()) start_test_controls.holdStart(slot.child_id, &slot.cancel);
     owner.mutex.lockUncancelable(io_mod.getIo());
+    turn.workerRuntime().watchTurnBegins(&owner.start_changes);
     slot.worker = turn.workerRuntime();
     slot.route_closed.store(false, .seq_cst);
     slot.hosted = turn.hosted_worker != null;
-    if (!slot.hosted) slot.unstarted = 0;
+    if (!slot.hosted) {
+        slot.unstarted = 0;
+        slot.turn_begun = true;
+    }
+    slot.begun_messages = 0;
     slot.work_id = turn.active_work_id;
+    owner.noteStartChange();
     if (slot.cancel.load(.seq_cst)) stopTurn(slot, .shutdown);
     owner.mutex.unlock(io_mod.getIo());
     turn.approval_worker_route = workerRoute(slot);
@@ -1313,6 +1432,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
         admission,
         &slot.cancel,
     ) catch |err| {
+        if (err == error.ReceiverRestarting) return refusedStart(slot, work_id, err);
         const outcome: child_state.Outcome = if (interruptedByTeardown(slot))
             .interrupted
         else if (slot.cancel.load(.seq_cst) or err == error.Cancelled)
@@ -1558,10 +1678,12 @@ fn detachWorker(slot: *Slot, active: *const child_state.ActiveWork) void {
     }
     if (slot.worker) |worker| {
         keepLeftovers(owner.alloc, slot, worker, active);
+        worker.watchTurnBegins(null);
     }
     slot.worker = null;
     slot.hosted = false;
     slot.work_id = null;
+    owner.noteStartChange();
     owner.mutex.unlock(io_mod.getIo());
 }
 
@@ -1571,11 +1693,21 @@ fn hostedTurnBegins(raw: *anyopaque) bool {
     owner.mutex.lockUncancelable(io_mod.getIo());
     defer owner.mutex.unlock(io_mod.getIo());
     if (slot.cancel.load(.seq_cst)) return false;
+    slot.begun_messages = slot.unstarted;
     slot.unstarted = 0;
     return true;
 }
 
+fn hostedTurnTaken(raw: *anyopaque) void {
+    const slot: *Slot = @ptrCast(@alignCast(raw));
+    const owner = slot.owner;
+    owner.mutex.lockUncancelable(io_mod.getIo());
+    defer owner.mutex.unlock(io_mod.getIo());
+    slot.turn_begun = true;
+}
+
 fn stopTurn(slot: *Slot, how: enum { cancel, shutdown }) void {
+    slot.owner.noteStartChange();
     const worker = slot.worker orelse return;
     if (slot.hosted) return worker.requestTurnCancel();
     switch (how) {
@@ -1653,6 +1785,21 @@ test "resumed child turn preferences preserve explicit ultrafast disable" {
     });
     try std.testing.expect(enabled.ultrafast_mode);
     try std.testing.expect(!disabled.ultrafast_mode);
+}
+
+fn refusedStart(slot: *Slot, work_id: []u8, err: anyerror) OneOutcome {
+    const messages = blk: {
+        slot.owner.mutex.lockUncancelable(io_mod.getIo());
+        defer slot.owner.mutex.unlock(io_mod.getIo());
+        break :blk slot.begun_messages;
+    };
+    debug_trace.eventf("mailbox", "start_refused", .{}, "child={s} work_id={s} messages={d} error={s}", .{ slot.child_id, work_id, messages, @errorName(err) });
+    return .{
+        .work_id = work_id,
+        .outcome = .failed,
+        .failure = execution.failureDiagnosticValue(start_failed_code, @errorName(err)),
+        .unrun_messages = messages,
+    };
 }
 
 fn fallbackOutcome(alloc: Allocator, work_id: []const u8, outcome: child_state.Outcome) OneOutcome {

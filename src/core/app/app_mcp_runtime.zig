@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -17,6 +18,7 @@ const login_words = @import("../mcp_host/login_words.zig");
 const config_file = @import("../mcp_host/config_file.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const hooks_trust = @import("../hooks_host/trust.zig");
 const editor_state = @import("../input/editor_state.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const mod_registry = @import("../mods/registry.zig");
@@ -51,7 +53,8 @@ fn configStamp(alloc: Allocator, home: ?[]const u8, workspace_root: []const u8) 
                 for (names) |name| stampBytes(&h, name);
             }
         } else |err| stampError(&h, err);
-        if (comptime !build_options.libfx) {
+        if (comptime !build_options.libfx) mods: {
+            if (!experiments.on(.mods)) break :mods;
             if (profile_paths.modsDir(alloc, dir)) |mods_dir| {
                 defer alloc.free(mods_dir);
                 const mods_stamp = mods_mod.mod_pins.computeStamp(io_mod.getIo(), mods_dir);
@@ -572,7 +575,7 @@ pub const State = struct {
         const a = std.heap.c_allocator;
         const job = try a.create(VerbJob);
         errdefer a.destroy(job);
-        job.* = .{ .state = self, .report = report };
+        job.* = .{ .state = self, .report = report, .agent_is_fx = hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT")) };
         errdefer job.free();
         const owned = try a.alloc([]const u8, args.len);
         @memset(owned, "");
@@ -592,6 +595,7 @@ pub const State = struct {
         args: []const []const u8 = &.{},
         home: []const u8 = "",
         workspace_root: []const u8 = "",
+        agent_is_fx: bool = false,
 
         fn free(job: *VerbJob) void {
             const a = std.heap.c_allocator;
@@ -622,6 +626,7 @@ pub const State = struct {
                 .home = job.home,
                 .workspace_root = job.workspace_root,
                 .hosts = .{ .context = self, .get = getHost, .release = putHost, .changed = configChanged, .sign_in_when_loaded = signInWhenLoaded },
+                .agent_is_fx = job.agent_is_fx,
                 .cancel = &self.host_closing,
             }, args);
             const sink = self.host_sink orelse return;
@@ -725,6 +730,10 @@ pub const State = struct {
         } else if (was != .list and self.host_menu.screen == .list) {
             try composer.setText(alloc, self.host_menu.listFilter());
         }
+    }
+
+    pub fn fitHostMenuWindow(self: *State, window: usize) void {
+        self.host_menu.window = window;
     }
 
     pub fn hostMenuFilterChanged(self: *State, filter: []const u8) void {
@@ -1021,9 +1030,7 @@ pub const State = struct {
         self.trust_line_checked = true;
         const servers = lease.host.runtime.servers();
         if (!needsTrustLine(servers)) return null;
-        var paths = try resolveTrustPaths(alloc);
-        defer paths.deinit(alloc);
-        if (trustRefusal(workspace_root, paths.home, paths.profile_root, servers) != null) return null;
+        if (try hooks_trust.resolvedFolderRefusal(alloc, workspace_root) != null) return null;
         return startup_trust_notice;
     }
 };
@@ -1038,75 +1045,23 @@ pub fn trustRefusal(
     profile_root: ?[]const u8,
     servers: []const mcp_config.Server,
 ) ?TrustRefusal {
-    const ws = trimTrailingSlashes(workspace_root);
-    if (std.mem.eql(u8, ws, "/")) return .special_folder;
-    if (home) |h| {
-        if (isStrictParent(ws, trimTrailingSlashes(h))) return .special_folder;
-    }
-    if (profile_root) |p| {
-        if (isSameOrInside(trimTrailingSlashes(p), ws)) return .special_folder;
-    }
-    for (servers) |s| {
-        if (s.source == .workspace) return null;
-    }
+    if (hooks_trust.folderRefusal(workspace_root, home, profile_root) != null) return .special_folder;
+    if (hasWorkspaceServer(servers)) return null;
     return .no_servers;
 }
 
-fn trimTrailingSlashes(path: []const u8) []const u8 {
-    if (path.len == 0) return "";
-    const trimmed = std.mem.trimEnd(u8, path, "/");
-    return if (trimmed.len == 0) "/" else trimmed;
-}
-
-fn isSameOrInside(root: []const u8, candidate: []const u8) bool {
-    if (root.len == 0 or candidate.len == 0) return false;
-    if (std.mem.eql(u8, root, "/")) return candidate[0] == '/';
-    if (std.mem.eql(u8, root, candidate)) return true;
-    return candidate.len > root.len and
-        std.mem.startsWith(u8, candidate, root) and
-        candidate[root.len] == '/';
-}
-
-fn isStrictParent(parent: []const u8, child: []const u8) bool {
-    if (std.mem.eql(u8, parent, child)) return false;
-    return isSameOrInside(parent, child);
-}
-
-const TrustPaths = struct {
-    home: ?[]u8 = null,
-    profile_root: ?[]u8 = null,
-
-    fn deinit(self: TrustPaths, alloc: Allocator) void {
-        if (self.home) |h| alloc.free(h);
-        if (self.profile_root) |p| alloc.free(p);
+fn hasWorkspaceServer(servers: []const mcp_config.Server) bool {
+    for (servers) |s| {
+        if (s.source == .workspace) return true;
     }
-};
-
-fn realpathOrFallback(alloc: Allocator, path: []const u8) Allocator.Error![]u8 {
-    return io_mod.realpathAlloc(alloc, path) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => alloc.dupe(u8, path),
-    };
+    return false;
 }
 
-fn resolveTrustPaths(alloc: Allocator) Allocator.Error!TrustPaths {
-    const home = if (io_mod.homeDir()) |h| try realpathOrFallback(alloc, h) else null;
-    errdefer if (home) |h| alloc.free(h);
-
-    const raw_profile = (try profile_paths.activeRoot(alloc, home)) orelse {
-        return .{ .home = home, .profile_root = null };
-    };
-    defer alloc.free(raw_profile);
-
-    const profile_root = io_mod.realpathAlloc(alloc, raw_profile) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => blk: {
-            const real_parent = try realpathOrFallback(alloc, profile_paths.rootParent(home orelse ""));
-            defer alloc.free(real_parent);
-            break :blk try std.Io.Dir.path.join(alloc, &.{ real_parent, profile_paths.rootName() });
-        },
-    };
-    return .{ .home = home, .profile_root = profile_root };
+pub fn hasProjectServers(app: anytype) bool {
+    _ = app.refreshMcpHostFromFiles(app.screenAgent());
+    const lease = app.mcp.leaseHost() orelse return false;
+    defer lease.deinit();
+    return hasWorkspaceServer(lease.host.runtime.servers());
 }
 
 pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
@@ -1117,19 +1072,18 @@ pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
 }
 
 pub fn trustFolder(app: anytype) !void {
-    _ = app.refreshMcpHostFromFiles(app.screenAgent());
-    const refusal = blk: {
-        const lease = app.mcp.leaseHost();
-        defer if (lease) |l| l.deinit();
-        const servers: []const mcp_config.Server = if (lease) |l| l.host.runtime.servers() else &.{};
-        var paths = try resolveTrustPaths(app.alloc);
-        defer paths.deinit(app.alloc);
-        break :blk trustRefusal(app.workspace_root, paths.home, paths.profile_root, servers);
-    };
-    if (refusal) |r| {
-        try writeTrustRefusal(app, r);
+    if (try hooks_trust.resolvedFolderRefusal(app.alloc, app.workspace_root) != null) {
+        try writeTrustRefusal(app, .special_folder);
         return;
     }
+    if (!hasProjectServers(app)) {
+        try writeTrustRefusal(app, .no_servers);
+        return;
+    }
+    try trustProjectServers(app);
+}
+
+pub fn trustProjectServers(app: anytype) !void {
     try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, app.workspace_root, .approve_all));
 }
 

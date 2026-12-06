@@ -1,5 +1,4 @@
 const std = @import("std");
-const text_utils = @import("text_utils.zig");
 const build_options = @import("build_options");
 const io_mod = @import("io.zig");
 const profile_paths = @import("profile_paths.zig");
@@ -89,6 +88,7 @@ const op_hex: u8 = 0x04;
 const op_bool: u8 = 0x05;
 const op_scope_sep: u8 = 0x06;
 const op_event_sep: u8 = 0x07;
+const op_err: u8 = 0x7f;
 const scope_inline_marker: u8 = 0x7f;
 
 const scope_blob: []const u8 =
@@ -266,7 +266,7 @@ fn classifySpec(comptime spec: []const u8, comptime FT: type) ?PackedSpec {
         't' => switch (@typeInfo(FT)) {
             .@"enum" => .{ .op = op_str, .kind = .enum_tag, .words = 2 },
             .@"union" => |u| if (u.tag_type != null) .{ .op = op_str, .kind = .enum_tag, .words = 2 } else null,
-            .error_set => .{ .op = op_str, .kind = .error_name, .words = 2 },
+            .error_set => .{ .op = op_err, .kind = .error_name, .words = 1 },
             else => null,
         },
         'd' => classifyIntArg(FT),
@@ -495,10 +495,8 @@ inline fn packWords(comptime t: CompiledTemplate, args: anytype) [t.word_count]u
                 wi += 2;
             },
             .error_name => {
-                const s: []const u8 = @errorName(val);
-                words[wi] = @intFromPtr(s.ptr);
-                words[wi + 1] = s.len;
-                wi += 2;
+                words[wi] = @intFromError(val);
+                wi += 1;
             },
             .u64_val => {
                 words[wi] = @intCast(val);
@@ -701,6 +699,20 @@ noinline fn emitPackedEventWords(ctx: TraceContext, tmpl: [*:0]const u8, words: 
     line.end();
 }
 
+var test_deferred_error_name_calls = std.atomic.Value(usize).init(0);
+
+fn testDeferredErrorNameCount() usize {
+    return test_deferred_error_name_calls.load(.monotonic);
+}
+
+fn errorNameFromWord(word: u64) []const u8 {
+    if (comptime @import("builtin").is_test) {
+        _ = test_deferred_error_name_calls.fetchAdd(1, .monotonic);
+    }
+    const ErrorInt = @TypeOf(@intFromError(error.OutOfMemory));
+    return @errorName(@errorFromInt(@as(ErrorInt, @intCast(word))));
+}
+
 fn writeTemplateAtom(writer: *std.Io.Writer, c: u8, words: [*]const u64, wi: *usize) !void {
     switch (c) {
         op_str => {
@@ -711,6 +723,10 @@ fn writeTemplateAtom(writer: *std.Io.Writer, c: u8, words: [*]const u64, wi: *us
                 const ptr: [*]const u8 = @ptrFromInt(raw_ptr);
                 try writer.writeAll(ptr[0..len]);
             }
+        },
+        op_err => {
+            try writer.writeAll(errorNameFromWord(words[wi.*]));
+            wi.* += 1;
         },
         op_u64 => {
             try writer.print("{d}", .{words[wi.*]});
@@ -871,20 +887,6 @@ fn skipTerminalEscape(text: []const u8, start: usize) usize {
     return if (introducer < 0x80) start + 2 else start + 1;
 }
 
-pub fn redactedJsonPreview(alloc: Allocator, text: []const u8) ![]u8 {
-    if (text.len == 0) return alloc.dupe(u8, "<empty>");
-
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, text, .{}) catch {
-        return alloc.print("<invalid-json bytes={d}>", .{text.len});
-    };
-    defer parsed.deinit();
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    try writeRedactedJsonValuePreview(&out.writer, parsed.value, 0, .preserve);
-    return out.toOwnedSlice();
-}
-
 pub fn keylessJsonPreview(alloc: Allocator, text: []const u8) ![]u8 {
     if (text.len == 0) return alloc.dupe(u8, "<empty>");
 
@@ -900,20 +902,14 @@ pub fn keylessJsonPreview(alloc: Allocator, text: []const u8) ![]u8 {
 pub fn keylessJsonValuePreview(alloc: Allocator, value: std.json.Value) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try writeRedactedJsonValuePreview(&out.writer, value, 0, .omit);
+    try writeRedactedJsonValuePreview(&out.writer, value, 0);
     return out.toOwnedSlice();
 }
-
-const JsonKeyPolicy = enum {
-    preserve,
-    omit,
-};
 
 fn writeRedactedJsonValuePreview(
     writer: anytype,
     value: std.json.Value,
     depth: usize,
-    key_policy: JsonKeyPolicy,
 ) !void {
     switch (value) {
         .object => |object| {
@@ -922,44 +918,23 @@ fn writeRedactedJsonValuePreview(
                 return;
             }
 
-            switch (key_policy) {
-                .preserve => {
-                    try writer.writeByte('{');
-                    var it = object.iterator();
-                    var written: usize = 0;
-                    while (it.next()) |entry| {
-                        if (written > 0) try writer.writeByte(',');
-                        if (written >= 6) {
-                            try writer.writeAll("...");
-                            break;
-                        }
-                        try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
-                        try writer.writeByte(':');
-                        try writeRedactedJsonValuePreview(writer, entry.value_ptr.*, depth + 1, key_policy);
-                        written += 1;
+            try writer.print("<object_fields={d}", .{object.count()});
+            if (object.count() > 0) {
+                try writer.writeAll(" values=[");
+                var it = object.iterator();
+                var written: usize = 0;
+                while (it.next()) |entry| {
+                    if (written > 0) try writer.writeByte(',');
+                    if (written >= 6) {
+                        try writer.writeAll("...");
+                        break;
                     }
-                    try writer.writeByte('}');
-                },
-                .omit => {
-                    try writer.print("<object_fields={d}", .{object.count()});
-                    if (object.count() > 0) {
-                        try writer.writeAll(" values=[");
-                        var it = object.iterator();
-                        var written: usize = 0;
-                        while (it.next()) |entry| {
-                            if (written > 0) try writer.writeByte(',');
-                            if (written >= 6) {
-                                try writer.writeAll("...");
-                                break;
-                            }
-                            try writeRedactedJsonValuePreview(writer, entry.value_ptr.*, depth + 1, key_policy);
-                            written += 1;
-                        }
-                        try writer.writeByte(']');
-                    }
-                    try writer.writeByte('>');
-                },
+                    try writeRedactedJsonValuePreview(writer, entry.value_ptr.*, depth + 1);
+                    written += 1;
+                }
+                try writer.writeByte(']');
             }
+            try writer.writeByte('>');
         },
         .array => |array| try writer.print("<array_len={d}>", .{array.items.len}),
         .string => |string| try writer.print("<string_bytes={d}>", .{string.len}),
@@ -1031,7 +1006,7 @@ fn rotateIfTooLargeFile(zio: std.Io, file: std.Io.File, max_bytes: u64) void {
     file.setLength(zio, 0) catch {};
 }
 
-pub fn isEnabled() bool {
+fn isEnabled() bool {
     if (comptime !trace_compiled_in) return false;
     return enabled_atomic.load(.acquire);
 }
@@ -1242,30 +1217,62 @@ test "trace id generators reset for tests" {
     try std.testing.expectEqual(@as(u64, 1), nextTurnId());
 }
 
-test "redactedJsonPreview reports shape without values" {
-    const alloc = std.testing.allocator;
-    const preview_text = try redactedJsonPreview(alloc, "{\"path\":\"secret.txt\",\"content\":\"very secret\",\"nested\":{\"token\":\"abc\"}}");
-    defer alloc.free(preview_text);
-
-    try std.testing.expect(std.mem.find(u8, preview_text, "\"path\":<string_bytes=") != null);
-    try std.testing.expect(std.mem.find(u8, preview_text, "\"content\":<string_bytes=") != null);
-    try std.testing.expect(std.mem.find(u8, preview_text, "secret.txt") == null);
-    try std.testing.expect(std.mem.find(u8, preview_text, "very secret") == null);
-    try std.testing.expect(std.mem.find(u8, preview_text, "abc") == null);
-}
-
 test "keylessJsonPreview reports shape without keys or values" {
     const alloc = std.testing.allocator;
     const preview_text = try keylessJsonPreview(alloc, "{\"FX_DYNAMIC_PATH\":\"secret.txt\",\"FX_DYNAMIC_CONTENT\":\"very secret\",\"nested\":{\"FX_DYNAMIC_TOKEN\":\"abc\"}}");
     defer alloc.free(preview_text);
 
-    try std.testing.expect(std.mem.find(u8, preview_text, "<object_fields=3 values=[") != null);
+    try std.testing.expectEqualStrings(
+        "<object_fields=3 values=[<string_bytes=10>,<string_bytes=11>,<object_fields=1 values=[<string_bytes=3>]>]>",
+        preview_text,
+    );
     try std.testing.expect(std.mem.find(u8, preview_text, "FX_DYNAMIC_PATH") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "FX_DYNAMIC_CONTENT") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "FX_DYNAMIC_TOKEN") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "secret.txt") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "very secret") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "abc") == null);
+}
+
+test "keylessJsonPreview and keylessJsonValuePreview cover nested objects arrays depth limit and secrets" {
+    const alloc = std.testing.allocator;
+
+    const empty_preview = try keylessJsonPreview(alloc, "");
+    defer alloc.free(empty_preview);
+    try std.testing.expectEqualStrings("<empty>", empty_preview);
+
+    const invalid_preview = try keylessJsonPreview(alloc, "{not-json");
+    defer alloc.free(invalid_preview);
+    try std.testing.expectEqualStrings("<invalid-json bytes=9>", invalid_preview);
+
+    const empty_obj = try keylessJsonPreview(alloc, "{}");
+    defer alloc.free(empty_obj);
+    try std.testing.expectEqualStrings("<object_fields=0>", empty_obj);
+
+    const nested_json =
+        "{\"api_key\":\"sk-live-secret\",\"items\":[1,\"tok\",true],\"nested\":{\"secret_box\":{\"deep_token\":\"xyz\",\"n\":2}},\"count\":42,\"ok\":false,\"none\":null}";
+    const nested_preview = try keylessJsonPreview(alloc, nested_json);
+    defer alloc.free(nested_preview);
+    try std.testing.expectEqualStrings(
+        "<object_fields=6 values=[<string_bytes=14>,<array_len=3>,<object_fields=1 values=[<object_fields=2>]>,<number>,<bool>,<null>]>",
+        nested_preview,
+    );
+    try std.testing.expect(std.mem.find(u8, nested_preview, "sk-live-secret") == null);
+    try std.testing.expect(std.mem.find(u8, nested_preview, "deep_token") == null);
+    try std.testing.expect(std.mem.find(u8, nested_preview, "xyz") == null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, nested_json, .{});
+    defer parsed.deinit();
+    const value_preview = try keylessJsonValuePreview(alloc, parsed.value);
+    defer alloc.free(value_preview);
+    try std.testing.expectEqualStrings(nested_preview, value_preview);
+
+    const wide_preview = try keylessJsonPreview(alloc, "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7}");
+    defer alloc.free(wide_preview);
+    try std.testing.expectEqualStrings(
+        "<object_fields=7 values=[<number>,<number>,<number>,<number>,<number>,<number>,...]>",
+        wide_preview,
+    );
 }
 
 test "preview trims and keeps first line" {
@@ -1652,6 +1659,7 @@ test "a cancel that arrives while a task writes trace lines reaches the task" {
 
     for (0..cancel_rounds) |_| {
         var task = try io.concurrent(logUntilCanceled, .{io});
+        errdefer _ = task.cancel(io) catch {};
         try io.sleep(.fromMilliseconds(cancel_after_ms), .awake);
         try std.testing.expectError(error.Canceled, task.cancel(io));
     }
@@ -1944,4 +1952,77 @@ test "rare trace specifiers and dynamic callers fall back cleanly and match std.
         defer alloc.free(expected);
         try std.testing.expectEqualStrings(expected, actual);
     }
+}
+
+test "packed trace {t} defers error-name lookup past enabled and scope checks and matches {s} @errorName" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "deferred-err.log");
+    defer alloc.free(path);
+
+    const NarrowErr = error{ Boom, Denied };
+    const narrow_err: NarrowErr = error.Denied;
+    const any_err: anyerror = error.FileNotFound;
+
+    const compiled = comptime compilePackedTemplate("auth", null, "load failed err={t}", @TypeOf(.{any_err})) orelse
+        return error.TestExpectedCompiledTemplate;
+    try std.testing.expectEqual(@as(usize, 1), compiled.word_count);
+    const words = packWords(compiled, .{any_err});
+    try std.testing.expectEqual(@as(u64, @intFromError(any_err)), words[0]);
+
+    resetForTest();
+    defer resetForTest();
+
+    const before_disabled = testDeferredErrorNameCount();
+    logf("auth", "load failed err={t}", .{any_err});
+    logf("auth", "narrow err={t}", .{narrow_err});
+    eventf("auth", "load_failed", .{ .turn_id = 1 }, "err={t}", .{any_err});
+    try std.testing.expectEqual(before_disabled, testDeferredErrorNameCount());
+
+    try configure(.{ .file_path = path, .scope_filter = "mcp" });
+    logf("auth", "filtered err={t}", .{any_err});
+    eventf("auth", "filtered_ev", .{ .step_id = 2 }, "err={t}", .{narrow_err});
+    try std.testing.expectEqual(before_disabled, testDeferredErrorNameCount());
+
+    resetForTest();
+    try configureForTest(alloc, path);
+    const before_enabled = testDeferredErrorNameCount();
+
+    logf("auth", "load failed step=open err={t}", .{any_err});
+    const trace_t1 = try readFileForTest(alloc, path);
+    defer alloc.free(trace_t1);
+    const line_t1 = try lastTraceLineTail(trace_t1);
+
+    logf("auth", "load failed step=open err={s}", .{@errorName(any_err)});
+    const trace_s1 = try readFileForTest(alloc, path);
+    defer alloc.free(trace_s1);
+    const line_s1 = try lastTraceLineTail(trace_s1);
+    try std.testing.expectEqualStrings(line_s1, line_t1);
+
+    logf("custom_inline_scope", "narrow={t} any={t} count={d}", .{ narrow_err, any_err, @as(u64, 3) });
+    const trace_t2 = try readFileForTest(alloc, path);
+    defer alloc.free(trace_t2);
+    const line_t2 = try lastTraceLineTail(trace_t2);
+
+    logf("custom_inline_scope", "narrow={s} any={s} count={d}", .{ @errorName(narrow_err), @errorName(any_err), @as(u64, 3) });
+    const trace_s2 = try readFileForTest(alloc, path);
+    defer alloc.free(trace_s2);
+    const line_s2 = try lastTraceLineTail(trace_s2);
+    try std.testing.expectEqualStrings(line_s2, line_t2);
+
+    eventf("auth", "load_failed", .{ .turn_id = 5 }, "err={t}", .{narrow_err});
+    const trace_t3 = try readFileForTest(alloc, path);
+    defer alloc.free(trace_t3);
+    const line_t3 = try lastTraceLineTail(trace_t3);
+
+    eventf("auth", "load_failed", .{ .turn_id = 5 }, "err={s}", .{@errorName(narrow_err)});
+    const trace_s3 = try readFileForTest(alloc, path);
+    defer alloc.free(trace_s3);
+    const line_s3 = try lastTraceLineTail(trace_s3);
+    try std.testing.expectEqualStrings(line_s3, line_t3);
+
+    try std.testing.expectEqual(before_enabled + 4, testDeferredErrorNameCount());
 }

@@ -183,7 +183,8 @@ async function runScenario(name) {
     const terminal = new Terminal({ cols: 90, rows: 32, allowProposedApi: true, scrollback: 4000 });
     const adapter = xtermAdapter(terminal);
     const stderrText = new TextDecoder();
-    const state = { terminal, writes: 0, stderr: "", events: [], runtime: undefined };
+    const outputText = new TextDecoder();
+    const state = { terminal, writes: 0, output: "", stderr: "", events: [], runtime: undefined };
     active = state;
     state.runtime = await createFxTerminal({
       backend: "wasm", wasm, args,
@@ -191,7 +192,11 @@ async function runScenario(name) {
         ...adapter,
         get cols() { return adapter.cols; },
         get rows() { return adapter.rows; },
-        write(bytes) { state.writes++; adapter.write(bytes); },
+        write(bytes) {
+          state.writes++;
+          adapter.write(bytes);
+          state.output += typeof bytes === "string" ? bytes : outputText.decode(bytes, { stream: true });
+        },
       },
       env: {
         AI_GATEWAY_API_KEY: "synthetic-host-compaction-key", FX_MODEL: "fixture/test-model",
@@ -202,7 +207,7 @@ async function runScenario(name) {
       stderr(bytes) { state.stderr += stderrText.decode(bytes, { stream: true }); },
       onEvent(event) { state.events.push(event); },
     });
-    await waitFor(() => grid(terminal).includes(args.length ? "session resumed" : "Run /help for commands") && emptyComposer(grid(terminal)), "terminal startup");
+    await waitFor(() => state.output.includes(args.length ? "session resumed" : "Run /help for commands") && emptyComposer(grid(terminal)), "terminal startup");
     return state;
   }
   async function stop() {
@@ -255,9 +260,9 @@ async function runScenario(name) {
     phase = "attempt";
     await start(["--resume", sessionId]);
     active.runtime.write("/model\r");
-    await waitFor(() => grid(active.terminal).includes("128K context") && grid(active.terminal).includes("tab provider"), "model capabilities loaded");
+    await waitFor(() => grid(active.terminal).includes("128K context") && /^models\s/m.test(grid(active.terminal)), "model capabilities loaded");
     active.runtime.write("\x1b");
-    await waitFor(() => !grid(active.terminal).includes("tab provider") && emptyComposer(grid(active.terminal)), "model catalog closed");
+    await waitFor(() => !/^models\s/m.test(grid(active.terminal)) && emptyComposer(grid(active.terminal)), "model catalog closed");
     const beforeCommits = commits;
     const beforeBytes = [...records.values()][0].bytes.slice();
     const cancelledPrompt = "Cancel this automatic summary before headers.";

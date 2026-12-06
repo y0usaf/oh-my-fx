@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const types = @import("../../shared/types.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -106,7 +107,7 @@ pub const Cursor = struct {
     }
 
     fn writeWith(self: Cursor, writer: *std.Io.Writer, event: Event, stored: ?*const session_codec.StoredImages) !Cursor {
-        try writer.print("{{\"v\":{d},\"seq\":{d},\"turn\":{d},\"type\":\"{s}\"", .{
+        try fmt_rt.print(writer, "{{\"v\":{d},\"seq\":{d},\"turn\":{d},\"type\":\"{s}\"", .{
             event.eventVersion(stored),
             self.next_seq,
             self.turn,
@@ -128,7 +129,7 @@ pub const Cursor = struct {
                         try session_codec.writeRecoveryCheckpointDeltaNamingImages(writer, progress.checkpoint, delta.from, .{ .stored = names })
                     else
                         try session_codec.writeRecoveryCheckpointDelta(writer, progress.checkpoint, delta.from);
-                    try writer.print(",\"base\":{d},\"steps\":{d}", .{ delta.base_seq, progress.checkpoint.execution.tool_steps.len });
+                    try fmt_rt.print(writer, ",\"base\":{d},\"steps\":{d}", .{ delta.base_seq, progress.checkpoint.execution.tool_steps.len });
                 } else if (stored) |names| {
                     try session_codec.writeRecoveryCheckpointNamingImages(writer, progress.checkpoint, .{ .stored = names });
                 } else {
@@ -178,7 +179,7 @@ pub const Cursor = struct {
                 try text_utils.writeJsonCompact(result.id, writer);
                 try writer.writeAll(",\"name\":");
                 try text_utils.writeJsonCompact(result.name, writer);
-                try writer.print(",\"status\":\"{s}\",\"output\":", .{if (result.failed) "failure" else "success"});
+                try fmt_rt.print(writer, ",\"status\":\"{s}\",\"output\":", .{if (result.failed) "failure" else "success"});
                 try text_utils.writeJsonCompact(result.output, writer);
                 if (result.images.len > 0) {
                     try writer.writeAll(",\"images\":");
@@ -186,7 +187,7 @@ pub const Cursor = struct {
                 }
                 try writer.writeByte('}');
             },
-            .turn_resumed => |crashes| try writer.print(",\"data\":{{\"crashes\":{d}}}", .{crashes}),
+            .turn_resumed => |crashes| try fmt_rt.print(writer, ",\"data\":{{\"crashes\":{d}}}", .{crashes}),
         }
         try writer.writeByte('}');
         return .{
@@ -358,7 +359,7 @@ fn writeOpenTurnWith(
         try text_utils.writeJsonCompact(id, writer);
         try writer.writeByte(',');
     }
-    if (crashes > 0) try writer.print("\"crashes\":{d},", .{crashes});
+    if (crashes > 0) try fmt_rt.print(writer, "\"crashes\":{d},", .{crashes});
     try writer.writeAll("\"progress\":");
     if (stored) |names|
         try session_codec.writeRecoveryCheckpointNamingImages(writer, progress, .{ .stored = names })
@@ -859,6 +860,51 @@ fn snapshotCrashesOf(object: std.json.ObjectMap) LoadError!u8 {
     const value = object.get("crashes") orelse return 0;
     if (value != .integer or value.integer < 0) return error.InvalidJournal;
     return std.math.cast(u8, value.integer) orelse error.InvalidJournal;
+}
+
+test "a journal crash count reads or is refused on fuzzed bytes, and what reads writes back the same" {
+    try std.testing.fuzz({}, fuzzCrashCount, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            "{\"crashes\":2}",
+            "{\"crashes\":0}",
+            "{\"crashes\":255}",
+            "{\"crashes\":256}",
+            "{\"crashes\":-1}",
+            "{\"crashes\":2.5}",
+            "{\"crashes\":true}",
+            "{\"crashes\":2,\"crashes\":3}",
+            "[2]",
+            "2",
+        }) ++ @import("fuzz_corpus").journal_crash_count.*),
+    });
+}
+
+test "every saved input of the journal_crash_count fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").journal_crash_count);
+}
+
+fn fuzzCrashCount(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [512]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const value = std.json.parseFromSliceLeaky(std.json.Value, a, buffer[0..len], .{}) catch return;
+    if (crashesOf(value)) |crashes| {
+        const written = try a.print("{{\"crashes\":{d}}}", .{crashes});
+        const again = try std.json.parseFromSliceLeaky(std.json.Value, a, written, .{});
+        try std.testing.expectEqual(crashes, try crashesOf(again));
+        try std.testing.expectEqual(crashes, try snapshotCrashesOf(again.object));
+    } else |_| {}
+    if (value == .object) {
+        if (snapshotCrashesOf(value.object)) |crashes| {
+            const written = try a.print("{{\"crashes\":{d}}}", .{crashes});
+            const again = try std.json.parseFromSliceLeaky(std.json.Value, a, written, .{});
+            try std.testing.expectEqual(crashes, try snapshotCrashesOf(again.object));
+        } else |_| {}
+    }
 }
 
 fn replacesHistory(turn: types.HistoryTurn) bool {

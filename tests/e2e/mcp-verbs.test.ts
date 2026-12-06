@@ -2,16 +2,17 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive as isRunning } from "./process-alive";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { type AddressInfo, createServer } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { startManyMcpHttpServers } from "./fixtures/mcp-many";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { logLines, onlySessionId } from "./saved-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 
 const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 
-let cleanup: string | null = null;
+const cleanupRoots: string[] = [];
 let gateway: ReturnType<typeof startFakeGateway> | ReturnType<typeof startDynamicFakeGateway> | null = null;
 let tui: TmuxSession | null = null;
 
@@ -20,13 +21,12 @@ afterEach(async () => {
   tui = null;
   gateway?.stop();
   gateway = null;
-  if (cleanup) rmSync(cleanup, { recursive: true, force: true });
-  cleanup = null;
+  for (const dir of cleanupRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 function createRoot(profile?: unknown, project?: unknown) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mcp-verbs-")));
-  cleanup = root;
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-verbs-")));
+  cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
@@ -590,11 +590,11 @@ describe("fx mcp", () => {
         });
         await tui.waitForComposer(15_000);
         await tui.sendText("/mcp");
-        await tui.waitForText("MCP servers  1", 10_000);
+        await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
         await tui.sendKeys("Enter");
-        const pane = await tui.waitForText(`Its tools couldn't load: ${one.words}`, 20_000);
+        const pane = await tui.waitForText(`its tools couldn't load: ${one.words}`, 20_000);
         expect(pane).toContain(`ready, ${one.state}`);
-        expect(pane).not.toContain("Its tools couldn't load: the server is unavailable");
+        expect(pane).not.toContain("its tools couldn't load: the server is unavailable");
       } finally {
         upstream.stop();
       }
@@ -764,6 +764,23 @@ describe("fx mcp", () => {
     expect(profile.code).toBe(2);
     expect(profile.stdout).toBe("");
     expect(profile.stderr).toBe("fx mcp remove: --profile was removed; use --global\nusage: fx mcp remove [--global | --project] NAME\n");
+  });
+
+  test("fx's own agent cannot approve a project server, by name or with --all, and may still reject one", async () => {
+    const root = createRoot(undefined, { mcpServers: { docs: { command: "node", args: ["docs.js"] }, web: { command: "node", args: ["web.js"] } } });
+    const settingsFile = join(root.home, ".fx", "settings.json");
+    const agent = (...args: string[]) => runFx(["mcp", ...args], { cwd: root.workspace, env: { ...root.env, AI_AGENT: "fx" }, timeoutMs: 20_000 });
+
+    for (const args of [["approve", "docs"], ["approve", "--all"]]) {
+      const refused = await agent(...args);
+      expect(refused.code).toBe(1);
+      expect(refused.stdout).toBe("");
+      expect(refused.stderr).toBe("fx mcp approve needs a person, so it does not run inside fx's own agent.\n");
+      expect(readFileSync(settingsFile, "utf8")).toBe("{}");
+    }
+    const rejected = await agent("reject", "web");
+    expect(rejected.code).toBe(0);
+    expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces[root.workspace]).toEqual({ disabledMcpjsonServers: ["web"] });
   });
 
   test("approve and reject say exactly what they trust", async () => {
@@ -944,6 +961,23 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Enter");
     await tui.waitForText("Added probe to ~/.fx/mcp.json.", 10_000);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.probe).toEqual({ command: "/bin/echo", args: ["ab"] });
+  }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp add keeps a blank after a backslash at the end of its arguments the way the shell does", async () => {
+    const root = createRoot();
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 120,
+      height: 40,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.pasteText("/mcp add probe -- /bin/echo a\\ ");
+    await tui.sendKeys("Enter");
+    await tui.waitForText("Added probe to ~/.fx/mcp.json.", 10_000);
+    expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.probe).toEqual({ command: "/bin/echo", args: ["a "] });
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("a config change restarts only the server it changed, never freezes the shell, and a server runs one copy at a time", async () => {
@@ -1227,8 +1261,7 @@ describe("/mcp in the shell", () => {
       tui = null;
       gateway.stop();
       gateway = null;
-      rmSync(cleanup!, { recursive: true, force: true });
-      cleanup = null;
+      for (const dir of cleanupRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
 
@@ -1307,30 +1340,30 @@ describe("/mcp in the shell", () => {
     await tui.waitForComposer(15_000);
 
     await tui.sendText("/mcp");
-    await tui.waitForText("MCP servers  3", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 10_000);
     await tui.waitForText(/proj +waiting for approval +project/, 5_000);
     await tui.waitForText("↑↓ navigate     enter open     esc close", 5_000);
 
     await tui.sendLiteral("fix");
-    await tui.waitForText("MCP servers  1 of 3", 5_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("Echo text through the modern MCP fixture", 15_000);
-    await tui.waitForText("› Remove        /mcp remove fixture", 5_000);
+    await tui.waitForText("  Remove        /mcp remove fixture", 5_000);
     await tui.sendLiteral("zz");
-    await tui.waitForText("No tools match.", 5_000);
+    await tui.waitForText("no matching tools.", 5_000);
     await tui.sendKeys("BSpace BSpace");
     await tui.sendLiteral("THROUGH");
-    await tui.waitForText("Tools 1 of 1", 5_000);
+    await tui.waitForText(/^ {2}Tools\s*$/m, 5_000);
     await tui.waitForText("Echo text through the modern MCP fixture", 5_000);
     await tui.sendKeys("Down");
     await tui.waitForText("↑↓ navigate     esc back", 5_000);
     await tui.sendKeys("Escape");
-    await tui.waitForText("MCP servers  1 of 3", 5_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
     await tui.sendKeys("Escape");
     await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("fix"), 5_000);
 
     await tui.sendText("/mcp");
-    await tui.waitForText("MCP servers  3", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 10_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("↑↓ navigate     enter run     esc back", 10_000);
     await tui.sendKeys("Left");
@@ -1342,10 +1375,10 @@ describe("/mcp in the shell", () => {
     expect(await tui.capturePane()).not.toContain("press ctrl+c again to exit");
 
     await tui.sendText("/mcp");
-    await tui.waitForText("MCP servers  3", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 10_000);
     await tui.sendKeys("Down Down Enter");
-    await tui.waitForText("› Approve       /mcp approve proj", 5_000);
-    await tui.waitForText("Its tools show here once you approve it.", 5_000);
+    await tui.waitForText("  Approve       /mcp approve proj", 5_000);
+    await tui.waitForText("its tools show here once you approve it.", 5_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("Approve proj for this project? It runs:", 5_000);
     await tui.waitForText("node proj.js --port 4100", 5_000);
@@ -1357,27 +1390,144 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Enter");
     await tui.waitForText("enter confirm     esc cancel", 5_000);
     await tui.sendKeys("Enter");
-    await tui.waitForText("› Reject        /mcp reject proj", 10_000);
+    await tui.waitForPane(
+      (pane) => pane.includes("  Reject        /mcp reject proj") && !pane.includes("/mcp approve proj"),
+      10_000,
+    );
     expect(await tui.captureFullScrollback()).not.toContain("Approved proj");
 
     await tui.sendKeys("Escape");
-    await tui.waitForText("MCP servers  3", 5_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 5_000);
     await tui.sendKeys("Down Enter");
-    await tui.waitForText("› Remove        /mcp remove web", 5_000);
+    await tui.waitForText("  Remove        /mcp remove web", 5_000);
     await tui.sendKeys("Enter");
-    await tui.waitForText("› Remove web from ~/.fx/mcp.json?   yes  no", 5_000);
+    await tui.waitForText("  Remove web from ~/.fx/mcp.json?   yes  no", 5_000);
     expect(await tui.capturePane()).toContain("↑↓ navigate     enter run     esc back");
     await tui.sendKeys("Right Enter");
-    await tui.waitForText("› Remove        /mcp remove web", 5_000);
+    await tui.waitForText("  Remove        /mcp remove web", 5_000);
     await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.web).toBeDefined();
     await tui.sendKeys("Enter");
     await tui.waitForText("Remove web from ~/.fx/mcp.json?", 5_000);
     await tui.sendKeys("Enter");
-    await tui.waitForText("MCP servers  2", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 2, 10_000);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.web).toBeUndefined();
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
   }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp: an approval shows a long target whole where the terminal has room, and a short terminal names the lines it hides", async () => {
+    const words = Array.from({ length: 120 }, (_, i) => `x${String(i + 1).padStart(3, "0")}`);
+    const root = createRoot(undefined, { mcpServers: { proj: { command: "node", args: ["proj.js", ...words] } } });
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 40,
+      height: 44,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp");
+    await tui.waitForText(/proj +waiting/, 10_000);
+    const approveRow = /^ {2}Approve\s*$/m;
+    await tui.sendKeys("Enter");
+    await tui.waitForText(approveRow, 10_000);
+    await tui.sendKeys("Enter");
+
+    const lines = ["  Approve proj for this project? It", "  runs:", `    node proj.js ${words.slice(0, 4).join(" ")}`];
+    for (let i = 4; i < words.length; i += 7) lines.push(`    ${words.slice(i, i + 7).join(" ")}`);
+    expect(lines.length).toBe(20);
+    const rows = (pane: string) => pane.split("\n").map((row) => row.trimEnd());
+    const whole = (pane: string) => {
+      const r = rows(pane);
+      const at = r.indexOf(lines[0]);
+      return at >= 0 && lines.every((line, i) => r[at + i] === line) && !pane.includes("hidden");
+    };
+    await tui.waitForPane(whole, 5_000);
+
+    await tui.resizeWindow(40, 16);
+    await tui.waitForPane((pane) => /⋯ \d+ lines hidden · resize to review/.test(pane) && !pane.includes(lines[19]), 5_000);
+    const short = rows(await tui.capturePane());
+    const hidden = Number(/⋯ (\d+) lines hidden/.exec(short.join("\n"))![1]);
+    const shown = lines.filter((line) => short.includes(line));
+    expect(shown).toEqual(lines.slice(0, shown.length));
+    expect(shown.length + hidden).toBe(lines.length);
+
+    await tui.resizeWindow(40, 44);
+    await tui.waitForPane(whole, 5_000);
+    await tui.sendKeys("Escape");
+    await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+    expect(await tui.capturePane()).toMatch(approveRow);
+  }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp: after the terminal shrinks, a move on a server's screen keeps the lines it draws, and a tool filter after it grows shows the server's facts", async () => {
+    const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 20 });
+    try {
+      const root = createRoot({ mcpServers: { many: { type: "http", url: many.url(0) } } });
+      gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 100,
+        height: 40,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      const session = tui;
+      const serverRows = (escapes: string) => {
+        const lines = escapes.split("\n");
+        const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").replace(/\x1b\][^\x1b]*\x1b\\/g, ""));
+        const bottom = plain.findIndex((line) => line.includes("esc back"));
+        const top = plain.slice(0, Math.max(bottom, 0)).findLastIndex((line) => line.trim() === "many");
+        const rows: Array<{ text: string; selected: boolean }> = [];
+        for (let index = top + 1; top >= 0 && index < bottom; index += 1) {
+          if (!/^ {2}\S/.test(plain[index]!)) continue;
+          const text = plain[index]!.trim();
+          const raw = lines[index]!;
+          const tool = /^tool_\d\d/.test(text) ? raw.slice(0, raw.indexOf(text.slice(0, 7))) : "";
+          rows.push({ text, selected: tool !== "" && /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/.test(tool) });
+        }
+        return rows;
+      };
+      const waitForRows = async (check: (rows: Array<{ text: string; selected: boolean }>) => boolean) => {
+        const deadline = Date.now() + 10_000;
+        for (;;) {
+          const rows = serverRows(await session.capturePaneEscapes());
+          if (check(rows)) return rows;
+          if (Date.now() > deadline) throw new Error(`/mcp never drew the rows wanted: ${JSON.stringify(rows)}`);
+          await Bun.sleep(25);
+        }
+      };
+      const selectedTool = (rows: Array<{ text: string; selected: boolean }>) => rows.find((row) => row.selected)?.text.slice(0, 7);
+      const showsRemove = (rows: Array<{ text: string; selected: boolean }>) => rows.some((row) => row.text.startsWith("Remove "));
+
+      await session.waitForComposer(15_000);
+      await session.sendText("/mcp");
+      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+      await session.sendKeys("Enter");
+      await session.waitForText("tool_00", 15_000);
+      for (const tool of ["tool_00", "tool_01", "tool_02"]) {
+        await session.sendKeys("Down");
+        await waitForRows((rows) => selectedTool(rows) === tool);
+      }
+      expect(showsRemove(await waitForRows((rows) => selectedTool(rows) === "tool_02"))).toBe(true);
+
+      await session.resizeWindow(100, 18);
+      const short = await waitForRows((rows) => selectedTool(rows) === "tool_02" && !showsRemove(rows));
+      expect(short.at(-1)?.text).toMatch(/^↓ \d+ more$/);
+
+      await session.sendKeys("Up");
+      const after = await waitForRows((rows) => selectedTool(rows) === "tool_01");
+      expect(after.map((row) => row.text)).toEqual(short.map((row) => row.text));
+
+      await session.resizeWindow(100, 40);
+      await waitForRows((rows) => selectedTool(rows) === "tool_01" && rows.length > after.length);
+      await session.sendLiteral("t");
+      const filtered = await waitForRows((rows) => selectedTool(rows) === "tool_00");
+      expect(filtered.map((row) => row.text.split(/\s+/)[0])).toEqual(expect.arrayContaining(["http", "file", "status", "protocol"]));
+    } finally {
+      many.stop();
+    }
+  }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp blinks fx's working marker on the row of a server that connects or lists its first tools, and drops it once its tools are in", async () => {
     let answerInitialize = () => {};
@@ -1417,26 +1567,26 @@ describe("/mcp in the shell", () => {
       const blinks = (text: string) => markerBlinks(tui!, text);
 
       await tui.sendText("/mcp");
-      await tui.waitForText("MCP servers  1", 10_000);
-      await tui.waitForText(/› slow +• connecting/, 10_000);
+      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+      await tui.waitForText(/^ {2}slow +• connecting/m, 10_000);
       await blinks("connecting");
 
       answerInitialize();
-      await tui.waitForText(/› slow +• ready, 0 tools/, 10_000);
+      await tui.waitForText(/^ {2}slow +• ready, 0 tools/m, 10_000);
       await blinks("ready, 0 tools");
 
       await tui.sendKeys("Enter");
-      await tui.waitForText("Loading tools…", 10_000);
-      await blinks("Loading tools…");
+      await tui.waitForText("loading tools…", 10_000);
+      await blinks("loading tools…");
       await tui.waitForText(/status +• ready/, 5_000);
 
       answerToolsList();
-      await tui.waitForText("Tools 1", 15_000);
+      await tui.waitForText(/^ {2}Tools\s*$/m, 15_000);
       await tui.waitForText(/status +ready/, 5_000);
-      const menuLines = (pane: string) => pane.split("\n").filter((line) => /slow|status|Tools|Loading/.test(line));
+      const menuLines = (pane: string) => pane.split("\n").filter((line) => /slow|status|Tools|loading/.test(line));
       expect(menuLines(await tui.capturePane()).join("\n")).not.toContain("•");
       await tui.sendKeys("Escape");
-      await tui.waitForText(/› slow +ready, 1 tool/, 5_000);
+      await tui.waitForText(/^ {2}slow +ready, 1 tool/m, 5_000);
       expect(menuLines(await tui.capturePane()).join("\n")).not.toContain("•");
     } finally {
       answerInitialize();
@@ -1483,16 +1633,16 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       await tui.waitForComposer(15_000);
       await tui.sendText("/mcp");
-      await tui.waitForText("MCP servers  1", 10_000);
-      await tui.waitForText(/› gated +• connecting/, 10_000);
+      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+      await tui.waitForText(/^ {2}gated +• connecting/m, 10_000);
       await markerBlinks(tui, "connecting");
 
       writeFileSync(initializeGate, "go");
-      await tui.waitForText(/› gated +• ready, 0 tools/, 10_000);
+      await tui.waitForText(/^ {2}gated +• ready, 0 tools/m, 10_000);
       await markerBlinks(tui, "ready, 0 tools");
 
       writeFileSync(toolsListGate, "go");
-      await tui.waitForText(/› gated +ready, 1 tool/, 15_000);
+      await tui.waitForText(/^ {2}gated +ready, 1 tool/m, 15_000);
       expect(lineWith(await tui.capturePane(), "gated")).not.toContain("•");
     } finally {
       writeFileSync(initializeGate, "go");
@@ -1544,22 +1694,22 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       await tui.waitForComposer(15_000);
       await tui.sendText("/mcp");
-      await tui.waitForText("MCP servers  1", 10_000);
-      await tui.waitForText(/› refuser +ready, tool list refused/, 15_000);
+      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+      await tui.waitForText(/^ {2}refuser +ready, tool list refused/m, 15_000);
 
       await tui.sendKeys("Enter");
       const startedBy = Date.now() + 10_000;
       while (!existsSync(retryStarted) && Date.now() < startedBy) await Bun.sleep(20);
       expect(existsSync(retryStarted)).toBe(true);
-      await tui.waitForText("Loading tools…", 10_000);
+      await tui.waitForText("loading tools…", 10_000);
       await markerBlinks(tui, "ready, tool list refused");
 
       await tui.sendKeys("Escape");
-      await tui.waitForText(/› refuser +. ready, tool list refused/, 5_000);
+      await tui.waitForText(/^ {2}refuser +. ready, tool list refused/m, 5_000);
       await markerBlinks(tui, "ready, tool list refused");
 
       writeFileSync(retryGate, "go");
-      await tui.waitForText(/› refuser +ready, 1 tool/, 15_000);
+      await tui.waitForText(/^ {2}refuser +ready, 1 tool/m, 15_000);
       expect(lineWith(await tui.capturePane(), "refuser")).not.toContain("•");
     } finally {
       writeFileSync(retryGate, "go");
@@ -1647,15 +1797,7 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
   const fixFor = (key: string, real: string) =>
     `the key "${key}" looks like a misspelling of "${real}", so fx doesn't read it. Move its servers into "${real}", then delete "${key}", and run the command again`;
 
-  const earlier: string[] = [];
-  const fresh = (profile?: unknown, project?: unknown) => {
-    if (cleanup) earlier.push(cleanup);
-    cleanup = null;
-    return createRoot(profile, project);
-  };
-  afterEach(() => {
-    for (const dir of earlier.splice(0)) rmSync(dir, { recursive: true, force: true });
-  });
+  const fresh = createRoot;
 
   const bytesOf = (path: string): string | null => (existsSync(path) ? readFileSync(path, "utf8") : null);
   const loaded = async (root: Root) => {

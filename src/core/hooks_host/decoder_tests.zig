@@ -2,7 +2,6 @@ const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
 const hook_verbs = @import("../cli/hook_verbs.zig");
-const io_mod = @import("../shared/io.zig");
 
 const config = hooks.config;
 const match = hooks.match;
@@ -39,9 +38,11 @@ fn fuzzParseHookFile(_: void, smith: *testing.Smith) !void {
 }
 
 test "a hook matcher compiles or is refused, and a compiled matcher answers any name for fuzzed bytes" {
-    try testing.fuzz({}, fuzzCompile, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_matcher_compile.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "Edit" }}, &.{.{ .bytes = "mcp__fs__write" }} };
+    const seeds = fuzz_seed.slicesThen(.{ "", "Bash|Edit", "mcp__.*__write" }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzCompile, &seeds);
+    try testing.fuzz({}, fuzzCompile, .{ .corpus = &(seeds ++ @import("fuzz_corpus").hook_matcher_compile.*) });
 }
 
 test "every saved input of the hook_matcher_compile fuzz target starts with the length of the bytes it holds" {
@@ -78,9 +79,11 @@ fn fuzzCompile(_: void, smith: *testing.Smith) !void {
 }
 
 test "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes" {
-    try testing.fuzz({}, fuzzReadOutput, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_output_read.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const tails: []const []const fuzz_seed.Read = comptime &.{ &.{}, &.{ .{ .bytes = "oops\nmore" }, fuzz_seed.value(u8, 0), fuzz_seed.value(u8, 1), fuzz_seed.value(u8, 2), fuzz_seed.value(u8, 1) }, &.{ .{ .bytes = "" }, fuzz_seed.value(u8, 1), fuzz_seed.value(u8, 0), fuzz_seed.value(u8, 0), fuzz_seed.value(u8, 2) } };
+    const seeds = fuzz_seed.slicesThen(.{ "", "{\"decision\":\"block\",\"reason\":\"no\"}", "plain context" }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzReadOutput, &seeds);
+    try testing.fuzz({}, fuzzReadOutput, .{ .corpus = &(seeds ++ @import("fuzz_corpus").hook_output_read.*) });
 }
 
 test "every saved input of the hook_output_read fuzz target starts with the length of the bytes it holds" {
@@ -129,9 +132,16 @@ fn expectWithin(input: []const u8, borrowed: []const u8) !void {
     try testing.expect(borrowed_start + borrowed.len <= start + input.len);
 }
 
-test "a trust file loads into digests and disabled hooks, or is refused, for fuzzed bytes" {
+test "a trust file loads into folders, approvals, and disabled hooks, or is refused, for fuzzed bytes" {
     try testing.fuzz({}, fuzzTrustLoad, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_trust_load.*),
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{\"version\":1}",
+            "{\"version\":1,\"trusted\":[],\"folders\":[\"/work/app\"],\"approved\":[{\"path\":\"/work/app/.fx/hooks.json\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}],\"disabled\":[]}",
+            "{\"version\":1,\"approved\":[{\"path\":\"/p/hooks.json\",\"workspace\":\"/w\",\"hooks_sha256\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}]}",
+            "{\"version\":1,\"folders\":[\"/a\",\"/a\"],\"approved\":[{\"path\":\"/a\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"},{\"path\":\"/a\",\"hooks_sha256\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}]}",
+            "{\"version\":1,\"trusted\":[{\"digest\":\"abababababababababababababababababababababababababababababababab\",\"label\":\"x\",\"by\":\"agent\"}],\"folders\":[\"\"]}",
+        }) ++ @import("fuzz_corpus").hook_trust_load.*),
     });
 }
 
@@ -144,52 +154,38 @@ fn fuzzTrustLoad(_: void, smith: *testing.Smith) !void {
     var buffer: [8192]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(folder);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
-    defer alloc.free(file_path);
-    try io_mod.writeFileAtomic(alloc, file_path, bytes);
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
-
-    var store = trust.load(alloc, file_path) catch |err| switch (err) {
+    var store = trust.parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        error.TrustFileUnsafe, error.TrustFileNotRegular, error.TrustFileInvalid, error.TrustFileUnreadable => return,
+        error.TrustFileInvalid => return,
     };
     defer store.deinit(alloc);
     try expectWithinTrustInput(&store, bytes.len);
 
-    const saved_path = try std.Io.Dir.path.join(alloc, &.{ folder, "saved-trust.json" });
-    defer alloc.free(saved_path);
-    try trust.save(alloc, saved_path, &store);
-    var again = try trust.load(alloc, saved_path);
+    const once = try trust.render(alloc, &store);
+    defer alloc.free(once);
+    var again = try trust.parse(alloc, once);
     defer again.deinit(alloc);
-    try expectSameTrustStore(&store, &again);
+    const twice = try trust.render(alloc, &again);
+    defer alloc.free(twice);
+    try testing.expectEqualStrings(once, twice);
 }
 
 fn expectWithinTrustInput(store: *const trust.Store, input_len: usize) !void {
-    try testing.expect(store.entries.items.len <= trust.max_entries);
-    for (store.entries.items) |entry| {
-        for (entry.digest) |c| try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
-        try testing.expect(entry.label.len <= input_len);
+    try testing.expect(store.folders.items.len <= trust.max_entries);
+    try testing.expect(store.approved.items.len <= trust.max_entries);
+    try testing.expect(store.disabled.items.len <= trust.max_entries);
+    try testing.expect(store.legacy.items.len <= trust.max_entries);
+    for (store.folders.items, 0..) |folder, index| {
+        try testing.expect(folder.len > 0 and folder.len <= input_len);
+        for (store.folders.items[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, folder, other));
+    }
+    for (store.approved.items) |approval| {
+        try testing.expect(approval.path.len > 0 and approval.path.len <= input_len);
+        for (approval.hooks_sha256) |c| try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
     }
     for (store.disabled.items) |item| {
         try testing.expect(item.workspace.len <= input_len);
         try testing.expect(item.id.len <= input_len);
-    }
-}
-
-fn expectSameTrustStore(expected: *const trust.Store, actual: *const trust.Store) !void {
-    try testing.expectEqual(expected.entries.items.len, actual.entries.items.len);
-    for (expected.entries.items, actual.entries.items) |want, got| {
-        try testing.expectEqualSlices(u8, &want.digest, &got.digest);
-        try testing.expectEqualStrings(want.label, got.label);
-    }
-    try testing.expectEqual(expected.disabled.items.len, actual.disabled.items.len);
-    for (expected.disabled.items, actual.disabled.items) |want, got| {
-        try testing.expectEqualStrings(want.workspace, got.workspace);
-        try testing.expectEqualStrings(want.id, got.id);
     }
 }
 

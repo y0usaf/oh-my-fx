@@ -1,4 +1,23 @@
 #!/usr/bin/env python3
+"""Measure interactive launch latency: keypress to first fx frame.
+
+Each run starts fx on a fresh pseudo-terminal, answers the terminal queries a
+fast emulator answers (background color, cursor position, color scheme,
+device attributes), and timestamps the output. After a fixed window it sends
+Ctrl+D and records exit latency plus the process's CPU time and peak RSS.
+
+Binaries are interleaved round-robin, after unrecorded warmup launches, so
+every candidate sees the same machine load. Results depend on the profile and
+working directory in use: by default fx runs with the caller's environment and
+HOME, which is what users feel. Pass --isolated-home for a reproducible empty
+profile. Auto-upgrade is disabled, and a binary that changes on disk during
+the run invalidates the results.
+
+Usage:
+  python3 benchmarks/first_frame.py                              # ./zig-out/bin/fx, 30 runs
+  python3 benchmarks/first_frame.py --binary /tmp/fx-base --binary ./zig-out/bin/fx
+  python3 benchmarks/first_frame.py --isolated-home --cwd /tmp --runs 50 --json out.json
+"""
 
 import argparse
 import fcntl

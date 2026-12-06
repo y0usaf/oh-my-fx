@@ -17,6 +17,7 @@ const command_lex = @import("../../core/shell_command/command_lex.zig");
 const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
 const toolbox = @import("../../core/tooling/toolbox.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
+const subagent_domain = @import("../../core/subagent/domain.zig");
 const command_replay_store = @import("../../core/session/command_replay_store.zig");
 const read_tool_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
 const mcp_tool_names = @import("../../core/mcp/tool_names.zig");
@@ -532,7 +533,7 @@ fn clipSummary(
     if (cols == 0) return try alloc.dupe(u8, "");
     if (cols == 1) return try alloc.dupe(u8, "…");
     const prefix = display_width.prefixByWidthIgnoringAnsi(text, cols - 1);
-    const clipped = try std.mem.concat(alloc, u8, &.{ prefix, if (endsInsideLink(prefix)) link_close else "", "…" });
+    const clipped = try std.mem.concat(alloc, u8, &.{ prefix, if (transcript_blocks.linkOpenAfter(prefix)) link_close else "", "…" });
     if (std.mem.find(u8, clipped, "\x1b") == null or std.mem.endsWith(u8, clipped, "\x1b[0m"))
         return clipped;
     defer alloc.free(clipped);
@@ -2833,11 +2834,6 @@ fn writeFileUrlPath(writer: *std.Io.Writer, path: []const u8) !void {
     }
 }
 
-fn endsInsideLink(text: []const u8) bool {
-    const last = std.mem.findLast(u8, text, "\x1b]8;") orelse return false;
-    return !std.mem.startsWith(u8, text[last..], link_close);
-}
-
 fn storyArgInt(scratch: std.mem.Allocator, record: *const ToolDetailRecord, key: []const u8) ?i64 {
     const json = record.arguments_json orelse return null;
     return switch (jsonField(scratch, json, key) orelse return null) {
@@ -2879,7 +2875,7 @@ const report_rewordings = [_]SubagentRewording{
     .{ .match = " lost", .reads = "* was lost" },
 };
 
-fn rewordSubagentLead(scratch: std.mem.Allocator, lead: []const u8, rewordings: []const SubagentRewording) !?[]const u8 {
+fn rewordSubagentLead(lead: []const u8, rewordings: []const SubagentRewording) ?SubagentRowParts {
     for (rewordings) |rewording| {
         const match = rewording.match;
         const name = if (match[match.len - 1] == ' ')
@@ -2888,39 +2884,116 @@ fn rewordSubagentLead(scratch: std.mem.Allocator, lead: []const u8, rewordings: 
             withoutSuffix(lead, match);
         if (name) |agent| {
             const star = findByte(rewording.reads, '*').?;
-            return try std.mem.concat(scratch, u8, &.{ rewording.reads[0..star], agent, rewording.reads[star + 1 ..] });
+            return .{ .before = rewording.reads[0..star], .names = agent, .after = rewording.reads[star + 1 ..] };
         }
     }
     return null;
 }
 
+const SubagentRowParts = struct {
+    before: []const u8,
+    names: []const u8 = "",
+    after: []const u8 = "",
+
+    fn plain(self: SubagentRowParts, scratch: std.mem.Allocator) ![]const u8 {
+        if (self.names.len == 0 and self.after.len == 0) return self.before;
+        return std.mem.concat(scratch, u8, &.{ self.before, self.names, self.after });
+    }
+
+    fn styled(self: SubagentRowParts, scratch: std.mem.Allocator, restyle: []const u8) ![]const u8 {
+        const theme = shared_theme.current();
+        var any = false;
+        var check = std.mem.splitSequence(u8, self.names, ", ");
+        while (check.next()) |name| if (agentNameStyle(theme, name).len > 0) {
+            any = true;
+            break;
+        };
+        if (!any) return self.plain(scratch);
+        var out: std.Io.Writer.Allocating = .init(scratch);
+        writeStyledAgentNames(&out.writer, theme, self, restyle) catch return error.OutOfMemory;
+        return out.toOwnedSlice();
+    }
+};
+
+fn agentNameStyle(theme: shared_theme.Theme, name: []const u8) []const u8 {
+    if (!subagent_domain.validAgentName(name)) return "";
+    return shared_theme.agentStyle(theme, name);
+}
+
+fn writeStyledAgentNames(writer: *std.Io.Writer, theme: shared_theme.Theme, parts: SubagentRowParts, restyle: []const u8) std.Io.Writer.Error!void {
+    try writer.writeAll(parts.before);
+    var names = std.mem.splitSequence(u8, parts.names, ", ");
+    var first = true;
+    while (names.next()) |name| {
+        if (!first) try writer.writeAll(", ");
+        first = false;
+        const open = agentNameStyle(theme, name);
+        if (open.len == 0) {
+            try writer.writeAll(name);
+            continue;
+        }
+        try writer.writeAll(open);
+        try writer.writeAll(name);
+        try writer.writeAll(shared_theme.closingFor(open));
+        try writer.writeAll(restyle);
+    }
+    try writer.writeAll(parts.after);
+}
+
+fn namedLeadParts(lead: []const u8, agent: ?[]const u8) SubagentRowParts {
+    const name = agent orelse return .{ .before = lead };
+    if (std.mem.eql(u8, lead, name)) return .{ .before = "", .names = lead };
+    if (lead.len > name.len and std.mem.startsWith(u8, lead, name) and lead[name.len] == ' ')
+        return .{ .before = "", .names = lead[0..name.len], .after = lead[name.len..] };
+    if (lead.len > name.len and std.mem.endsWith(u8, lead, name) and lead[lead.len - name.len - 1] == ' ')
+        return .{ .before = lead[0 .. lead.len - name.len], .names = lead[lead.len - name.len ..] };
+    return .{ .before = lead };
+}
+
 fn subagentRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?[]const u8 {
+    const parts = try subagentRowPhraseParts(scratch, phrase, record, started) orelse return null;
+    return try parts.plain(scratch);
+}
+
+fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?SubagentRowParts {
     if (!std.mem.eql(u8, record.tool_name, "subagent")) return null;
     const lead = if (std.mem.find(u8, phrase, " · ")) |at| phrase[0..at] else phrase;
     if (lead.len == 0) return null;
     const action = storyArgString(scratch, record, "action");
+    const agent = storyArgString(scratch, record, "agent");
     if (action) |name| if (std.mem.eql(u8, name, "message")) {
-        if (started and std.mem.startsWith(u8, lead, sent_lead)) return try std.mem.concat(scratch, u8, &.{ "Started ", lead[sent_lead.len..] });
-        if (try rewordSubagentLead(scratch, lead, &message_rewordings)) |ended| return ended;
-        if (record.outcome == null) return try runningSubagentPhrase(scratch, phrase, record, started) orelse lead;
-        return lead;
+        if (started and std.mem.startsWith(u8, lead, sent_lead)) return .{ .before = "Started ", .names = lead[sent_lead.len..] };
+        if (rewordSubagentLead(lead, &message_rewordings)) |ended| return ended;
+        if (record.outcome == null) return try runningSubagentParts(scratch, phrase, record, started) orelse namedLeadParts(lead, agent);
+        return namedLeadParts(lead, agent);
     };
     if (action == null and record.outcome == null and !record.subagent_report) {
-        if (try runningSubagentPhrase(scratch, phrase, record, started)) |running| return running;
+        if (try runningSubagentParts(scratch, phrase, record, started)) |running| return running;
     }
-    if (action == null) return try rewordSubagentLead(scratch, lead, &report_rewordings) orelse lead;
-    if (stoppedWaitNames(scratch, record, lead)) |names| return try std.mem.concat(scratch, u8, &.{ "Stopped waiting for ", names });
+    if (action == null) return rewordSubagentLead(lead, &report_rewordings) orelse
+        namedLeadParts(lead, lead[0 .. findByte(lead, ' ') orelse lead.len]);
+    if (stoppedWaitNames(scratch, record, lead)) |names| return .{ .before = "Stopped waiting for ", .names = names };
     const verbs = [_][]const u8{ "waited ", "waiting ", "checked ", "checking ", "stopped ", "stopping ", "closed ", "closing ", "couldn't " };
     for (verbs) |verb| if (std.mem.startsWith(u8, lead, verb)) {
         const capital = try scratch.dupe(u8, lead);
         capital[0] = std.ascii.toUpper(capital[0]);
-        return capital;
+        var target = capital[verb.len..];
+        for ([_][]const u8{ "wait for ", "check ", "stop ", "close ", "for " }) |word| {
+            if (std.mem.startsWith(u8, target, word)) {
+                target = target[word.len..];
+                break;
+            }
+        }
+        const unlisted = std.mem.eql(u8, target, "subagents") and
+            !(agent != null and std.mem.eql(u8, agent.?, "subagents"));
+        if (unlisted) return .{ .before = capital };
+        return .{ .before = capital[0 .. capital.len - target.len], .names = target };
     };
     if (record.outcome == null) {
-        if (try runningSubagentPhrase(scratch, phrase, record, started)) |running| return running;
-        if (std.mem.findScalar(u8, lead, ' ') == null) if (try activeSubagentLead(scratch, record)) |active| return active;
+        if (try runningSubagentParts(scratch, phrase, record, started)) |running| return running;
+        if (std.mem.findScalar(u8, lead, ' ') == null) if (try activeSubagentLead(scratch, record)) |active| return .{ .before = active };
     }
-    return lead;
+    return namedLeadParts(lead, agent);
 }
 
 fn activeSubagentLead(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
@@ -2950,14 +3023,14 @@ fn runningSubagentCall(scratch: std.mem.Allocator, phrase: []const u8, record: *
     return .{ .action = action, .agent = agent };
 }
 
-fn runningSubagentPhrase(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?[]const u8 {
+fn runningSubagentParts(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?SubagentRowParts {
     const call = runningSubagentCall(scratch, phrase, record) orelse return null;
     const verb = if (std.mem.eql(u8, call.action, "message"))
         (if (started) "Starting " else "Messaging ")
     else for (streaming_subagent_verbs) |entry| {
         if (std.mem.eql(u8, entry.action, call.action)) break entry.verb;
     } else return null;
-    return try std.mem.concat(scratch, u8, &.{ verb, try terminalSafeText(scratch, call.agent) });
+    return .{ .before = verb, .names = try terminalSafeText(scratch, call.agent) };
 }
 
 fn streamingStatusAgent(phrase: []const u8) ?[]const u8 {
@@ -4362,7 +4435,7 @@ test "a fetch row never shows a user name or password, with or without the call'
         .{ .url = "https://user:secret@agentclientprotocol.com/docs?token=abc", .row = "● Couldn't fetch docs · agentclientprotocol.com" },
         .{ .url = "ftp://user:secret@agentclientprotocol.com/x", .row = "● Couldn't fetch ftp://[redacted]@agentclientprotocol.com/x" },
         .{ .url = "https://evil.test\\@example.com/spoof", .row = "● Couldn't fetch https://[redacted]@example.com/spoof" },
-        .{ .url = "https://agentclientprotocol.com:abc/x", .row = "● Couldn't fetch https://agentclientprotocol.com:abc/x" },
+        .{ .url = "https://agentclientprotocol.com:abc/x", .row = "● Couldn't fetch https://agentclientprotocol.com:[redacted]/x" },
         .{ .url = "https://agent\x00client.com/x", .row = "● Couldn't fetch https://agent\\x00client.com/x" },
         .{ .url = "file://srv/share/x", .row = "● Couldn't fetch file://srv/share/x" },
         .{ .url = "javascript://agentclientprotocol.com/%0aalert(1)", .row = "● Couldn't fetch javascript://agentclientprotocol.com/%0aalert(1)" },
@@ -4656,7 +4729,7 @@ test "compact rows link read, edit, and write names to the files core resolved, 
         try std.testing.expectEqualStrings(plain_text, linked_text);
         try std.testing.expect(std.mem.find(u8, plain, "\x1b]8;") == null);
         var lines = std.mem.splitScalar(u8, linked, '\n');
-        while (lines.next()) |line| try std.testing.expect(!endsInsideLink(line));
+        while (lines.next()) |line| try std.testing.expect(!transcript_blocks.linkOpenAfter(line));
         if (cols < 120) continue;
         try std.testing.expect(std.mem.find(u8, linked_text, "├ Edited spec.md +10/-9\n") != null);
         try std.testing.expect(std.mem.find(u8, linked_text, "├ Wrote ledger.md +1\n") != null);
@@ -5641,7 +5714,11 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     const raw_phrase = if (split_failure) |split| split.row else status_phrase;
     const reprojected_phrase = try reprojectTruncatedCommandPhrase(scratch, raw_phrase, row.detail) orelse raw_phrase;
     const full_phrase = try checkRowPhrase(scratch, row, reprojected_phrase) orelse reprojected_phrase;
-    const agent_phrase = if (row.detail) |record| try subagentRowPhrase(scratch, full_phrase, record, row.starts) else null;
+    const agent_restyle = if (storyCallFailed(row.detail)) style.failure_style else style.text_style;
+    const agent_phrase = if (row.detail) |record| if (try subagentRowPhraseParts(scratch, full_phrase, record, row.starts)) |parts|
+        try parts.styled(scratch, agent_restyle)
+    else
+        null else null;
     const search_text: ?WebSearchRowText = if (row.web_search) |call| try webSearchRowText(scratch, call, row.web_search_form) else null;
     const named_phrase = if (search_text) |search|
         search.phrase
@@ -6667,8 +6744,8 @@ const word_roles_lists = .{
     .{ "plain", plain_programs },
     .{ "shell", shell_programs },
     .{ "interpreter", interpreter_programs },
-    .{ "command_operator", command_operators },
-    .{ "redirection", redirection_operators },
+    .{ "command_operator", command_lex.control_operators },
+    .{ "redirection", command_lex.redirection_operators },
 };
 
 const word_roles_meta = blk: {
@@ -6797,15 +6874,6 @@ const interpreter_programs = [_][]const u8{
     "sh",      "bash", "zsh", "dash", "fish", "python",
     "python3", "node", "bun", "deno", "ruby", "perl",
     "php",     "tsx",
-};
-
-const command_operators = [_][]const u8{
-    ";", "(", ")", "{", "}", "|", "||", "&", "&&",
-};
-
-const redirection_operators = [_][]const u8{
-    "<",  ">",  ">>", "<<",  "<<<", "<&", "<>",
-    ">|", ">&", "&>", "&>>",
 };
 
 const ShortStep = struct {
@@ -7057,7 +7125,7 @@ fn shortCommandSteps(scratch: std.mem.Allocator, command: []const u8, shown_text
 const unnamed_command = "command";
 
 fn unnamedCommandName(text: []const u8) []const u8 {
-    var words = std.mem.tokenizeAny(u8, text, command_lex.whitespace ++ ";&|(){}<>");
+    var words = std.mem.tokenizeAny(u8, text, command_lex.word_delimiters ++ "{}");
     while (words.next()) |word| {
         const roles = wordRoles(word);
         if (isEnvAssignment(word) or roles.leading_keyword or roles.wrapper) continue;
@@ -7250,6 +7318,8 @@ const ShortTextScan = struct {
     here_document: bool = false,
     joined_from: usize = 0,
     joined_until: usize = 0,
+    word_part_end: usize = 0,
+    line_start: usize = 0,
 
     const HereDoc = struct { delimiter: []const u8, strip_tabs: bool };
     const Error = std.mem.Allocator.Error;
@@ -7280,34 +7350,43 @@ const ShortTextScan = struct {
                 '$' => switch (self.dollarOpens()) {
                     .arithmetic => {
                         try self.arithmetic(keep);
+                        self.word_part_end = self.index;
                         continue;
                     },
                     .substitution => {
                         try self.substitution(keep);
+                        self.word_part_end = self.index;
                         continue;
                     },
                     .other => {},
                 },
                 '#' => if (self.atWordStart()) {
                     self.index = std.mem.findScalarPos(u8, command, self.index, '\n') orelse command.len;
+                    self.line_start = self.index;
                     continue;
                 },
-                '<', '>' => if (rest.len > 1 and rest[1] == '(') {
-                    self.index += 2;
+                '<', '>' => if (self.operatorEnd("<(") orelse self.operatorEnd(">(")) |end| {
+                    self.index = end;
                     _ = try self.skipToClose();
+                    self.word_part_end = self.index;
                     try self.emit(keep, "''");
                     continue;
-                } else if (std.mem.startsWith(u8, rest, "<<<")) {
+                } else if (self.operatorEnd("<<<")) |end| {
                     try self.emit(keep, "<<<");
-                    self.index += 3;
+                    self.index = end;
                     continue;
-                } else if (std.mem.startsWith(u8, rest, "<<")) {
-                    try self.hereDoc(keep);
+                } else if (self.operatorEnd("<<")) |end| {
+                    try self.hereDoc(keep, end);
                     continue;
                 },
-                '(' => if (self.opensArray() or self.qualifiesWord()) {
+                '(' => if (self.opensArray()) {
                     self.index += 1;
                     _ = try self.skipToClose();
+                    continue;
+                } else if (self.qualifiesWord()) {
+                    self.index += 1;
+                    try self.skipPattern();
+                    self.word_part_end = self.index;
                     continue;
                 } else if (closes) {
                     parens += 1;
@@ -7319,6 +7398,50 @@ const ShortTextScan = struct {
                 else => {},
             }
             try self.emit(keep, rest[0..1]);
+            self.index += 1;
+            if (byte == '\n' and self.here_docs.items.len > 0) self.skipHereDocBodies();
+        }
+    }
+
+    fn skipPattern(self: *ShortTextScan) Error!void {
+        const command = self.command;
+        var parens: usize = 0;
+        while (self.index < command.len) {
+            const byte = command[self.index];
+            switch (byte) {
+                '\'' => {
+                    try self.singleQuoted(false);
+                    continue;
+                },
+                '"' => {
+                    try self.doubleQuoted(false);
+                    continue;
+                },
+                '\\' => {
+                    try self.escape(false);
+                    continue;
+                },
+                '$' => switch (self.dollarOpens()) {
+                    .arithmetic => {
+                        try self.arithmetic(false);
+                        continue;
+                    },
+                    .substitution => {
+                        try self.substitution(false);
+                        continue;
+                    },
+                    .other => {},
+                },
+                '(' => parens += 1,
+                ')' => {
+                    if (parens == 0) {
+                        self.index += 1;
+                        return;
+                    }
+                    parens -= 1;
+                },
+                else => {},
+            }
             self.index += 1;
             if (byte == '\n' and self.here_docs.items.len > 0) self.skipHereDocBodies();
         }
@@ -7366,6 +7489,16 @@ const ShortTextScan = struct {
             }
         }
         return false;
+    }
+
+    fn operatorEnd(self: *const ShortTextScan, operator: []const u8) ?usize {
+        var at = self.index;
+        for (operator, 0..) |byte, position| {
+            if (position > 0) at = command_lex.skipLineContinuations(self.command, at);
+            if (at >= self.command.len or self.command[at] != byte) return null;
+            at += 1;
+        }
+        return at;
     }
 
     fn dollarOpens(self: *const ShortTextScan) enum { arithmetic, substitution, other } {
@@ -7437,38 +7570,116 @@ const ShortTextScan = struct {
     }
 
     fn arithmetic(self: *ShortTextScan, keep: bool) Error!void {
-        var piece_start = self.index;
-        var depth: usize = 0;
-        while (self.index < self.command.len) {
-            const byte = self.command[self.index];
-            if (byte == '\\' and self.index + 1 < self.command.len) {
-                if (self.command[self.index + 1] == '\n') {
-                    try self.emit(keep, self.command[piece_start..self.index]);
-                    piece_start = self.index + 2;
-                }
-                self.index += 2;
+        const command = self.command;
+        const Part = enum { arithmetic, command, subshell, pattern, double };
+        var parts: std.ArrayList(Part) = .empty;
+        self.index = arithmeticOpener(command, self.index) orelse self.index + 1;
+        try parts.appendSlice(self.scratch, &.{ .arithmetic, .arithmetic });
+        var word_start = false;
+        while (self.index < command.len and parts.items.len > 0) {
+            const byte = command[self.index];
+            if (byte == '\\') {
+                if (self.index + 1 < command.len and command[self.index + 1] != '\n') word_start = false;
+                self.index = @min(self.index + 2, command.len);
                 continue;
             }
+            if (byte == '$') {
+                if (arithmeticOpener(command, self.index)) |end| {
+                    try parts.appendSlice(self.scratch, &.{ .arithmetic, .arithmetic });
+                    self.index = end;
+                    word_start = false;
+                    continue;
+                }
+                const open = command_lex.skipLineContinuations(command, self.index + 1);
+                if (open < command.len and command[open] == '(') {
+                    try parts.append(self.scratch, .command);
+                    self.index = open + 1;
+                    word_start = true;
+                    continue;
+                }
+            }
             self.index += 1;
-            if (byte == '(') depth += 1;
-            if (byte == ')') {
-                depth -|= 1;
-                if (depth == 0) break;
+            const part = parts.items[parts.items.len - 1];
+            const closes = switch (part) {
+                .double => byte == '"',
+                .arithmetic, .command, .subshell, .pattern => byte == ')',
+            };
+            if (closes) {
+                _ = parts.pop();
+                word_start = part == .subshell;
+                continue;
+            }
+            switch (part) {
+                .double => {},
+                .arithmetic, .pattern => switch (byte) {
+                    '(' => try parts.append(self.scratch, part),
+                    '"' => try parts.append(self.scratch, .double),
+                    '\'' => self.index = if (std.mem.findScalarPos(u8, command, self.index, '\'')) |at| at + 1 else command.len,
+                    else => {},
+                },
+                .command, .subshell => {
+                    if (byte == '<' or byte == '>') {
+                        const open = command_lex.skipLineContinuations(command, self.index);
+                        if (open < command.len and command[open] == '(') {
+                            try parts.append(self.scratch, .command);
+                            self.index = open + 1;
+                            word_start = true;
+                            continue;
+                        }
+                    }
+                    switch (byte) {
+                        '#' => if (word_start) {
+                            self.index = std.mem.findScalarPos(u8, command, self.index, '\n') orelse command.len;
+                            self.line_start = self.index;
+                        },
+                        '(' => {
+                            const line = self.wordsSinceLineStart();
+                            const open = (self.index - 1) -| self.line_start;
+                            const pattern = !word_start and command_lex.opensPatternAfterWordAt(line, open);
+                            try parts.append(self.scratch, if (pattern) .pattern else .subshell);
+                        },
+                        '"' => try parts.append(self.scratch, .double),
+                        '\'' => self.index = if (std.mem.findScalarPos(u8, command, self.index, '\'')) |at| at + 1 else command.len,
+                        else => {},
+                    }
+                    word_start = std.mem.findScalar(u8, command_lex.word_delimiters, byte) != null;
+                },
             }
         }
-        try self.emit(keep, self.command[piece_start..self.index]);
+        try self.emit(keep, "$(())");
     }
 
-    fn hereDoc(self: *ShortTextScan, keep: bool) Error!void {
+    fn arithmeticOpener(command: []const u8, at: usize) ?usize {
+        if (at >= command.len or command[at] != '$') return null;
+        const first = command_lex.skipLineContinuations(command, at + 1);
+        if (first >= command.len or command[first] != '(') return null;
+        const second = command_lex.skipLineContinuations(command, first + 1);
+        if (second >= command.len or command[second] != '(') return null;
+        return second + 1;
+    }
+
+    fn hereDoc(self: *ShortTextScan, keep: bool, operator_end: usize) Error!void {
         const command = self.command;
-        var scan = self.index + "<<".len;
+        var scan = command_lex.skipLineContinuations(command, operator_end);
         const strip_tabs = scan < command.len and command[scan] == '-';
         if (strip_tabs) scan += 1;
-        while (scan < command.len and (command[scan] == ' ' or command[scan] == '\t')) scan += 1;
+        while (true) {
+            scan = command_lex.skipLineContinuations(command, scan);
+            if (scan >= command.len or (command[scan] != ' ' and command[scan] != '\t')) break;
+            scan += 1;
+        }
         var delimiter: std.ArrayList(u8) = .empty;
         var delimiter_quote: u8 = 0;
         while (scan < command.len and command[scan] != '\n') : (scan += 1) {
             const c = command[scan];
+            if (delimiter_quote == '"' and c == '\\' and scan + 1 < command.len) {
+                const next = command[scan + 1];
+                if (next == '\n' or std.mem.findScalar(u8, "\"\\$`", next) != null) {
+                    scan += 1;
+                    if (next != '\n') try delimiter.append(self.scratch, next);
+                    continue;
+                }
+            }
             if (delimiter_quote != 0) {
                 if (c == delimiter_quote) delimiter_quote = 0 else try delimiter.append(self.scratch, c);
                 continue;
@@ -7477,8 +7688,14 @@ const ShortTextScan = struct {
                 delimiter_quote = c;
                 continue;
             }
-            if (c == '\\') continue;
-            if (command_lex.is_whitespace(c) or std.mem.findScalar(u8, ";&|<>()", c) != null) break;
+            if (c == '\\') {
+                if (scan + 1 < command.len) {
+                    scan += 1;
+                    if (command[scan] != '\n') try delimiter.append(self.scratch, command[scan]);
+                }
+                continue;
+            }
+            if (std.mem.findScalar(u8, command_lex.word_delimiters, c) != null) break;
             try delimiter.append(self.scratch, c);
         }
         self.index = scan;
@@ -7487,6 +7704,7 @@ const ShortTextScan = struct {
         self.here_document = true;
         if (!self.folded) return self.here_docs.append(self.scratch, .{ .delimiter = delimiter.items, .strip_tabs = strip_tabs });
         self.index = foldedBodyEnd(command, scan, delimiter.items);
+        self.line_start = self.index;
         try self.emit(keep, "\n");
     }
 
@@ -7505,27 +7723,35 @@ const ShortTextScan = struct {
         }
         self.here_docs.clearRetainingCapacity();
         if (self.index < command.len) self.index += 1;
+        self.line_start = self.index;
     }
 
     fn atWordStart(self: *const ShortTextScan) bool {
-        const at = if (self.index == self.joined_until) self.joined_from else self.index;
-        return at == 0 or std.mem.findScalar(u8, " \t\n;&|()<>", self.command[at - 1]) != null;
+        const at = self.joinedAt();
+        if (at == 0) return true;
+        if (at == self.word_part_end) return false;
+        if (at <= self.line_start) return true;
+        return command_lex.delimitsWordAt(self.wordsSinceLineStart(), at - 1 - self.line_start);
+    }
+
+    fn joinedAt(self: *const ShortTextScan) usize {
+        return if (self.index == self.joined_until) self.joined_from else self.index;
     }
 
     fn qualifiesWord(self: *const ShortTextScan) bool {
-        const next = self.index + 1;
-        if (self.index == 0 or next >= self.command.len or self.command[next] == ')') return false;
-        return std.mem.findScalar(u8, " \t\n;&|()<>", self.command[self.index - 1]) == null;
+        const at = self.joinedAt();
+        if (at > 0 and at == self.word_part_end) {
+            return command_lex.opensPatternAfterWordAt(self.wordsSinceLineStart(), self.index -| self.line_start);
+        }
+        return command_lex.qualifiesWordAt(self.wordsSinceLineStart(), at -| self.line_start, self.index + 1 -| self.line_start);
     }
 
     fn opensArray(self: *const ShortTextScan) bool {
-        const before = self.command[0..self.index];
-        if (!std.mem.endsWith(u8, before, "=")) return false;
-        var start = before.len - 1;
-        if (start > 0 and before[start - 1] == '+') start -= 1;
-        const name_end = start;
-        while (start > 0 and (std.ascii.isAlphanumeric(before[start - 1]) or before[start - 1] == '_')) start -= 1;
-        return start < name_end and (start == 0 or std.mem.findScalar(u8, " \t\n;&|(", before[start - 1]) != null);
+        return command_lex.opensArrayAt(self.wordsSinceLineStart(), self.joinedAt() -| self.line_start);
+    }
+
+    fn wordsSinceLineStart(self: *const ShortTextScan) []const u8 {
+        return self.command[@min(self.line_start, self.command.len)..];
     }
 };
 
@@ -9226,6 +9452,34 @@ test "expanded tool group keeps diff count accents" {
     const expanded = projection.entry_actions.items[0].override.bytes;
 
     try std.testing.expectEqualStrings("● Wrote note.txt [G]+143\x1b[0m", expanded);
+}
+
+test "clipSummary closes only a link that its cut leaves open" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{
+            .text = "\x1b]8;;file:///x\x07name\x1b]8;;\x07 and more text here",
+            .want = "\x1b]8;;file:///x\x07name\x1b]8;;\x07 an\u{2026}\x1b[0m",
+        },
+        .{
+            .text = "\x1b]8;id=1;file:///x\x1b\\name\x1b]8;id=1;\x1b\\ and more text here",
+            .want = "\x1b]8;id=1;file:///x\x1b\\name\x1b]8;id=1;\x1b\\ an\u{2026}\x1b[0m",
+        },
+        .{
+            .text = "\x1b]8;;file:///x\x1b\\name\x1b]8;;\x1b\\ \x1b]8;bad\x1b\\and more text",
+            .want = "\x1b]8;;file:///x\x1b\\name\x1b]8;;\x1b\\ \x1b]8;bad\x1b\\an\u{2026}\x1b[0m",
+        },
+        .{
+            .text = "\x1b]8;;file:///x\x1b\\namenamename\x1b]8;;\x1b\\",
+            .want = "\x1b]8;;file:///x\x1b\\namenam\x1b]8;;\x1b\\\u{2026}\x1b[0m",
+        },
+    };
+    for (cases) |case| {
+        const clipped = try clipSummary(alloc, case.text, 8);
+        defer alloc.free(clipped);
+        try std.testing.expectEqualStrings(case.want, clipped);
+    }
 }
 
 test "clipSummary clips styled text by visible width and closes open SGR" {
@@ -11598,7 +11852,7 @@ test "commands one after the other share a row, and reads show the file by name"
     var narrow = try build(alloc, entries[0..1], details[0..1], 16);
     defer narrow.deinit(alloc);
     const clipped = narrow.entry_actions.items[0].override.bytes;
-    try std.testing.expect(!endsInsideLink(clipped));
+    try std.testing.expect(!transcript_blocks.linkOpenAfter(clipped));
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(std.mem.trimEnd(u8, clipped, "\n")) <= 16);
 
     const relative = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Read desktop/src/window.ts\n", .class = .tool_status } }};
@@ -13420,6 +13674,197 @@ test "repeated bare subagent waits share one row of their own" {
     try std.testing.expectEqualStrings("● Waited for tester", waits.entry_actions.items[0].override.bytes);
 }
 
+fn agentColorThemeForTest() shared_theme.Theme {
+    var theme = shared_theme.fx_dark;
+    theme.agent_1_style = "\x1b[38;2;255;0;0m";
+    theme.agent_2_style = "\x1b[1;38;2;0;255;0m";
+    theme.agent_3_style = "\x1b[38;2;0;0;255;48;2;9;9;9m";
+    return theme;
+}
+
+fn withoutSgrForTest(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var index: usize = 0;
+    while (index < text.len) {
+        if (std.mem.startsWith(u8, text[index..], "\x1b[")) {
+            if (std.mem.findScalarPos(u8, text, index, 'm')) |end| {
+                index = end + 1;
+                continue;
+            }
+        }
+        try out.append(alloc, text[index]);
+        index += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+const AgentColorFixture = struct {
+    entries: [7]TranscriptEntry,
+    details: [7]ToolDetailRecord,
+
+    fn init() AgentColorFixture {
+        const statuses = [_][]const u8{
+            "● sent to reviewer · review the change\n",
+            "● sent to tester · run the tests\n",
+            "● waited for reviewer, tester\n",
+            "● checked reviewer, tester\n",
+            "● waited for subagents\n",
+            "● tester failed · the token expired\n",
+            "● reviewer busy; message not sent · again\n",
+        };
+        const args = [_][]const u8{
+            "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"review the change\"}",
+            "{\"action\":\"message\",\"agent\":\"tester\",\"message\":\"run the tests\"}",
+            "{\"action\":\"wait\"}",
+            "{\"action\":\"status\"}",
+            "{\"action\":\"wait\"}",
+            "{}",
+            "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"again\"}",
+        };
+        var fixture: AgentColorFixture = undefined;
+        for (&fixture.entries, &fixture.details, statuses, args, 0..) |*entry, *detail, status, arguments_json, index| {
+            entry.* = .{ .raw_bytes = .{ .id = @intCast(index + 1), .bytes = status, .class = .tool_status } };
+            detail.* = .{
+                .entry_id = @intCast(index + 1),
+                .tool_name = @constCast("subagent"),
+                .activity_kind = .subagent,
+                .arguments_json = @constCast(arguments_json),
+                .outcome = if (index >= 5) .failed else .completed,
+            };
+        }
+        return fixture;
+    }
+};
+
+test "subagent rows name each agent in its theme color and give the row its style back after it" {
+    const alloc = std.testing.allocator;
+    const style: SummaryStyle = .{ .text_style = "\x1b[2m", .reset_style = "\x1b[0m", .failure_style = "\x1b[31m" };
+    const fixture = AgentColorFixture.init();
+    var builtin = try buildStyled(alloc, &fixture.entries, &fixture.details, 120, style, .{});
+    defer builtin.deinit(alloc);
+
+    const theme = agentColorThemeForTest();
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+    var colored = try buildStyled(alloc, &fixture.entries, &fixture.details, 120, style, .{});
+    defer colored.deinit(alloc);
+    const bytes = colored.entry_actions.items[0].override.bytes;
+    errdefer std.debug.print("group:\n{s}\n", .{bytes});
+
+    const reviewer = shared_theme.agentStyle(theme, "reviewer");
+    const tester = shared_theme.agentStyle(theme, "tester");
+    try std.testing.expect(reviewer.len > 0 and tester.len > 0);
+    const name = struct {
+        fn of(scratch: std.mem.Allocator, open: []const u8, agent: []const u8, restyle: []const u8) ![]const u8 {
+            return std.mem.concat(scratch, u8, &.{ open, agent, shared_theme.closingFor(open), restyle });
+        }
+    }.of;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const expected = [_][]const u8{
+        try std.mem.concat(arena, u8, &.{ "Messaged ", try name(arena, tester, "tester", style.text_style) }),
+        try std.mem.concat(arena, u8, &.{ "Checked ", try name(arena, reviewer, "reviewer", style.text_style), ", ", try name(arena, tester, "tester", style.text_style) }),
+        try std.mem.concat(arena, u8, &.{ "\x1b[31m", try name(arena, tester, "tester", style.failure_style), " failed" }),
+        try std.mem.concat(arena, u8, &.{ "\x1b[31mCouldn't message ", try name(arena, reviewer, "reviewer", style.failure_style), " (busy)" }),
+    };
+    for (expected) |want| {
+        std.testing.expect(std.mem.find(u8, bytes, want) != null) catch |err| {
+            std.debug.print("missing: {f}\n", .{std.zig.fmtString(want)});
+            return err;
+        };
+    }
+    try std.testing.expect(std.mem.find(u8, bytes, "Waited for subagents") != null);
+
+    const plain = try withoutSgrForTest(alloc, bytes);
+    defer alloc.free(plain);
+    const builtin_plain = try withoutSgrForTest(alloc, builtin.entry_actions.items[0].override.bytes);
+    defer alloc.free(builtin_plain);
+    try std.testing.expectEqualStrings(builtin_plain, plain);
+}
+
+test "a narrow subagent row clips a colored name without changing its width or leaving the color on" {
+    const alloc = std.testing.allocator;
+    const style: SummaryStyle = .{ .text_style = "\x1b[2m", .reset_style = "\x1b[0m", .failure_style = "\x1b[31m" };
+    const fixture = AgentColorFixture.init();
+    for ([_]u16{ 12, 18, 24, 40 }) |cols| {
+        var builtin = try buildStyled(alloc, &fixture.entries, &fixture.details, cols, style, .{});
+        defer builtin.deinit(alloc);
+        shared_theme.activate(agentColorThemeForTest());
+        const colored = buildStyled(alloc, &fixture.entries, &fixture.details, cols, style, .{});
+        shared_theme.activate(shared_theme.fx_dark);
+        var projection = try colored;
+        defer projection.deinit(alloc);
+        var builtin_lines = std.mem.splitScalar(u8, builtin.entry_actions.items[0].override.bytes, '\n');
+        var lines = std.mem.splitScalar(u8, projection.entry_actions.items[0].override.bytes, '\n');
+        while (lines.next()) |line| {
+            const builtin_line = builtin_lines.next().?;
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+            try std.testing.expectEqual(display_width.visibleWidthIgnoringAnsi(builtin_line), display_width.visibleWidthIgnoringAnsi(line));
+            if (std.mem.find(u8, line, "\x1b[") != null) try std.testing.expect(std.mem.endsWith(u8, line, "\x1b[0m"));
+        }
+        try std.testing.expect(builtin_lines.next() == null);
+    }
+}
+
+test "a builtin theme leaves subagent rows byte for byte as they were" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("", shared_theme.agentStyle(shared_theme.current(), "reviewer"));
+    const fixture = AgentColorFixture.init();
+    for (fixture.entries, fixture.details) |entry, record| {
+        const phrase = std.mem.trim(u8, entry.raw_bytes.bytes[4..], "\n");
+        const parts = (try subagentRowPhraseParts(arena, phrase, &record, false)).?;
+        try std.testing.expectEqualStrings(try parts.plain(arena), try parts.styled(arena, "\x1b[2m"));
+        try std.testing.expectEqualStrings((try subagentRowPhrase(arena, phrase, &record, false)).?, try parts.styled(arena, "\x1b[2m"));
+    }
+}
+
+test "subagent row parts find the agent names wherever the row puts them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { phrase: []const u8, args: ?[]const u8, names: []const u8 };
+    const message = "{\"action\":\"message\",\"agent\":\"pr-lister\",\"message\":\"List open PRs\"}";
+    const cases = [_]Case{
+        .{ .phrase = "sent to pr-lister · List open PRs", .args = message, .names = "pr-lister" },
+        .{ .phrase = "pr-lister working · List open PRs", .args = message, .names = "pr-lister" },
+        .{ .phrase = "pr-lister still running", .args = message, .names = "pr-lister" },
+        .{ .phrase = "pr-lister feedback not applied", .args = message, .names = "pr-lister" },
+        .{ .phrase = "Denied pr-lister", .args = message, .names = "pr-lister" },
+        .{ .phrase = "waiting for pr-lister, tester", .args = "{\"action\":\"wait\"}", .names = "pr-lister, tester" },
+        .{ .phrase = "waited for subagents", .args = "{\"action\":\"wait\",\"agent\":\"tester\"}", .names = "" },
+        .{ .phrase = "checked subagents", .args = "{\"action\":\"status\"}", .names = "" },
+        .{ .phrase = "closed subagents", .args = "{\"action\":\"close\",\"agent\":\"subagents\"}", .names = "subagents" },
+        .{ .phrase = "couldn't wait for pr-lister", .args = "{\"action\":\"wait\"}", .names = "pr-lister" },
+        .{ .phrase = "couldn't stop pr-lister", .args = "{\"action\":\"stop\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "stopping pr-lister", .args = "{\"action\":\"stop\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "pr-lister completed · done", .args = "{}", .names = "pr-lister" },
+        .{ .phrase = "pr-lister failed · the token expired", .args = "{}", .names = "pr-lister" },
+        .{ .phrase = "from pr-lister · need the repo name", .args = "{}", .names = "pr-lister" },
+        .{ .phrase = "report from a subagent · done", .args = null, .names = "a subagent" },
+    };
+    for (cases) |case| {
+        const record: ToolDetailRecord = .{
+            .entry_id = 1,
+            .tool_name = @constCast("subagent"),
+            .activity_kind = .subagent,
+            .arguments_json = if (case.args) |args| @constCast(args) else null,
+        };
+        const parts = (try subagentRowPhraseParts(arena, case.phrase, &record, false)).?;
+        std.testing.expectEqualStrings(case.names, parts.names) catch |err| {
+            std.debug.print("phrase: {s}\n", .{case.phrase});
+            return err;
+        };
+    }
+    const theme = agentColorThemeForTest();
+    try std.testing.expectEqualStrings("", agentNameStyle(theme, "buil..."));
+    try std.testing.expectEqualStrings("", agentNameStyle(theme, "a subagent"));
+    try std.testing.expect(agentNameStyle(theme, "builder").len > 0);
+}
+
 test "saved arguments that are not usable leave rows unmerged" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{
@@ -14381,12 +14826,396 @@ test "a backslash that ends a comment or a here-document line joins no lines in 
     try std.testing.expectEqualStrings("cat", (try shortCommand(a, "cat <<'EOF\\'\nhi\nEOF\\\n# comment; ls -la")).?);
 }
 
-test "an escaped backslash before a newline in arithmetic stays in the short command" {
+test "an escaped backslash before a newline in arithmetic is no line continuation" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo $(( $(printf \"\\\\\n\" | wc -c) ))\nls -la")).?);
     try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo $((1 <<\\\n 2))\nls -la")).?);
+}
+
+test "arithmetic in double quotes keeps the quotes around it in the short command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo \"$(( $(printf \"\\\\\n\" | wc -c) ))\"\nls -la")).?);
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo \"$(( $(printf \"; rm x\") ))\"\nls -la")).?);
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo \"$(( 2 \\) ))\"\nls -la")).?);
+}
+
+test "a line continuation between the bytes of an operator changes no short command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { joined: []const u8, split: []const u8 };
+    for ([_]Case{
+        .{ .joined = "cat <(ls a) b\nwc -l b", .split = "cat <\\\n(ls a) b\nwc -l b" },
+        .{ .joined = "tee >(wc -l) < a\nls -la", .split = "tee >\\\n\\\n(wc -l) < a\nls -la" },
+        .{ .joined = "grep x <<< \"it's\" && wc -l y", .split = "grep x <\\\n<\\\n< \"it's\" && wc -l y" },
+        .{ .joined = "cat <<'EOF'\nThe model's notes\nEOF\nwc -l notes.md", .split = "cat <\\\n<'EOF'\nThe model's notes\nEOF\nwc -l notes.md" },
+        .{ .joined = "cat <<-EOF\n\tThe model's notes\n\tEOF\nwc -l notes.md", .split = "cat <<\\\n-EOF\n\tThe model's notes\n\tEOF\nwc -l notes.md" },
+        .{ .joined = "cat << EOF\nThe model's notes\nEOF\nwc -l notes.md", .split = "cat << \\\nEOF\nThe model's notes\nEOF\nwc -l notes.md" },
+        .{ .joined = "cat <<EOF\nThe model's notes\nEOF\nwc -l notes.md", .split = "cat <<E\\\nOF\nThe model's notes\nEOF\nwc -l notes.md" },
+        .{ .joined = "files=(a b); ls -la; wc -l y", .split = "files=\\\n(a b); ls -la; wc -l y" },
+        .{ .joined = "files=(a # it's\n b); ls -la; wc -l y", .split = "files\\\n=(a # it's\n b); ls -la; wc -l y" },
+        .{ .joined = "files+=(a # it's\n b); ls -la; wc -l y", .split = "files+\\\n=(a # it's\n b); ls -la; wc -l y" },
+        .{ .joined = "files+=(a # it's\n b); ls -la; wc -l y", .split = "files\\\n+=(a # it's\n b); ls -la; wc -l y" },
+        .{ .joined = "files=(a # it's\n b); ls -la; wc -l y", .split = "fi\\\nles=(a # it's\n b); ls -la; wc -l y" },
+        .{ .joined = "ls *(N)\nwc -l y", .split = "ls *\\\n(N)\nwc -l y" },
+        .{ .joined = "ls *(N)\nwc -l y", .split = "ls *(\\\nN)\nwc -l y" },
+    }) |case| {
+        const joined = (try shortCommand(a, case.joined)) orelse "(own text)";
+        const split = (try shortCommand(a, case.split)) orelse "(own text)";
+        std.testing.expectEqualStrings(joined, split) catch |err| {
+            std.debug.print("split: {s}\n", .{case.split});
+            return err;
+        };
+    }
+    try std.testing.expectEqualStrings("cat, wc", (try shortCommand(a, "cat <\\\n<'EOF'\nThe model's notes\nEOF\nwc -l notes.md")).?);
+    try std.testing.expectEqualStrings("grep, wc", (try shortCommand(a, "grep x <\\\n<\\\n< \"it's\" && wc -l y")).?);
+    try std.testing.expectEqualStrings("ls, wc", (try shortCommand(a, "files+\\\n=(a # it's\n b); ls -la; wc -l y")).?);
+    try std.testing.expectEqualStrings("ls, wc", (try shortCommand(a, "# a\\\n(ls)\nwc -l y")).?);
+    try std.testing.expectEqualStrings("echo, ls, wc", (try shortCommand(a, "echo a\\\\\n(ls)\nwc -l y")).?);
+}
+
+test "a double-quoted here-document delimiter reads its escapes and line continuations as the shell does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "cat <<\"E\\\nOF\"\nThe model's notes\nEOF\nwc -l notes.md",
+        "cat <<\"E\\\"F\"\nThe model's notes\nE\"F\nwc -l notes.md",
+        "cat <<\"E\\\\F\"\nThe model's notes\nE\\F\nwc -l notes.md",
+        "cat <<\"E\\xF\"\nThe model's notes\nE\\xF\nwc -l notes.md",
+        "cat <<\"E\\$F\"\nThe model's notes\nE$F\nwc -l notes.md",
+        "cat <<\"E\\`F\"\nThe model's notes\nE`F\nwc -l notes.md",
+    }) |command| {
+        std.testing.expectEqualStrings("cat, wc", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a quoted parenthesis in arithmetic opens or closes nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo \"$(( $(printf \")))\" | wc -c) ))\"\nls -la",
+        "echo $(( $(printf \"(\" | wc -c) ))\nls -la",
+        "echo $(( $(printf ')' | wc -c) ))\nls -la",
+        "echo $(( $(printf '\\' | wc -c) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a comment in a $( ) inside arithmetic runs to its newline, and its quotes open nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo $(( 1 + $(echo 2 # don't\n) ))\nls -la",
+        "echo $(( 1 + $( # don't\necho 2\n) ))\nls -la",
+        "echo $(( 16#ff + 1 ))\nls -la",
+        "echo $(( 1 + $(echo 2#1) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # right after a part that closes in a word is part of the word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo $(( 1 + $(printf %s $(echo 1)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s \"$(echo 1)\"#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s $(( 1 + $(echo 2) ))#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s 'a'#2 | wc -c) ))\nls -la",
+        "echo $(( $( (echo 2)# don't\n) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # right after a process substitution in arithmetic is part of the word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo $(( 1 + $(printf %s <(echo 1)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s >(cat >/dev/null)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s <(echo 1)\\\n#2 | wc -c) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # right after a glob qualifier or pattern is part of the word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo test(N)#2; ls -la",
+        "echo @(a|b)#2; ls -la",
+        "echo $(( 1 + $(printf %s test(N)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s @(a|b)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s @(a|@(b|c))#2 | wc -c) ))\nls -la",
+        "shopt -s extglob\necho @(a|b)#2; ls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo $(( $(f() { echo 2; }; f) ))\nls -la")).?);
+}
+
+test "an array's or a function's ( opens no pattern, so its words keep the comment rule" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo $(( $(a=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a+=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a=( 1 # ) don't\n 2 ); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a=\\\n(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a+\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a\\\n+=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a=(1 2)# don't\necho ${#a[@]}) ))\nls -la",
+        "echo $(( $(f( )# don't\n{ echo 2; }; f) ))\nls -la",
+        "echo $(f( )# don't\n{ echo 2; }; f)\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "an array after a here-string's - keeps its comment rule, so the step after it shows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo $(( $(<<<- a=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "<<<- a=(1 # don't\n); echo hi; ls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a redirection's target name=( ) is a pattern, also after a blank, so a # after its ) starts no comment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo hi > a=(x)#2; ls -la",
+        "echo hi >| a=(x)#2; ls -la",
+        "echo $(( $(echo hi > a=(x)#2; echo 1) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a name after a quoted blank or with a digit first opens no array, so its ( is a glob qualifier" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo x\\ a=(#qN); ls -la",
+        "echo 1a=(#qN); ls -la",
+        "echo x\\;a=(#qN); ls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a \\ at the end of a comment or a here-document line joins no array's name or (" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { command: []const u8, steps: []const u8 };
+    for ([_]Case{
+        .{ .command = "# a=\\\n(echo subshell_ok)\nls -la", .steps = "echo, ls" },
+        .{ .command = "cat <<'a=\\'\nhi\na=\\\n(echo subshell_ok)\nls -la", .steps = "cat, echo, ls" },
+        .{ .command = "#\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la", .steps = "echo, ls" },
+        .{ .command = "# path/to/dir\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la", .steps = "echo, ls" },
+        .{ .command = "echo $(( $(\n#\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la", .steps = "echo, ls" },
+        .{ .command = "cat <<'x-y\\'\nhi\nx-y\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la", .steps = "cat, echo, ls" },
+        .{ .command = "# c\na\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la", .steps = "echo, ls" },
+    }) |case| {
+        std.testing.expectEqualStrings(case.steps, (try shortCommand(a, case.command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{case.command});
+            return err;
+        };
+    }
+}
+
+test "a comment's last \\ joins no line, and a ksh pattern of blanks or of nothing is a pattern" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo $(( $( # x\\\n(echo 1 # don't\n) ) ))\nls -la",
+        "echo $(( $( # x\\\n\\\n(echo 1 # don't\n) ) ))\nls -la",
+        "shopt -s extglob\necho @( )#2; ls -la",
+        "shopt -s extglob\necho *( )#2; ls -la",
+        "shopt -s extglob\necho +( )#2; ls -la",
+        "shopt -s extglob\necho !( )#2; ls -la",
+        "shopt -s extglob\necho ?( )#2; ls -la",
+        "shopt -s extglob\necho @(\t)#2; ls -la",
+        "shopt -s extglob\necho @()#2; ls -la",
+        "shopt -s extglob\necho ${x#@( )#2}; ls -la",
+        "shopt -s extglob\necho $(( $(printf %s @( )#2 | wc -c) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a \\ before a ksh pattern's operator makes its ( a function's (), so the # after its ) starts a comment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo $(f\\@()# don't\n{ echo 2; }; f@)\nls -la",
+        "echo $(f\\@( )# don't\n{ echo 2; }; f@)\nls -la",
+        "echo $(f\\*\\\n( )# don't\n{ echo 2; }; f\\*)\nls -la",
+        "echo $(( $(f\\@( )# don't\n{ echo 2; }; f@) ))\nls -la",
+        "echo $(f\\?()# don't\n{ echo 2; }; f\\?)\nls -la",
+        "echo $(f\\+( )# don't\n{ echo 2; }; f+)\nls -la",
+        "echo $(f\\!()# don't\n{ echo 2; }; f!)\nls -la",
+        "shopt -s extglob\necho f\\\\@( )#2; ls -la",
+        "shopt -s extglob\necho f\\\\?( )#2 f\\\\+()#2 f\\\\!( )#2; ls -la",
+        "shopt -s extglob\necho $(( $(printf %s f\\\\@( )#2 | wc -c) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # in a glob qualifier or pattern starts no comment outside arithmetic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "shopt -s extglob\necho @(#a|b)#2; ls -la",
+        "shopt -s extglob\necho @(a|#b)#2; ls -la",
+        "shopt -s extglob\necho +(#a)x; ls -la",
+        "echo test(#qN); ls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a blank or an operator that a \\ quotes is part of the word before a # or a (" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo x\\ #notacomment; ls -la",
+        "echo x\\;#notacomment; ls -la",
+        "echo x\\ (#qN); ls -la",
+        "echo x\\;(#qN); ls -la",
+        "echo $(( $(printf %s x\\ (#qN) | wc -c) ))\nls -la",
+        "echo $(( $(printf %s x\\;(#qN) | wc -c) ))\nls -la",
+        "echo x\\\\ # don't\nls -la",
+        "echo a # x\\\n# don't\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a glob qualifier after a $( ) or another qualifier hides no step after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo $(echo /tmp)(N)#2; ls -la",
+        "echo /tmp(N)(.)#2; ls -la",
+        "echo $(( $(printf %s /tmp(N)(.)#2 | wc -c) ))\nls -la",
+        "echo $(( $(printf %s $(echo /tmp)(N)#2 | wc -c) ))\nls -la",
+        "echo $(( $(printf %s /tmp\\ (N)#2 | wc -c) ))\nls -la",
+        "(echo # don't\n)\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # right after a part that closes in a word is part of the word outside arithmetic too" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo $(echo 1)#2; ls -la",
+        "echo $(( 1 + 1 ))#2; ls -la",
+        "echo $(printf %s $(echo 1)#2 | wc -c)\nls -la",
+        "echo <(echo 1)#2; ls -la",
+        "echo >(cat >/dev/null)#2; ls -la",
+        "echo $(echo 1)\\\n#2; ls -la",
+        "echo $(echo 1) #2; rm -rf x\nls -la",
+        "echo <(echo 1) #2; rm -rf x\nls -la",
+        "(echo 2)#2; rm -rf x\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "quotes of a $( ) in double quotes inside arithmetic are their own" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo \"$(( $(echo \"$(printf \")))\" | wc -c)\") ))\"\nls -la",
+        "echo $(( $(echo \"$(printf \")\")\" | wc -c) ))\nls -la",
+        "echo $(( $(echo \"$(( 1 + $(printf \")\" | wc -c) ))\") ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
 }
 
 test "a here-document closes only on a line that is its delimiter, carriage return and all" {

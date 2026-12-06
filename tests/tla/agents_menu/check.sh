@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")/spec"
+CDPATH='' cd -- "$(dirname -- "$0")/spec"
 . ../../lib/tlc.sh
 tlc_verdicts "$@" <<'VERDICTS'
 MCAgentsMenu agents-menu -
