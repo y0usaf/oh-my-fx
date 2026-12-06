@@ -4,7 +4,6 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const contracts = @import("contracts.zig");
 const command_environment = @import("../execution/command_environment.zig");
-const io_mod = @import("../shared/io.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const child_env = @import("../child_env/child_env.zig");
 
