@@ -14,6 +14,7 @@ pub const ArmInput = struct {
     provider: agent_stream_provider.Provider,
     model: []const u8,
     session_id: ?[]const u8,
+    agent_trace: agent_stream_provider.AgentTrace,
     body: []const u8,
     api_key: []const u8,
     credential_source: ?types.CredentialSource,
@@ -26,6 +27,8 @@ const Snapshot = struct {
     provider: agent_stream_provider.Provider,
     model: []u8,
     session_id: ?[]u8,
+    trace_kind: agent_stream_provider.AgentTrace.Kind,
+    parent_session_id: ?[]u8,
     ping_body: []u8,
     api_key: []u8,
     credential_source: ?types.CredentialSource,
@@ -39,6 +42,8 @@ const Snapshot = struct {
         errdefer alloc.free(model);
         const session_id = if (input.session_id) |value| try alloc.dupe(u8, value) else null;
         errdefer if (session_id) |value| alloc.free(value);
+        const parent_session_id = if (input.agent_trace.parent_session_id) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (parent_session_id) |value| alloc.free(value);
         const api_key = try alloc.dupe(u8, input.api_key);
         errdefer {
             std.crypto.secureZero(u8, api_key);
@@ -53,6 +58,8 @@ const Snapshot = struct {
             .provider = input.provider,
             .model = model,
             .session_id = session_id,
+            .trace_kind = input.agent_trace.kind,
+            .parent_session_id = parent_session_id,
             .ping_body = ping_body,
             .api_key = api_key,
             .credential_source = input.credential_source,
@@ -65,6 +72,7 @@ const Snapshot = struct {
     fn destroy(self: *Snapshot, alloc: Allocator) void {
         alloc.free(self.model);
         if (self.session_id) |value| alloc.free(value);
+        if (self.parent_session_id) |value| alloc.free(value);
         alloc.free(self.ping_body);
         std.crypto.secureZero(u8, self.api_key);
         alloc.free(self.api_key);
@@ -291,6 +299,7 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
             .tenant_context = snapshot.gateway_team,
         } },
         .session_id = snapshot.session_id,
+        .agent_trace = .{ .kind = snapshot.trace_kind, .parent_session_id = snapshot.parent_session_id },
         .model = snapshot.model,
         .retry_count = 1,
         .messages = &.{},
@@ -484,6 +493,8 @@ const FakeProvider = struct {
     bodies: std.ArrayList([]u8) = .empty,
     models: std.ArrayList([]u8) = .empty,
     session_ids: std.ArrayList(?[]u8) = .empty,
+    trace_kind: ?agent_stream_provider.AgentTrace.Kind = null,
+    parent_session_id: ?[]u8 = null,
     max_output_tokens: ?u32 = null,
     retry_count: usize = 0,
     deadline_left_ms: ?i64 = null,
@@ -505,6 +516,10 @@ const FakeProvider = struct {
             try self.bodies.append(testing.allocator, try testing.allocator.dupe(u8, request.prepared_request_body.?));
             try self.models.append(testing.allocator, try testing.allocator.dupe(u8, request.model));
             try self.session_ids.append(testing.allocator, if (request.session_id) |id| try testing.allocator.dupe(u8, id) else null);
+            const trace = request.agent_trace.?;
+            self.trace_kind = trace.kind;
+            if (self.parent_session_id) |old| testing.allocator.free(old);
+            self.parent_session_id = if (trace.parent_session_id) |id| try testing.allocator.dupe(u8, id) else null;
             self.max_output_tokens = request.max_output_tokens;
             self.retry_count = request.retry_count;
             if (request.deadline) |deadline| {
@@ -536,6 +551,7 @@ const FakeProvider = struct {
         self.models.deinit(testing.allocator);
         for (self.session_ids.items) |id| if (id) |value| testing.allocator.free(value);
         self.session_ids.deinit(testing.allocator);
+        if (self.parent_session_id) |id| testing.allocator.free(id);
     }
 };
 
@@ -544,12 +560,17 @@ const test_body =
 ;
 
 fn armedForTest(fake: *FakeProvider) !*Warmer {
+    return armedForTestAs(fake, "s1", .{ .kind = .main });
+}
+
+fn armedForTestAs(fake: *FakeProvider, session_id: []const u8, agent_trace: agent_stream_provider.AgentTrace) !*Warmer {
     const warmer = try Warmer.create();
     warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
     warmer.arm(.{
         .provider = fake.provider(),
         .model = "anthropic/claude-opus-5.5",
-        .session_id = "s1",
+        .session_id = session_id,
+        .agent_trace = agent_trace,
         .body = test_body,
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,
@@ -609,6 +630,18 @@ test "a due ping resends the exact request with a one-token reply and keeps its 
     try testing.expectEqual(@as(?*Snapshot, null), warmer.armed);
 }
 
+test "a ping names the agent whose request it keeps warm" {
+    var fake: FakeProvider = .{};
+    defer fake.deinit();
+    var parent_buf = "main_1".*;
+    const warmer = try armedForTestAs(&fake, "child_1", .{ .kind = .subagent, .parent_session_id = &parent_buf });
+    defer warmer.destroy();
+    parent_buf = "xxxxxx".*;
+    try waitFor(pinged, &fake);
+    try testing.expectEqualStrings("child_1", fake.session_ids.items[0].?);
+    try testing.expectEqual(agent_stream_provider.AgentTrace.Kind.subagent, fake.trace_kind.?);
+    try testing.expectEqualStrings("main_1", fake.parent_session_id.?);
+}
 test "a failed ping stops warming until the next arm" {
     var fake: FakeProvider = .{ .fail = true };
     defer fake.deinit();
@@ -656,6 +689,7 @@ test "closing while waiting for the next ping does not wait for it" {
         .provider = fake.provider(),
         .model = "anthropic/claude-opus-5.5",
         .session_id = null,
+        .agent_trace = .{ .kind = .main },
         .body = test_body,
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,
@@ -680,6 +714,7 @@ test "a request whose body is not a JSON object is not armed" {
         .provider = fake.provider(),
         .model = "anthropic/claude-opus-5.5",
         .session_id = null,
+        .agent_trace = .{ .kind = .main },
         .body = "[{\"maxOutputTokens\":10}]",
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,

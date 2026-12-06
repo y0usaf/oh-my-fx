@@ -422,6 +422,66 @@ test.skipIf(!tmuxAvailable())("closing a subagent while its steered tty command 
     expect(session.paneStatus().status).toBe(0); expect(readFileSync(stderr, "utf8")).toBe("");
   } finally { if (commandPid > 0 && isProcessAlive(commandPid)) process.kill(commandPid, "SIGKILL"); }
 }, 60000);
+
+for (const end of ["closed, then main's next turn", "quit after its run"] as const) test.skipIf(!tmuxAvailable())(
+  `a subagent with main's provider order leaves main's list intact, ${end}`, async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-child-provider-order-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  const trace = join(root, "trace.log"), stderr = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
+  const order = ["openai", "anthropic"];
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ provider_order: order }));
+  const answers: Record<string, string> = { "child-order-start": "CHILD_TASK_SENT", "child-order-close": "CHILD_CLOSED" };
+  const orders: Array<{ who: string; order: unknown }> = [];
+  const routeErrors: string[] = [];
+  let childCalls = 0, afterCloseSeen = false;
+  const host = startDynamicFakeGateway(raw => {
+    try {
+      const request = JSON.parse(raw), child = !raw.includes("Start the child task.");
+      orders.push({ who: child ? "child" : "main", order: request.providerOptions?.gateway?.order ?? null });
+      if (child) { childCalls++; return fakeGatewayFinalText("CHILD_DONE"); }
+      const last = request.prompt.at(-1);
+      const result = last?.role === "tool" ? (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result") : null;
+      if (result && answers[result.toolCallId]) return fakeGatewayFinalText(answers[result.toolCallId]!);
+      const latest = contentText(request.prompt.findLast((m: any) => m.role === "user")?.content);
+      if (latest.includes("After the close.")) { afterCloseSeen = true; return fakeGatewayFinalText("AFTER_CLOSE_REPLY"); }
+      if (latest.includes("Close the child.")) return fakeGatewayToolCall("child-order-close", "subagent",
+        { request: { action: "close", agent: "reviewer" } });
+      if (latest.includes("Start the child task.")) return fakeGatewayToolCall("child-order-start", "subagent",
+        { request: { action: "message", agent: "reviewer", message: "CHILD_TASK: answer once.", report: "never" } });
+      throw new Error(`unexpected parent request: ${latest}`);
+    } catch (error) { routeErrors.push(String(error)); return new Response("fixture route error", { status: 422 }); }
+  }, { classifierDecision: "clear" });
+  gateway = host;
+  session = await TmuxSession.create({ cwd: workspace, width: 120, height: 40, stderrPath: stderr, isolated: true, remainOnExit: true,
+    env: { HOME: home, AI_GATEWAY_API_KEY: "fake-child-provider-order", FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TRACE_LOG: trace } });
+  const traceText = () => existsSync(trace) ? readFileSync(trace, "utf8") : "";
+  const exited = () => session!.paneStatus().dead;
+  await session.waitForStableComposer(TIMEOUT);
+  await session.sendText("Start the child task.");
+  await session.waitForReplyAndTurnEnd("CHILD_TASK_SENT", TIMEOUT);
+  await waitForCondition(() => childCalls === 1 && traceText().includes("child_run_ended"), "the child's run to end");
+  if (end === "closed, then main's next turn") {
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("Close the child.");
+    await session.waitForReplyAndTurnEnd("CHILD_CLOSED", TIMEOUT);
+    await waitForCondition(() => traceText().includes("subagent_closed"), "the child to be freed");
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("After the close.");
+    await waitForCondition(() => afterCloseSeen || exited(), "main's request after the close, or fx's exit");
+    if (!exited()) await session.waitForReplyAndTurnEnd("AFTER_CLOSE_REPLY", TIMEOUT);
+  }
+  if (!exited()) { await session.waitForStableComposer(TIMEOUT); await session.sendText("/quit"); }
+  await waitForCondition(exited, "fx exit");
+  expect(session.paneStatus().status).toBe(0); expect(readFileSync(stderr, "utf8")).toBe("");
+  if (end === "closed, then main's next turn") expect(afterCloseSeen).toBe(true);
+  expect(routeErrors).toEqual([]);
+  expect(orders.filter(request => request.who === "child")).toHaveLength(1);
+  for (const request of orders) expect(request).toEqual({ who: request.who, order });
+}, 90000);
 const GLM_MODEL = "zai/glm-5.2";
 const TURN_SUMMARY_WITH_TOKENS =
   /^ {2}(?:\d+s|\d+m \d+s|\d+h \d{2}m) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)$/m;
@@ -2034,7 +2094,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(scrollback).toContain(
       "The model's tool call could not be read (provider reason: MALFORMED_FUNCTION_CALL). Asking it to try again.",
     );
-    expect(scrollback).not.toContain("next try in");
+    expect(scrollback).not.toContain("retrying in");
     expect(scrollback).not.toContain("Tool state needs review");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
     await session.sendText("/quit");
@@ -2695,7 +2755,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const prompt = "Stream the formatted reply.";
       const calibration = "Calibration **bold** line.\n\n";
       const openRun = "Streaming **bold";
-      const closedRun = " words** and";
+      const closedRun = " words** and then more";
       const streamedRest = " `code` here.\n\n| a | b |";
       const ending = "\n|---|---|\n| 1 | 2 |\n\nDone.\n";
       const fullReply = `${calibration}${openRun}${closedRun}${streamedRest}${ending}`;
@@ -3705,25 +3765,32 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Recover from provider route failure.");
-      await session.waitForText("⚠ Gateway error · next try in 4s · attempt 1", TIMEOUT);
-      await session.waitForText("next try in 3s · attempt 1", TIMEOUT);
-      await session.waitForText("next try in 2s · attempt 1", TIMEOUT);
-      await session.waitForText("next try in 1s · attempt 1", TIMEOUT);
+      await session.waitForText("⚠ Gateway error · retrying in 4s (try 2)", TIMEOUT);
+      await session.waitForText("retrying in 3s (try 2)", TIMEOUT);
+      await session.waitForText("retrying in 2s (try 2)", TIMEOUT);
+      await session.waitForText("retrying in 1s (try 2)", TIMEOUT);
       await waitForCondition(
         () => queuedGateway.requests.length === 2,
         "silent-head retry request",
       );
-      const retryRow = /^(?:•| ) Gateway error · retrying \(try 2\)$/;
+      const retryRow = /^(•| ) Gateway error · retrying \(try 2\)$/;
       await session.waitForText("Gateway error · retrying (try 2)", TIMEOUT);
       const silentUntil = Date.now() + 5_000;
       let silentFrames = 0;
+      let bulletFlips = 0;
+      let lastBullet: string | undefined;
       while (Date.now() < silentUntil) {
         const pane = await session.capturePane();
         expect(pane).not.toContain("Thinking");
-        expect(pane.split("\n").filter((row) => retryRow.test(row.trimEnd()))).toHaveLength(1);
+        const matches = pane.split("\n").map((row) => retryRow.exec(row.trimEnd())).filter((match) => match !== null);
+        expect(matches).toHaveLength(1);
+        const bullet = matches[0]![1];
+        if (lastBullet !== undefined && bullet !== lastBullet) bulletFlips += 1;
+        lastBullet = bullet;
         silentFrames += 1;
       }
       expect(silentFrames).toBeGreaterThan(5);
+      expect(bulletFlips).toBeGreaterThanOrEqual(4);
       expect(queuedGateway.requests.length).toBe(2);
 
       await session.resizeWindow(32, 24);
@@ -3751,8 +3818,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const full = await session.waitForPane((pane) => pane.includes("recovered on try 2"), TIMEOUT);
       const rows = full.split("\n").map((row) => row.trimEnd());
       expect(full).not.toContain("Error ·");
-      expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · unavailable · retrying \(try 2\)$/.test(row))).toHaveLength(1);
-      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · server asked to wait 4 s · no gen ID returned")).toHaveLength(1);
+      expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · Gateway error · retrying \(try 2\)$/.test(row))).toHaveLength(1);
+      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · unavailable · server asked to wait 4 s · no gen ID returned")).toHaveLength(1);
       expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · gpt-5\.5 · \d+\.\d s · in \d+ · out \d+ · recovered on try 2 · no gen ID returned$/.test(row))).toHaveLength(1);
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
@@ -4026,9 +4093,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForComposer(TIMEOUT);
         await waitForCondition(() => resumed.started, "admitted resumed response");
         await session.waitForText("Resuming the interrupted request", TIMEOUT);
-        await session.waitForText("Resuming the interrupted request · attempt", TIMEOUT);
+        await session.waitForText("Resuming the interrupted request (try", TIMEOUT);
         const silentPane = await session.capturePane();
-        expect(silentPane).toContain("Resuming the interrupted request · attempt");
+        expect(silentPane).toContain("Resuming the interrupted request (try");
         expect(silentPane).not.toContain("Thinking");
         expect(queuedGateway.requests).toHaveLength(3);
 
@@ -4039,7 +4106,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           await session.sendInterruptEscapePair(TIMEOUT);
           await session.waitForText("What can fx do differently?", TIMEOUT);
         }
-        await session.waitForPane((pane) => !pane.includes("Resuming the interrupted request · attempt") && hasEmptyComposer(pane), TIMEOUT);
+        await session.waitForPane((pane) => !pane.includes("Resuming the interrupted request (try") && hasEmptyComposer(pane), TIMEOUT);
         const scrollback = await session.captureFullScrollback();
         expect(scrollback.split(`┃ ${prompt}`).length - 1).toBe(1);
         expect(scrollback.split("● Read before.txt").length - 1).toBe(1);
@@ -4459,7 +4526,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Keep the canonical fallback through restart.");
       await session!.waitForText(
-        "⚠ Gateway error · next try in",
+        "⚠ Gateway error · retrying in",
         TIMEOUT,
       );
       expect(queuedGateway.requests).toHaveLength(1);
@@ -4532,7 +4599,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Cancel during provider recovery backoff.");
       await session!.waitForText(
-        /⚠ Gateway error · next try in \ds · attempt 3/,
+        /⚠ Gateway error · retrying in \ds \(try 4\)/,
         TIMEOUT,
       );
       await session!.sendInterruptEscapePair(TIMEOUT);
@@ -5031,7 +5098,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const home = join(root, "home");
       const workspacePath = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
-      const partial = "Streaming **bold** run";
+      const partial = "Streaming **bold** run and two more";
       const holdState: HoldState = { started: false, cancelled: false };
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspacePath, { recursive: true });
@@ -6261,6 +6328,78 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isAlive()).toBe(true);
       expect(session.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "queued steering rows cut at a run of spaces end at their last word",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-steering-space-run-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tapePath = join(root, "steering.fxtape");
+      const releasePath = join(workspace, ".release-steering-tool");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const finalText = "STEER_DONE";
+      const steeringGateway = startFakeGateway([
+        fakeGatewayToolCall("space_run_steering_tool", "shell", {
+          request: {
+            action: "run",
+            yield_time_ms: 30_000,
+            timeout_ms: 600_000,
+            command: `while [ ! -f ${JSON.stringify(releasePath)} ]; do sleep 0.05; done; printf done`,
+          },
+        }),
+        fakeGatewayFinalText(finalText),
+      ]);
+      gateway = steeringGateway;
+
+      session = await TmuxSession.create({
+        cwd: workspace,
+        stderrPath,
+        width: 20,
+        height: 30,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-space-run-steering-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_TEST_STEER_YIELD_GRACE_MS: STEER_HOLD_GRACE_MS,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_PERMISSION_MODE: "yolo",
+          FX_GATEWAY_BASE_URL: steeringGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: steeringGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: steeringGateway.chatUrl,
+          FX_MODEL: MODEL,
+          FX_RECORD: tapePath,
+        },
+      });
+
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("go");
+      await session.waitForText("Running", TIMEOUT);
+      await session.sendText("aaaaaaaaaaaaaaaaa  bbbb");
+      await session.sendText("mmmmmmmmmm  nnnnnnnnnn");
+      await session.pasteText("ppppppppppppppppp  \nqqqq");
+      await session.sendKeys("Enter");
+      const firstRows = ["┋ aaaaaaaaaaaaaaaaa", "┋ mmmmmmmmmm", "┋ ppppppppppppppppp"];
+      await session.waitForPane((pane) => firstRows.every((row) => pane.includes(row)), TIMEOUT);
+      writeFileSync(releasePath, "release\n");
+      await session.waitForText(finalText, TIMEOUT);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+      const drawn = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
+      for (const row of firstRows) {
+        const after = [...drawn.matchAll(new RegExp(`${row}(.)`, "gs"))].map((match) => match[1]);
+        expect(after.length).toBeGreaterThan(0);
+        expect(after.filter((next) => next !== "\x1b")).toEqual([]);
+      }
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
   );
@@ -8910,7 +9049,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test(
     "dynamic MCP approval shows exact arguments and preserves deny once and session scope",
     async () => {
-      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-mcp-approval-")));
+      root = realpathSync(mkdtempSync(join("/tmp", "fx-tui-mcp-approval-")));
       const dynamicToolName = "mcp_fixture_echo";
       const argumentSentinel = "FXC194_ARGUMENT_SENTINEL";
       const secondArgumentSentinel = "FXC194_SECOND_ARGUMENT_SENTINEL";
@@ -9033,7 +9172,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test(
     "dynamic MCP approval ellipsizes overlong arguments in a narrow terminal",
     async () => {
-      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-narrow-mcp-approval-")));
+      root = realpathSync(mkdtempSync(join("/tmp", "fx-tui-narrow-mcp-approval-")));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
@@ -9394,7 +9533,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test(
     "a shell subagent runs an MCP tool it opened through toolbox, and its tools stay the same",
     async () => {
-      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-subagent-mcp-selected-")));
+      root = realpathSync(mkdtempSync(join("/tmp", "fx-subagent-mcp-selected-")));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
@@ -10406,6 +10545,78 @@ test("the saved cache-read total leaves out a line fx is still appending", () =>
   }
 });
 
+test.skipIf(!tmuxAvailable())("a manual /compact stops the pings before its summary request, and none goes out while it runs", async () => {
+  const model = "anthropic/claude-sonnet-4.5";
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cache-warming-compact-")));
+  const home = join(root, "home"), workspace = join(root, "workspace"), stderr = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
+  writeFileSync(join(home, ".fx/settings.json"), "{}");
+  writeFileSync(join(workspace, "big.txt"), "WARM_COMPACT_LINE\n".repeat(4_000));
+  const pings: number[] = [];
+  let agentRequests = 0;
+  let summaryAt = 0;
+  const summaryArrived = Promise.withResolvers<void>();
+  const releaseSummary = Promise.withResolvers<void>();
+  const host = startDynamicFakeGateway(async (body) => {
+    if (JSON.parse(body).maxOutputTokens === 1) {
+      pings.push(Date.now());
+      return fakeGatewaySse([{
+        type: "finish",
+        finishReason: { unified: "length", raw: "max_tokens" },
+        usage: { inputTokens: { total: 9_000, noCache: 0, cacheRead: PING_CACHE_READ, cacheWrite: 0 }, outputTokens: { total: 1 } },
+      }]);
+    }
+    agentRequests += 1;
+    if (agentRequests === 1) return fakeGatewayToolCall("warm_compact_read", "read_file", { path: "big.txt" });
+    if (agentRequests === 2) return fakeGatewayFinalText("WARM_READ_DONE");
+    if (agentRequests === 3) return fakeGatewayFinalText("WARM_SECOND_DONE");
+    if (agentRequests === 4) {
+      summaryAt = Date.now();
+      summaryArrived.resolve();
+      await releaseSummary.promise;
+    }
+    return fakeGatewayFinalText("The user read big.txt and asked to keep going.");
+  }, {
+    models: [{ id: model, type: "language", tags: ["explicit-caching", "tool-use"], context_window: 128_000, max_tokens: 64_000 }],
+    classifierDecision: "clear",
+  });
+  gateway = host;
+  try {
+    session = await TmuxSession.create({
+      cwd: workspace, width: 120, height: 40, stderrPath: stderr, isolated: true, remainOnExit: true,
+      env: {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-cache-warming", FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_E2E_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_CACHE_WARMING_TTL_MS: String(WARM_TTL_MS),
+      },
+    });
+    await session.waitForComposer();
+    await session.sendText("Read big.txt.");
+    await session.waitForText("WARM_READ_DONE", TIMEOUT);
+    await session.sendText("Keep going.");
+    await session.waitForText("WARM_SECOND_DONE", TIMEOUT);
+    const secondDoneAt = Date.now();
+    await waitForCondition(() => pings.some((at) => at >= secondDoneAt), "first ping after the turn");
+
+    await session.sendText("/compact");
+    await summaryArrived.promise;
+    await Bun.sleep(2 * WARM_TTL_MS + 500);
+    const pingsDuringSummary = pings.filter((at) => at >= summaryAt).length;
+    releaseSummary.resolve();
+    expect(pingsDuringSummary).toBe(0);
+
+    await session.waitForText("Context compacted", TIMEOUT);
+    await session.sendText("/quit");
+    await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+    expect(session.paneStatus().status).toBe(0);
+    session = null;
+    expect(readFileSync(stderr, "utf8")).toBe("");
+  } finally {
+    releaseSummary.resolve();
+  }
+}, 90_000);
+
 test.skipIf(!tmuxAvailable())("an idle Claude session pings its exact last request until the cap, and the next prompt saves their usage", async () => {
   const { home, trace, stderr, requests } = await startWarmingSession("idle");
   await session!.sendText("warm this up");
@@ -10458,6 +10669,107 @@ test.skipIf(!tmuxAvailable())("/new stops the pings of the previous conversation
   const before = requests().filter(isPing).length;
   await Bun.sleep(WARM_TTL_MS * 2);
   expect(requests().filter(isPing).length).toBe(before);
+}, 60_000);
+
+const traceOf = (headers: Headers) => ({
+  session: headers.get("x-session-id"),
+  trace: headers.get("x-ai-trace-id"),
+  kind: headers.get("x-ai-trace-kind"),
+  parent: headers.get("x-ai-parent-trace-id"),
+});
+
+async function startDelegatingSession() {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cache-warming-child-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({}));
+  const host = startDynamicFakeGateway((body) => {
+    const ping = JSON.parse(body).maxOutputTokens === 1;
+    const reply = (text: string) => fakeGatewaySse([
+      ...(ping ? [] : [{ type: "text-delta", id: "answer_1", delta: text }]),
+      {
+        type: "finish",
+        finishReason: ping ? { unified: "length", raw: "max_tokens" } : { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: 9_000, noCache: 0, cacheRead: ping ? PING_CACHE_READ : 1_000, cacheWrite: ping ? 0 : 8_000 },
+          outputTokens: { total: 1 },
+        },
+      },
+    ]);
+    if (body.includes("You are the subagent")) return reply(body.includes("CHILD_OWN_TURN") ? "CHILD_OWN_REPLY\n" : "CHILD_FIRST_DONE\n");
+    if (body.includes('"warm_child_call"')) return reply("MAIN_DELEGATED\n");
+    return fakeGatewayToolCall("warm_child_call", "subagent", {
+      request: { action: "message", agent: "worker", message: "Reply CHILD_FIRST_DONE." },
+    });
+  }, {
+    models: [{
+      id: WARM_MODEL,
+      type: "language",
+      tags: ["explicit-caching", "reasoning", "tool-use"],
+      context_window: 1_000_000,
+      max_tokens: 64_000,
+      reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+    }],
+    classifierDecision: "clear",
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 120, height: 40, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-cache-warming", FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: WARM_MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TEST_CACHE_WARMING_TTL_MS: String(WARM_TTL_MS),
+    },
+  });
+  await session.waitForComposer();
+  await session.sendText("Delegate to worker.");
+  await session.waitForReplyAndTurnEnd("MAIN_DELEGATED", TIMEOUT);
+  const mainTurn = host.requests.find((request) => !request.body.includes("You are the subagent"));
+  expect(mainTurn).toBeDefined();
+  const mainId = mainTurn!.headers.get("x-session-id");
+  expect(mainId).toBeTruthy();
+  return { host, mainId };
+}
+
+test.skipIf(!tmuxAvailable())("a subagent turn main started warms the subagent's cache with its trace headers", async () => {
+  const { host, mainId } = await startDelegatingSession();
+  const childTurn = host.requests.find((request) =>
+    request.body.includes("You are the subagent") && JSON.parse(request.body).maxOutputTokens !== 1);
+  expect(childTurn).toBeDefined();
+  const childId = childTurn!.headers.get("x-session-id");
+  expect(childId).toBeTruthy();
+  expect(childId).not.toBe(mainId);
+
+  const childPing = () => host.requests.find((request) =>
+    JSON.parse(request.body).maxOutputTokens === 1 && request.headers.get("x-session-id") === childId);
+  await waitForCondition(() => childPing() !== undefined, "the subagent's first ping", WARM_TTL_MS * 3);
+  expect(traceOf(childPing()!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
+  expect(JSON.parse(childPing()!.body)).toEqual({ ...JSON.parse(childTurn!.body), maxOutputTokens: 1 });
+}, 60_000);
+
+test.skipIf(!tmuxAvailable())("a subagent's own turn warms its cache with the subagent's trace headers", async () => {
+  const { host, mainId } = await startDelegatingSession();
+  const tui = session!;
+  await tui.sendKeys("C-x");
+  await tui.waitForText("worker", TIMEOUT);
+  await tui.sendKeys("Down");
+  await tui.sendKeys("Enter");
+  await tui.waitForText("CHILD_FIRST_DONE", TIMEOUT);
+  const before = host.requests.length;
+  await tui.sendText("CHILD_OWN_TURN reply");
+  await tui.waitForReplyAndTurnEnd("CHILD_OWN_REPLY", TIMEOUT);
+  const ownTurn = host.requests.slice(before).find((request) => request.body.includes("CHILD_OWN_TURN"));
+  expect(ownTurn).toBeDefined();
+  const childId = ownTurn!.headers.get("x-session-id");
+  expect(childId).toBeTruthy();
+  expect(childId).not.toBe(mainId);
+  expect(traceOf(ownTurn!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
+
+  const childPing = () => host.requests.slice(before).find((request) =>
+    JSON.parse(request.body).maxOutputTokens === 1 && request.headers.get("x-session-id") === childId);
+  await waitForCondition(() => childPing() !== undefined, "the subagent's first ping", WARM_TTL_MS * 3);
+  expect(traceOf(childPing()!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
 }, 60_000);
 
 test.skipIf(!tmuxAvailable())("cache_warming: false sends no pings", async () => {

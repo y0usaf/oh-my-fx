@@ -864,10 +864,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         fn maybeOpenPastedSkillMenu(app: *App, start: usize, end: usize) void {
             if (comptime !@hasField(App, "skills")) return;
-            if (app.skills.menu.active) return;
             if (composerBorrowedAsQuery(app)) return;
-
             const input = app.input_runtime.edit_state.input.items;
+            app.skills.syncMentionMenu(app.alloc, input);
+            if (app.skills.menuVisible()) return;
+
             var index = @min(start, input.len);
             const limit = @min(end, input.len);
             var paths: file_picker_path.Iterator = .{ .text = input };
@@ -885,23 +886,14 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 }
                 if (input[index] != '$') continue;
                 const query_start = index + 1;
-                const query_end = skillTokenEnd(input, query_start);
+                const query_end = skill_runtime.skillTokenEnd(input, query_start);
                 if (query_end == query_start) continue;
 
                 const query = input[query_start..query_end];
-                if (skill_runtime.skillMenuFilterQueryCount(app.skills.items, .all, query) == 0) continue;
+                if (!skill_runtime.mentionMenuOpen(app.skills.items, query)) continue;
                 app.skills.openMenuWithQuery(.paste, .{ .start = index, .end = query_end }, query);
                 return;
             }
-        }
-
-        fn skillTokenEnd(input: []const u8, start: usize) usize {
-            var end = start;
-            while (end < input.len) : (end += 1) {
-                const byte = input[end];
-                if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.' or byte == ':')) break;
-            }
-            return end;
         }
     };
 }

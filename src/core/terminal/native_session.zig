@@ -18,6 +18,7 @@ const io_mod = @import("../shared/io.zig");
 const env_settings = @import("../config/env_settings.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("../shared/process_group.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1534,6 +1535,7 @@ const Session = struct {
     start_failure: ?contracts.StructuredErrorCode = null,
     master_fd: ?std.posix.fd_t = null,
     launcher: ?std.process.Child = null,
+    launcher_slot: ?process_group.Slot = null,
     launcher_ended: bool = false,
     exit_swept: bool = false,
     control_file: ?std.Io.File = null,
@@ -1739,6 +1741,7 @@ const Session = struct {
             control_path,
             &nonce,
             command_path,
+            request.identity,
         );
         defer self.alloc.free(bootstrap);
         const source_command = try shell_resolver.buildSourceCommand(
@@ -1761,14 +1764,18 @@ const Session = struct {
             .handle = pty.slave,
             .flags = .{ .nonblocking = false },
         };
-        var child = try std.process.spawn(io_mod.getIo(), .{
+        const spawned = try process_group.spawn(io_mod.getIo(), .{
             .argv = &helper_argv,
             .stdin = .pipe,
             .stdout = .{ .file = slave_file },
             .stderr = .pipe,
-        });
+        }, .{ .terminal = true });
+        var child = spawned.child;
         var child_owned = true;
-        errdefer if (child_owned) child.kill(io_mod.getIo());
+        errdefer if (child_owned) {
+            child.kill(io_mod.getIo());
+            process_group.release(spawned.slot);
+        };
         self.recordLauncher(child.id);
         closeFd(pty.slave);
         slave_open = false;
@@ -1815,6 +1822,7 @@ const Session = struct {
         self.master_fd = pty.master;
         master_open = false;
         self.launcher = child;
+        self.launcher_slot = spawned.slot;
         child_owned = false;
         self.control_file = control;
         control_open = false;
@@ -1882,6 +1890,7 @@ const Session = struct {
         if (self.launcher) |*child| {
             if (child.id != null) child.kill(io_mod.getIo());
         }
+        self.releaseLauncherSlot();
         self.markNotLive();
         self.deinitUnlaunched();
     }
@@ -2119,7 +2128,17 @@ const Session = struct {
                 .{ self.id, @errorName(err) },
             );
         };
+        self.releaseLauncherSlot();
         self.launcherEvent(.collected, pid);
+    }
+
+    fn releaseLauncherSlot(self: *Session) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        const slot = self.launcher_slot;
+        self.launcher_slot = null;
+        self.mutex.unlock(zio);
+        if (slot) |taken| process_group.release(taken);
     }
 
     fn launcherEvent(self: *Session, event: LauncherEvent, pid: std.posix.pid_t) void {

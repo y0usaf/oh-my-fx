@@ -101,10 +101,20 @@ fn recoveryKind(kind: Failure.Kind) ?recovery.Failure.Kind {
     };
 }
 
+const review_cause = "Waiting for safety review";
+
+pub const Status = recovery.Status;
+
 pub const Retry = struct {
     budget_ms: u64 = default_budget_ms,
     state: recovery.State = .{},
     started: bool = false,
+    pending: ?Planned = null,
+
+    pub const Planned = struct {
+        status: Status,
+        attempt: u16,
+    };
 
     pub const Next = enum {
         wait,
@@ -117,21 +127,37 @@ pub const Retry = struct {
             _ = recovery.step(&self.state, .{ .start = .{ .retry_budget_ms = self.budget_ms } }, now_ms);
             self.started = true;
         }
-        const plan = recovery.step(&self.state, .{ .failed = .{ .kind = kind, .retry_after_ms = failure.retry_after_ms } }, now_ms);
+        const plan = recovery.step(&self.state, .{ .failed = .{
+            .kind = kind,
+            .retry_after_ms = failure.retry_after_ms,
+            .cause_text = review_cause,
+        } }, now_ms);
         if (plan.finish != null or plan.send != null) return .stop;
+        self.note(plan);
         return .wait;
     }
 
     pub fn due(self: *Retry, now_ms: u64) bool {
-        return recovery.step(&self.state, .tick, now_ms).send != null;
+        const plan = recovery.step(&self.state, .tick, now_ms);
+        self.note(plan);
+        return plan.send != null;
+    }
+
+    pub fn takeStatus(self: *Retry) ?Planned {
+        const planned = self.pending;
+        self.pending = null;
+        return planned;
+    }
+
+    pub fn nextTry(self: *const Retry) ?u16 {
+        return recovery.nextAutomaticTry(&self.state);
+    }
+
+    fn note(self: *Retry, plan: recovery.Plan) void {
+        const status = plan.status orelse return;
+        self.pending = .{ .status = status, .attempt = recovery.currentTry(&self.state) };
     }
 };
-
-pub const max_status_bytes: usize = 72;
-
-pub fn statusText(buf: *[max_status_bytes]u8, try_number: usize) []const u8 {
-    return std.mem.print(buf, "Waiting for safety review · retrying (try {d})", .{try_number}) catch unreachable;
-}
 
 const testing = std.testing;
 
@@ -265,8 +291,46 @@ test "the retry budget reads only test values up to two minutes" {
     try testing.expectEqual(default_budget_ms, budgetFromValue("soon"));
 }
 
-test "the wait line names the try it waits for" {
-    var buf: [max_status_bytes]u8 = undefined;
-    try testing.expectEqualStrings("Waiting for safety review · retrying (try 2)", statusText(&buf, 2));
-    try testing.expect(statusText(&buf, std.math.maxInt(usize)).len <= max_status_bytes);
+test "a review's wait counts down to its next try, then names the try it sends, in the main chat's wording" {
+    var retry: Retry = .{};
+    try testing.expectEqual(@as(?Retry.Planned, null), retry.takeStatus());
+    try testing.expectEqual(Retry.Next.wait, retry.failed(Failure.ofHttpStatus(503, 3), 0));
+    const waiting = retry.takeStatus().?;
+    try testing.expectEqual(Status.Kind.waiting, waiting.status.kind);
+    try testing.expectEqualStrings("Waiting for safety review · retrying in 3s (try 2)", waiting.status.text.slice());
+    try testing.expectEqual(@as(u16, 1), waiting.attempt);
+    try testing.expectEqual(@as(?u16, 2), retry.nextTry());
+    try testing.expect(!retry.due(500));
+    try testing.expectEqual(@as(?Retry.Planned, null), retry.takeStatus());
+    const expected = [_][]const u8{
+        "Waiting for safety review · retrying in 2s (try 2)",
+        "Waiting for safety review · retrying in 1s (try 2)",
+    };
+    for (expected, 1..) |text, second| {
+        try testing.expect(!retry.due(second * 1_000));
+        const counted = retry.takeStatus().?;
+        try testing.expectEqual(Status.Kind.waiting, counted.status.kind);
+        try testing.expectEqualStrings(text, counted.status.text.slice());
+        try testing.expectEqual(@as(u16, 1), counted.attempt);
+    }
+    try testing.expect(retry.due(3_000));
+    const resending = retry.takeStatus().?;
+    try testing.expectEqual(Status.Kind.retrying, resending.status.kind);
+    try testing.expectEqualStrings("Waiting for safety review · retrying (try 2)", resending.status.text.slice());
+    try testing.expectEqual(@as(u16, 2), resending.attempt);
+    try testing.expectEqual(@as(?Retry.Planned, null), retry.takeStatus());
+    try testing.expectEqual(Retry.Next.wait, retry.failed(.{ .kind = .offline, .error_name = "ConnectionRefused" }, 3_500));
+    const again = retry.takeStatus().?;
+    try testing.expectEqualStrings("Waiting for safety review · retrying in 1s (try 3)", again.status.text.slice());
+    try testing.expectEqual(@as(u16, 2), again.attempt);
+    try testing.expectEqual(@as(?u16, 3), retry.nextTry());
+}
+
+test "a review that stops plans no status line" {
+    var retry: Retry = .{};
+    try testing.expectEqual(Retry.Next.stop, retry.failed(Failure.ofHttpStatus(401, null), 0));
+    try testing.expectEqual(@as(?Retry.Planned, null), retry.takeStatus());
+    var long: Retry = .{};
+    try testing.expectEqual(Retry.Next.stop, long.failed(Failure.ofHttpStatus(429, 600), 0));
+    try testing.expectEqual(@as(?Retry.Planned, null), long.takeStatus());
 }

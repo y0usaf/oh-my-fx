@@ -16,10 +16,11 @@ pub const default_snapshot_every_bytes: u64 = 64 << 10;
 
 const session_lock_retry_ms: u64 = 10;
 
-pub const Options = struct {
+const Options = struct {
     lock_wait_ms: u64 = 2000,
     snapshot_every_bytes: u64 = default_snapshot_every_bytes,
     index_compact_bytes: u64 = 1 << 20,
+    message_types: []const []const u8 = &.{},
 };
 
 pub const Env = struct {
@@ -69,17 +70,17 @@ pub const CatalogObserver = struct {
     notify: *const fn (context: *anyopaque, id: []const u8, what: CatalogStep) void,
 };
 
-pub const Cause = enum { header, host, snapshot, close, interrupt_repair, child_repair, workspace_repair };
+const Cause = enum { header, host, snapshot, close, interrupt_repair, child_repair, workspace_repair };
 
 pub const Observer = struct {
     context: *anyopaque,
     notify: *const fn (context: *anyopaque, session: *Session, what: Observed) void,
 };
 
-pub const AppendError = error{ InvalidTransition, SessionClosed, TooLarge, OutOfMemory } || storage.IoFault;
-pub const OpenError = error{ NotFound, Busy, ChildSession, Corrupt, UnsupportedVersion, OutOfMemory } || storage.IoFault;
+const AppendError = error{ InvalidTransition, SessionClosed, TooLarge, OutOfMemory } || storage.IoFault;
+const OpenError = error{ NotFound, Busy, ChildSession, Corrupt, UnsupportedVersion, OutOfMemory } || storage.IoFault;
 
-pub const Identity = struct {
+const Identity = struct {
     id: []u8,
     workspace: []u8,
     role: schema.Role,
@@ -87,7 +88,7 @@ pub const Identity = struct {
     parent: ?[]u8 = null,
     forked_from: ?Origin = null,
 
-    pub const Origin = struct { id: []u8, seq: u64 };
+    const Origin = struct { id: []u8, seq: u64 };
 
     fn fromCreated(gpa: std.mem.Allocator, c: schema.Body.Created) error{OutOfMemory}!Identity {
         var identity: Identity = .{
@@ -213,7 +214,7 @@ pub const Session = struct {
         };
     }
 
-    pub const IndexSnapshot = struct {
+    const IndexSnapshot = struct {
         state: fold.State,
         worked: bool,
         log: LogStamp,
@@ -287,15 +288,15 @@ pub const Session = struct {
     }
 
     fn wroteBodies(session: *Session, bodies: []const schema.Body, ts: u64, cause: Cause) void {
-        if (!hasActivity(bodies)) return;
-        if (cause == .host) session.wrote(ts) else session.moveTime(ts);
+        if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts);
+        if (cause == .host and hasActivity(bodies)) session.worked = true;
     }
 
-    pub fn append(session: *Session, events: []const fold.Event) AppendError!u64 {
+    fn append(session: *Session, events: []const fold.Event) AppendError!u64 {
         return (try session.appendReport(events, null)).last_seq;
     }
 
-    pub const Appended = struct {
+    const Appended = struct {
         last_seq: u64,
         published: bool,
         listing_changed: bool,
@@ -416,7 +417,7 @@ pub const Session = struct {
                 .body = body,
             });
         }
-        if (hasActivity(bodies)) session.moveTime(ts);
+        if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts);
     }
 
     pub fn publishImport(session: *Session) AppendError!void {
@@ -480,7 +481,8 @@ pub const Session = struct {
             });
         }
         session.phase = .{ .live = live };
-        session.wrote(ts);
+        session.worked = true;
+        if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts);
         session.held.clearAndFree(gpa);
         session.held_lines = 0;
         session.written_seq.store(session.env.s.io, session.state.last_seq);
@@ -590,6 +592,13 @@ pub const Session = struct {
         const dir = blk: {
             session.mutex.lockUncancelable(io);
             defer session.mutex.unlock(io);
+            switch (session.phase) {
+                .held, .live => if (faultFromCode(session.sync_fault.load(.acquire))) |cause| {
+                    session.markFailed(cause);
+                    return cause;
+                },
+                .failed, .closed => {},
+            }
             switch (session.phase) {
                 .live => |live| break :blk s.openDir(live.dir, "blobs") catch |io_err| return storage.ioFault(io_err),
                 .held => if (session.import) break :blk try session.stagedBlobs() else return error.InvalidTransition,
@@ -753,6 +762,7 @@ pub const Session = struct {
         session.sync_mutex.lockUncancelable(io);
         defer session.sync_mutex.unlock(io);
         if (session.synced_seq >= seq) return;
+        if (faultFromCode(session.sync_fault.load(.acquire))) |cause| return cause;
         const file = session.sync_file orelse return error.SessionClosed;
         const target = session.written_seq.load(io);
         std.debug.assert(target >= seq);
@@ -770,6 +780,17 @@ pub const Session = struct {
         defer session.sync_mutex.unlock(io);
         session.sync_file = file;
         session.synced_seq = synced;
+    }
+
+    pub fn failedCause(session: *Session) ?storage.IoFault {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        return switch (session.phase) {
+            .failed => session.fault orelse error.Io,
+            .closed => null,
+            .held, .live => faultFromCode(session.sync_fault.load(.acquire)),
+        };
     }
 
     fn markFailed(session: *Session, cause: storage.IoFault) void {
@@ -795,7 +816,7 @@ pub const Session = struct {
         }
     }
 
-    pub fn close(session: *Session) AppendError!void {
+    fn close(session: *Session) AppendError!void {
         _ = try session.closeReport();
     }
 
@@ -803,6 +824,9 @@ pub const Session = struct {
         const io = session.env.s.io;
         session.mutex.lockUncancelable(io);
         defer session.mutex.unlock(io);
+        if (session.phase == .live) {
+            if (faultFromCode(session.sync_fault.load(.acquire))) |cause| session.markFailed(cause);
+        }
         const was_live = session.phase == .live;
         try session.closeLocked();
         return was_live;
@@ -835,7 +859,7 @@ pub const Session = struct {
                 var bodies_buffer: [2]schema.Body = undefined;
                 var n: usize = 0;
                 if (session.state.open_turn) |turn| {
-                    bodies_buffer[n] = .{ .turn_interrupted = .{ .turn = turn, .reason = .closed } };
+                    bodies_buffer[n] = .{ .turn_interrupted = .{ .turn = turn, .reason = endReason(&session.state, .closed) } };
                     n += 1;
                 }
                 bodies_buffer[n] = .closed;
@@ -985,7 +1009,7 @@ fn isActivity(body: schema.Body) bool {
 
 fn isActivityKind(kind: schema.Kind) bool {
     return switch (kind) {
-        .turn_started, .item, .turn_committed => true,
+        .turn_started, .item, .turn_committed, .turn_cancelling => true,
         else => false,
     };
 }
@@ -995,6 +1019,27 @@ fn changesListing(events: []const fold.Event) bool {
         .set => |s| if (s.key == .title or s.key == .workspace or s.key == .language) return true,
         else => {},
     };
+    return false;
+}
+
+fn isMessage(message_types: []const []const u8, body: schema.Body) bool {
+    return switch (body) {
+        .item => |piece| isMessageType(message_types, piece.type),
+        else => false,
+    };
+}
+
+fn isMessageType(message_types: []const []const u8, item_type: []const u8) bool {
+    for (message_types) |name| {
+        if (std.mem.eql(u8, name, item_type)) return true;
+    }
+    return false;
+}
+
+fn hasMessage(message_types: []const []const u8, bodies: []const schema.Body) bool {
+    for (bodies) |body| {
+        if (isMessage(message_types, body)) return true;
+    }
     return false;
 }
 
@@ -1021,7 +1066,7 @@ fn hasTurnStart(bodies: []const schema.Body) bool {
 
 fn needsSync(bodies: []const schema.Body) bool {
     for (bodies) |body| switch (body) {
-        .turn_committed, .turn_interrupted, .child_spawned, .child_finished => return true,
+        .turn_committed, .turn_interrupted, .turn_cancelling, .child_spawned, .child_finished => return true,
         .set => |s| switch (s.key) {
             .permissions, .usage, .moved_files => return true,
             .prefs, .title, .workspace, .language, .client_prompt, .tool_identities, .compaction_records, .v1_source => {},
@@ -1032,7 +1077,7 @@ fn needsSync(bodies: []const schema.Body) bool {
     return false;
 }
 
-pub const NewOptions = struct {
+const NewOptions = struct {
     workspace: []const u8,
     role: schema.Role = .root,
     host: schema.Host,
@@ -1065,7 +1110,7 @@ pub fn openNew(env: *const Env, options: NewOptions) error{OutOfMemory}!*Session
     return session;
 }
 
-pub const ResumeOptions = struct {
+const ResumeOptions = struct {
     id: []const u8,
     workspace: []const u8,
     host: schema.Host,
@@ -1227,7 +1272,7 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
     var line_arena = std.heap.ArenaAllocator.init(gpa);
     defer line_arena.deinit();
     var snapshot: ?struct { seq: u64, end: u64, state: []const u8 } = null;
-    var activity_ms: ?u64 = null;
+    var message_ms: ?u64 = null;
     {
         var back = log_mod.BackwardReader.init(gpa, env.s, file, end);
         defer back.deinit();
@@ -1237,18 +1282,19 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         }) |line| {
             if (line.offset < line1_end) break;
             const kind = line.header.kind orelse continue;
-            if (activity_ms == null) {
-                const activity = if (kind != .turn_interrupted) isActivityKind(kind) else blk: {
-                    _ = line_arena.reset(.retain_capacity);
-                    break :blk isActivity(schema.parseBody(line_arena.allocator(), kind, line.body()) catch |err| return corruptBody(err));
+            if (message_ms == null and kind == .item) {
+                _ = line_arena.reset(.retain_capacity);
+                const body = schema.parseBody(line_arena.allocator(), .item, line.body()) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.BadBody => if (snapshot == null) return error.Corrupt else continue,
                 };
-                if (activity) activity_ms = line.header.ts_ms;
+                if (isMessage(env.options.message_types, body)) message_ms = line.header.ts_ms;
             }
             if (snapshot == null and kind == .snapshot) {
                 const body = schema.parseBody(arena, .snapshot, line.body()) catch |err| return corruptBody(err);
                 snapshot = .{ .seq = line.header.seq, .end = line.offset + line.bytes.len, .state = body.snapshot.state };
             }
-            if (snapshot != null and activity_ms != null) break;
+            if (snapshot != null and message_ms != null) break;
         }
     }
 
@@ -1289,7 +1335,7 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         .state = state,
         .snapshot_end = if (snapshot) |snap| snap.end else 0,
         .created_ms = created_ms,
-        .updated_ms = @max(activity_ms orelse created_ms, created_ms),
+        .updated_ms = @max(message_ms orelse created_ms, created_ms),
     };
 }
 
@@ -1308,12 +1354,16 @@ fn mapRead(err: log_mod.ReadError) OpenError {
     };
 }
 
+fn endReason(state: *const fold.State, otherwise: schema.Reason) schema.Reason {
+    return if (state.open_turn_cancelling) .cancel else otherwise;
+}
+
 fn repair(session: *Session, workspace: []const u8) AppendError!void {
     const gpa = session.env.gpa;
     const live = &session.phase.live;
     const ts = session.timestamp();
     if (session.state.open_turn) |turn| {
-        try session.writeBodies(live, &.{.{ .turn_interrupted = .{ .turn = turn, .reason = .crash } }}, ts, .interrupt_repair);
+        try session.writeBodies(live, &.{.{ .turn_interrupted = .{ .turn = turn, .reason = endReason(&session.state, .crash) } }}, ts, .interrupt_repair);
     }
     session.observe(.reopened);
     var finished: std.ArrayList(schema.Body) = .empty;
@@ -1411,7 +1461,7 @@ pub const Page = struct {
     }
 };
 
-pub const ReadError = error{ NotFound, OutOfMemory } || storage.IoFault;
+const ReadError = error{ NotFound, OutOfMemory } || storage.IoFault;
 
 pub fn readPage(
     env: *const Env,
@@ -1538,7 +1588,7 @@ fn copyEntry(arena: std.mem.Allocator, line: log_mod.Line) error{OutOfMemory}!En
     return .{ .seq = header.seq, .offset = line.offset, .ts_ms = header.ts_ms, .kind = kind, .kind_name = header.kind_name, .body = body };
 }
 
-pub const BlobError = error{ NotFound, Corrupt, OutOfMemory } || storage.IoFault;
+const BlobError = error{ NotFound, Corrupt, OutOfMemory } || storage.IoFault;
 
 pub fn readBlob(env: *const Env, gpa: std.mem.Allocator, id_: []const u8, hash: []const u8) BlobError![]u8 {
     const s = env.s;
@@ -1596,7 +1646,7 @@ pub const ForkPoint = union(enum) {
     last_good,
 };
 
-pub const ForkOptions = struct {
+const ForkOptions = struct {
     source: []const u8,
     at: ForkPoint,
     workspace: []const u8,
@@ -1611,14 +1661,14 @@ pub const ChildCopy = struct {
     finish_data: ?[]const u8 = null,
 };
 
-pub const Forked = struct {
+const Forked = struct {
     session: *Session,
     copies: []*Session,
 };
 
-pub const ForkError = OpenError || error{InvalidForkPoint};
+const ForkError = OpenError || error{InvalidForkPoint};
 
-pub fn openFork(env: *const Env, options: ForkOptions) ForkError!*Session {
+fn openFork(env: *const Env, options: ForkOptions) ForkError!*Session {
     const forked = try openForkWithChildren(env, options, &.{});
     env.gpa.free(forked.copies);
     return forked.session;
@@ -2043,7 +2093,7 @@ fn copyFolded(
     std.debug.assert(session.state.children.items.len == 0);
 }
 
-pub const DeleteError = error{ NotFound, Busy, OutOfMemory } || storage.IoFault;
+const DeleteError = error{ NotFound, Busy, OutOfMemory } || storage.IoFault;
 
 pub fn childrenOf(env: *const Env, id_: []const u8) DeleteError![][]u8 {
     const s = env.s;
@@ -2388,14 +2438,14 @@ const session_tests = struct {
     const Fault = storage.Fault;
     const testing_allocator = @import("testing_allocator.zig");
 
-    pub const TestEnv = struct {
+    const TestEnv = struct {
         tmp: testing.TmpDir,
         fault: if (hooks) Fault else void,
         recorder: diag.Recorder,
         env: session_mod.Env,
         crashed: bool = false,
 
-        pub fn init(t: *TestEnv, options: session_mod.Options) void {
+        fn init(t: *TestEnv, options: session_mod.Options) void {
             t.crashed = false;
             t.tmp = testing.tmpDir(.{ .iterate = true });
             t.recorder = .{ .gpa = gpa, .io = io };
@@ -2409,7 +2459,7 @@ const session_tests = struct {
             };
         }
 
-        pub fn deinit(t: *TestEnv) void {
+        fn deinit(t: *TestEnv) void {
             if (hooks) {
                 if (!t.crashed) testing.expectEqual(@as(usize, 0), t.fault.closed_unsynced) catch @panic("a written file was closed unsynced");
                 t.fault.deinit();
@@ -2418,7 +2468,7 @@ const session_tests = struct {
             t.tmp.cleanup();
         }
 
-        pub fn kinds(t: *TestEnv, id: []const u8) ![]schema.Kind {
+        fn kinds(t: *TestEnv, id: []const u8) ![]schema.Kind {
             var page = try session_mod.readPage(&t.env, gpa, id, .start, .forward, 1 << 20);
             defer page.deinit();
             const out = try gpa.alloc(schema.Kind, page.entries.len);
@@ -2454,7 +2504,7 @@ const session_tests = struct {
         s.destroy();
     }
 
-    pub fn deleteWithoutIndex(env: *const session_mod.Env, id: []const u8) session_mod.DeleteError!void {
+    fn deleteWithoutIndex(env: *const session_mod.Env, id: []const u8) session_mod.DeleteError!void {
         const children = try session_mod.childrenOf(env, id);
         defer {
             for (children) |c| env.gpa.free(c);
@@ -2547,14 +2597,74 @@ const session_tests = struct {
         try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_interrupted, .turn_started, .item, .turn_committed, .closed });
     }
 
+    test "a turn the person cancelled stays cancelled through a crash: resume ends it as a cancel (D108)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item });
+        const marked_seq = try s.append(&.{.turn_cancelling});
+        s.sync_mutex.lockUncancelable(io);
+        const synced = s.synced_seq;
+        s.sync_mutex.unlock(io);
+        try testing.expect(synced >= marked_seq);
+        _ = try s.append(&.{item});
+        var open = try s.stateCopy(gpa);
+        defer open.deinit(gpa);
+        try testing.expectEqual(@as(?u64, 1), open.open_turn);
+        try testing.expect(open.open_turn_cancelling);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        crash(&t, s);
+
+        const r = try resumeRoot(&t, id);
+        var state = try r.stateCopy(gpa);
+        defer state.deinit(gpa);
+        try testing.expectEqual(@as(?u64, null), state.open_turn);
+        try testing.expect(!state.open_turn_cancelling);
+        try testing.expectEqual(schema.Reason.cancel, state.last_interrupted.?.reason);
+        try closeAndDestroy(r);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_cancelling, .item, .turn_interrupted, .closed });
+    }
+
+    test "close ends a turn the person cancelled as a cancel, not as closed (D108)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_cancelling });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_cancelling, .turn_interrupted, .closed });
+        const r = try resumeRoot(&t, id);
+        var state = try r.stateCopy(gpa);
+        defer state.deinit(gpa);
+        try testing.expectEqual(schema.Reason.cancel, state.last_interrupted.?.reason);
+        try closeAndDestroy(r);
+    }
+
+    test "a cancel mark needs an open turn, once per turn (D108)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, .turn_committed });
+        try testing.expectError(error.InvalidTransition, s.append(&.{.turn_cancelling}));
+        _ = try s.append(&.{ .turn_started, .turn_cancelling });
+        try testing.expectError(error.InvalidTransition, s.append(&.{.turn_cancelling}));
+        _ = try s.append(&.{.{ .turn_interrupted = .cancel }});
+        try closeAndDestroy(s);
+    }
+
     fn nextMillisecond() !void {
         const start = std.Io.Timestamp.now(io, .real).toMilliseconds();
         while (std.Io.Timestamp.now(io, .real).toMilliseconds() == start) try io.sleep(.fromMilliseconds(1), .awake);
     }
 
-    test "only turns and their items move the updated time, read back past a later snapshot (D104)" {
+    test "only messages move the updated time, read back past a later snapshot (D110)" {
         var t: TestEnv = undefined;
-        t.init(.{ .snapshot_every_bytes = 1 });
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" } });
         defer t.deinit();
         const s = try newRoot(&t);
         _ = try s.append(&.{ .turn_started, item });
@@ -2932,6 +3042,98 @@ const session_tests = struct {
         try testing.expectError(error.AccessDenied, n.append(&.{ .turn_started, item }));
         try testing.expectError(error.AccessDenied, n.append(&.{.turn_started}));
         try closeAndDestroy(n);
+    }
+
+    test "a close after a failed sync writes nothing and does not sync again (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        _ = try s.append(&.{ .turn_started, item });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_committed}));
+        const was_live = s.closeReport();
+        s.destroy();
+        const unsynced = t.fault.closed_unsynced;
+        t.fault.closed_unsynced = 0;
+        try testing.expect(!(try was_live));
+        try testing.expectEqual(@as(usize, 1), unsynced);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_committed });
+    }
+
+    test "a sync after another call's failed sync reports that sync's cause (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        defer {
+            closeAndDestroy(s) catch {};
+            t.fault.closed_unsynced = 0;
+        }
+        _ = try s.append(&.{ .turn_started, item });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_committed}));
+        try testing.expectError(error.ReadOnlyFileSystem, s.syncThrough(s.state.last_seq));
+        try s.syncThrough(s.synced_seq);
+        try testing.expect(!(try s.closeReport()));
+        try testing.expectEqual(@as(usize, 1), t.fault.closed_unsynced);
+    }
+
+    test "a blob stored after a failed sync reports the sync's cause and writes nothing (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        defer {
+            closeAndDestroy(s) catch {};
+            t.fault.closed_unsynced = 0;
+        }
+        _ = try s.append(&.{ .turn_started, item });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_committed}));
+        const hash = schema.blobHash("after the failed sync");
+        try testing.expectError(error.ReadOnlyFileSystem, s.putBlob("after the failed sync"));
+        try testing.expectError(error.NotFound, session_mod.readBlob(&t.env, gpa, s.id(), &hash));
+        try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_started}));
+    }
+
+    test "failedCause names the fault of a failed session, and nothing once the session is closed (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        try testing.expectEqual(@as(?storage.IoFault, null), s.failedCause());
+        t.fault.fail_error = error.NoSpace;
+        t.fault.next_write = .{ .keep = 0, .then = .fail };
+        try testing.expectError(error.NoSpaceLeft, s.append(&.{.turn_started}));
+        try testing.expectEqual(@as(?storage.IoFault, error.NoSpaceLeft), s.failedCause());
+        try closeAndDestroy(s);
+
+        const c = try newRoot(&t);
+        defer {
+            c.destroy();
+            t.fault.closed_unsynced = 0;
+        }
+        _ = try c.append(&.{ .turn_started, item, .turn_committed });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, c.close());
+        try testing.expectError(error.SessionClosed, c.append(&.{.turn_started}));
+        try testing.expectEqual(@as(?storage.IoFault, null), c.failedCause());
     }
 
     fn itemWith(refs: []const []const u8) fold.Event {
@@ -4046,12 +4248,14 @@ const session_tests = struct {
         try testing.fuzz({}, fuzzChildCopy, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_child_copy.*) });
     }
 
-    test "every saved input of the session_child_copy fuzz target starts with the length of the bytes it holds" {
-        try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_child_copy);
+    test "every saved input of the session_child_copy fuzz target starts with the length of the bytes it holds, within its buffer" {
+        try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_child_copy, child_copy_buffer_bytes);
     }
 
+    const child_copy_buffer_bytes = 512;
+
     fn fuzzChildCopy(_: void, smith: *testing.Smith) anyerror!void {
-        var buffer: [512]u8 = undefined;
+        var buffer: [child_copy_buffer_bytes]u8 = undefined;
         const len = smith.slice(&buffer);
         const tail = buffer[0..len];
         var t: TestEnv = undefined;

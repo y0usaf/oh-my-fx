@@ -27,7 +27,7 @@ const Allocator = std.mem.Allocator;
 pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
     const context: *anyopaque = @ptrCast(@constCast(definition));
     return .{
-        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model, .declares_effort_levels = true },
+        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model },
         .title_model = definition.title_model,
         .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol), .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm, .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic },
         .model_catalog = model_catalog_provider(definition),

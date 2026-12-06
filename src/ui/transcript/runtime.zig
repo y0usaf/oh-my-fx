@@ -247,8 +247,8 @@ const CommittedTranscriptAnchor = struct {
     layout_id: u64,
     measured_history_origin: ?transcript_painter.MeasuredHistoryOrigin = null,
     row_provenance: []transcript_blocks.RowProvenance = &.{},
-    normal_buffer_recovery_pending: bool = false,
-    history_catchup_pending: bool = false,
+    normal_buffer_recovery_pending: bool,
+    history_catchup_pending: bool,
     flow_boundaries: FlowBoundaries = .{},
 
     fn deinit(self: *CommittedTranscriptAnchor, alloc: Allocator) void {
@@ -344,6 +344,36 @@ const ResetKeptFlow = struct {
     }
 };
 
+const screen_paint_resume_prefix = "\x1b[?25l";
+
+fn screenPaintResumeOffset(held: []const u8, bytes: []const u8) usize {
+    if (held.len == 0 or !std.mem.startsWith(u8, bytes, held)) return 0;
+    return held.len;
+}
+
+fn lastScreenPaintRowStart(bytes: []const u8, from: usize, reached: usize) usize {
+    var index = reached;
+    while (index > from) : (index -= 1) {
+        if (isScreenPaintRowStart(bytes, index)) return index;
+    }
+    return from;
+}
+
+fn isScreenPaintRowStart(bytes: []const u8, index: usize) bool {
+    const reset_style = "\x1b[0m";
+    const before = bytes[0..index];
+    if (!std.mem.endsWith(u8, before, reset_style) and
+        !std.mem.endsWith(u8, before, reset_style ++ "\x1b[K"))
+    {
+        return false;
+    }
+    const rest = bytes[index..];
+    if (!std.mem.startsWith(u8, rest, "\x1b[")) return false;
+    var at: usize = 2;
+    while (at < rest.len and std.ascii.isDigit(rest[at])) : (at += 1) {}
+    return at > 2 and std.mem.startsWith(u8, rest[at..], ";1H");
+}
+
 fn takeCommittedFlowBoundaries(
     transition: *TranscriptTransition,
     previous: *TranscriptCommitState,
@@ -400,6 +430,21 @@ fn committedProjectionVisualOffset(anchor: CommittedTranscriptAnchor) u32 {
         anchor.visual_offset;
 }
 
+fn historyOwedBehindView(anchor: CommittedTranscriptAnchor) bool {
+    return anchor.history_catchup_pending and
+        !anchor.normal_buffer_recovery_pending and
+        anchor.visual_offset > anchor.history_visual_offset;
+}
+
+fn writtenAfterAcceptedRows(written: u32, accepted_rows: u32, total_visual_rows: u32) u32 {
+    return @min(total_visual_rows, written +| accepted_rows);
+}
+
+fn recoveryOwesRows(receipt: TranscriptRecoveryReceipt, history_visual_offset: u32, visual_offset: u32) bool {
+    return (receipt.history_catchup_pending or receipt.history_behind_live_view) and
+        history_visual_offset < visual_offset;
+}
+
 const TranscriptRecoveryReceipt = struct {
     accepted_visual_offset: u32 = 0,
     accepted_history_visual_offset: u32 = 0,
@@ -417,24 +462,22 @@ const TranscriptRecoveryReceipt = struct {
     attempt_resize_history_row_delta: ?i32 = null,
     attempt_resize_history_committed: bool = false,
     projection_rebase_pending: bool = false,
-    tracks_semantic_progress: bool = false,
+    tracks_semantic_progress: bool,
     flow: []u8 = &.{},
     flow_owned: bool = true,
     retention_identity: source_preparation.RetentionIdentity = .{},
-    presentation_resume_bytes: []u8 = &.{},
-    presentation_pending_wrap: bool = false,
-    presentation_valid: bool = false,
     cursor_row: u16 = 1,
     cursor_col: u16 = 1,
     document_append_committed: bool = false,
     measured_history_origin: ?transcript_painter.MeasuredHistoryOrigin = null,
     row_provenance: []transcript_blocks.RowProvenance = &.{},
-    normal_buffer_recovery_pending: bool = false,
+    normal_buffer_recovery_pending: bool,
+    history_catchup_pending: bool,
+    history_behind_live_view: bool,
 
     fn deinit(self: *TranscriptRecoveryReceipt, alloc: Allocator) void {
         self.retention_identity.deinit(alloc);
         if (self.flow_owned and self.flow.len > 0) alloc.free(self.flow);
-        if (self.presentation_resume_bytes.len > 0) alloc.free(self.presentation_resume_bytes);
         if (self.row_provenance.len > 0) alloc.free(self.row_provenance);
         self.* = undefined;
     }
@@ -462,6 +505,8 @@ test "kept presentation states are refused once the bytes before them change" {
     runtime.layout.cols = 40;
     const flow = "one\ntwo\nthree\nfour\n";
     runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, flow),
         .visual_offset = 0,
         .history_visual_offset = 0,
@@ -510,6 +555,7 @@ test "retention rebase carries stable and recovering source boundaries" {
         defer runtime.deinit(alloc);
         const flow = try alloc.dupe(u8, before.bytes);
         runtime.transcript_commit_state = if (recovering) .{ .recovering = .{
+            .normal_buffer_recovery_pending = false,
             .flow = flow,
             .accepted_visual_offset = 4,
             .accepted_history_visual_offset = 3,
@@ -521,7 +567,12 @@ test "retention rebase carries stable and recovering source boundaries" {
             .attempt_cols = 80,
             .remaining_semantic_rows = 2,
             .remaining_semantic_progress_rows = 1,
+            .tracks_semantic_progress = false,
+            .history_catchup_pending = false,
+            .history_behind_live_view = false,
         } } else .{ .stable = .{
+            .history_catchup_pending = false,
+            .normal_buffer_recovery_pending = false,
             .flow = flow,
             .visual_offset = 4,
             .history_visual_offset = 3,
@@ -579,6 +630,8 @@ test "retention rebase keeps the presentation states before a rewritten tail" {
     defer runtime.deinit(alloc);
     runtime.layout.cols = 80;
     runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, before.bytes),
         .visual_offset = 0,
         .history_visual_offset = 0,
@@ -617,6 +670,7 @@ test "retention rebase recovery rejects the removed entry partial-row endpoint" 
     var mapping = try source_preparation.RetentionRebase.init(alloc, &before, &after);
     defer mapping.deinit(alloc);
     var runtime = TranscriptRuntime{ .detached_commit_alloc = alloc, .transcript_commit_state = .{ .recovering = .{
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, before.bytes),
         .accepted_visual_offset = 2,
         .accepted_history_visual_offset = 2,
@@ -626,6 +680,9 @@ test "retention rebase recovery rejects the removed entry partial-row endpoint" 
         .attempt_cols = 3,
         .attempt_visual_offset = 2,
         .attempt_total_visual_rows = 6,
+        .tracks_semantic_progress = false,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
     } } };
     defer runtime.deinit(alloc);
     try runtime.rebaseRetainedTranscript(alloc, mapping, .{});
@@ -663,9 +720,10 @@ pub const TranscriptScrollFacts = struct {
     geometry_rebase: bool = false,
     recovery_rebase: bool = false,
     recovery_progress_compatible: bool = false,
-    recovery_tracks_semantic_progress: bool = false,
+    recovery_tracks_semantic_progress: bool,
     recovery_projection_deferred: bool = false,
-    finality_hold: bool = false,
+    history_behind_live_view: bool,
+    finality_hold: bool,
 };
 
 pub const RetainedTranscriptBody = render_engine.frame_retention.RetainedTranscriptBody;
@@ -686,24 +744,22 @@ const MaterializedEndpoint = struct {
 pub const TranscriptTransition = struct {
     scroll_plan: render_engine.frame_scroll_plan.FrameScrollPlan,
     document_append: render_engine.frame_scroll_plan.FrameDocumentAppend,
-    history_settle_pending: bool = false,
+    history_settle_pending: bool,
     document_append_bytes: []u8 = &.{},
     resize_reflow_rows: u16 = 0,
     semantic_rows: u32 = 0,
     semantic_progress_rows: u32 = 0,
     recovery_rebase: bool = false,
     recovery_progress_compatible: bool = false,
-    recovery_tracks_semantic_progress: bool = false,
+    recovery_tracks_semantic_progress: bool,
     recovery_projection_deferred: bool = false,
+    history_behind_live_view: bool,
     body_disposition: TranscriptBodyDisposition = .paint,
     target_flow: []u8,
     presentation_flow: []u8 = &.{},
     target_flow_owned: bool = true,
     retention_identity: source_preparation.RetentionIdentity = .{},
     borrows_full_page: bool = false,
-    presentation_resume_bytes: []u8 = &.{},
-    presentation_pending_wrap: bool = false,
-    presentation_valid: bool = false,
     flow_boundaries: FlowBoundaries = .{},
     target_cache: std.ArrayList(u8),
     target_cache_unchanged: bool = false,
@@ -726,15 +782,14 @@ pub const TranscriptTransition = struct {
     trace_visible_rows: u16,
     measured_history_origin: ?transcript_painter.MeasuredHistoryOrigin = null,
     row_provenance: []transcript_blocks.RowProvenance = &.{},
-    normal_buffer_recovery_pending: bool = false,
-    history_catchup_pending: bool = false,
+    normal_buffer_recovery_pending: bool,
+    history_catchup_pending: bool,
     consumed: bool = false,
 
     pub fn deinit(self: *TranscriptTransition, alloc: Allocator) void {
         self.retention_identity.deinit(alloc);
         if (self.target_flow_owned and self.target_flow.len > 0) alloc.free(self.target_flow);
         alloc.free(self.presentation_flow);
-        if (self.presentation_resume_bytes.len > 0) alloc.free(self.presentation_resume_bytes);
         self.flow_boundaries.deinit(alloc);
         if (self.document_append_bytes.len > 0) {
             alloc.free(self.document_append_bytes);
@@ -2156,6 +2211,7 @@ test "committed transcript source is not cached while released rows are still pu
     identity.publication_entries = try alloc.dupe(u32, &.{id});
     identity.publication_release_floor = 1;
     runtime.transcript_commit_state = .{ .recovering = .{
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, flow.bytes),
         .retention_identity = identity,
         .attempt_cols = 40,
@@ -2163,7 +2219,8 @@ test "committed transcript source is not cached while released rows are still pu
         .materialized_visual_rows = 1,
         .materialized_flow_len = flow.bytes.len,
         .tracks_semantic_progress = true,
-        .presentation_valid = true,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
     } };
     identity = .{};
 
@@ -2184,6 +2241,32 @@ test "committed transcript source is not cached while released rows are still pu
         );
         try std.testing.expectEqual(!published, cached != null);
     }
+}
+
+test "a source cached for a new content revision drops the sources of older revisions" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
+    runtime.layout.cols = 40;
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row-0\n", .unknown_raw);
+    var narrow = try runtime.cachedTranscriptSource(alloc);
+    narrow.deinit(alloc);
+    runtime.layout.cols = 41;
+    var wide = try runtime.cachedTranscriptSource(alloc);
+    wide.deinit(alloc);
+    const first_revision = runtime.notebook.full_transcript_content_revision;
+    try std.testing.expect(runtime.notebook.compact_transcript_source_cache.find(first_revision, 40, false) != null);
+    try std.testing.expect(runtime.notebook.compact_transcript_source_cache.find(first_revision, 41, false) != null);
+
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row-1\n", .unknown_raw);
+    try std.testing.expect(runtime.notebook.full_transcript_content_revision != first_revision);
+    var next = try runtime.cachedTranscriptSource(alloc);
+    next.deinit(alloc);
+    var held: usize = 0;
+    for (runtime.notebook.compact_transcript_source_cache.entries) |entry| {
+        if (entry != null) held += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), held);
 }
 
 test "compact transcript cache survives navigation and invalidates on content change" {
@@ -2343,161 +2426,57 @@ test "clearing a transcript releases compact source and installed page" {
     try std.testing.expect(runtime.full_transcript_installed_page == null);
 }
 
-test "cached compact transcript preserves pending resume flow" {
-    const alloc = std.testing.allocator;
-    var runtime = TranscriptRuntime{
-        .layout = .{
-            .rows = 8,
-            .cols = 40,
-            .content_bottom = 4,
-            .divider_top_row = 5,
-            .input_row = 6,
-            .divider_bottom_row = 7,
-            .hint_row = 8,
-        },
-        .owned_top_row = 1,
-    };
-    defer runtime.deinit(alloc);
-    _ = try runtime.appendRawTranscriptEntryClassified(
-        alloc,
-        "retained tail only\n",
-        .unknown_raw,
-    );
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, "full resume history\nretained tail only\n"),
-    );
-
-    var source = try runtime.cachedTranscriptSource(alloc);
-    defer source.deinit(alloc);
-
-    try std.testing.expect(std.mem.find(u8, source.bytes, "full resume history") != null);
-}
-
-test "an unpainted resume flow is released, and a painted transcript keeps its flow" {
-    const alloc = std.testing.allocator;
-    const flow = "resume row\n";
-
-    var painted = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
-    painted.layout.cols = 40;
-    defer painted.deinit(alloc);
-    painted.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &painted,
-        alloc,
-        try alloc.dupe(u8, flow),
-    );
-    painted.transcript_commit_state = .{ .stable = .{
-        .flow = try alloc.dupe(u8, flow),
-        .visual_offset = 0,
-        .history_visual_offset = 0,
-        .total_visual_rows = 1,
-        .selection = .{ .start_line = 0, .top_row = 1, .bottom_row = 1, .partial_skip_rows = 0, .line_count = 1 },
-        .cursor_row = 2,
-        .cursor_col = 1,
-        .occupied_last_row = 1,
-        .occupied_last_row_blank = false,
-        .layout_id = 1,
-        .flow_boundaries = .{ .replay = .{ .offset = 0, .cols = 40, .cursor_col = 1, .pending_wrap = false } },
-    } };
-    try std.testing.expectEqual(@as(usize, 0), painted.releaseUnpaintedResumeSource(alloc));
-    try std.testing.expect(painted.notebook.pending_resume_source != null);
-    try std.testing.expect(!painted.unpainted_resume_hold);
-
-    var unpainted = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
-    unpainted.layout.cols = 40;
-    defer unpainted.deinit(alloc);
-    unpainted.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &unpainted,
-        alloc,
-        try alloc.dupe(u8, flow),
-    );
-    try std.testing.expect(unpainted.transcript_commit_state == .invalid);
-    try std.testing.expectEqual(@as(usize, flow.len), unpainted.releaseUnpaintedResumeSource(alloc));
-    try std.testing.expect(unpainted.notebook.pending_resume_source == null);
-    try std.testing.expect(unpainted.unpainted_resume_hold);
-}
-
-const PendingBuildProbe = struct {
-    polls: usize = 0,
-    pending_after: ?usize = null,
-
-    fn pending(context: *anyopaque) bool {
-        const self: *PendingBuildProbe = @ptrCast(@alignCast(context));
-        self.polls += 1;
-        return if (self.pending_after) |limit| self.polls >= limit else false;
-    }
-};
-
-test "pending resume source publishes its line index once" {
+test "an installed resume flow serves frames from the cache until its entries change" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
     runtime.layout.cols = 40;
     defer runtime.deinit(alloc);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "resumed row\n", .unknown_raw);
 
-    var flow: std.ArrayList(u8) = .empty;
-    defer flow.deinit(alloc);
-    for (0..5_000) |_| try flow.appendSlice(alloc, "resume row\n");
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
+    var installed = try source_preparation.prepareFullTranscriptViewportSource(
         &runtime,
         alloc,
-        try flow.toOwnedSlice(alloc),
+        try alloc.dupe(u8, "installed flow\n"),
     );
-    const flow_ptr = runtime.pendingResumeFlow().ptr;
+    try installed.ensureLineIndex(alloc);
+    runtime.adoptInstalledFlowSource(alloc, installed);
+    try std.testing.expect(runtime.installed_flow_unwritten);
 
-    var cancelled_probe = PendingBuildProbe{ .pending_after = 1 };
-    var cancelled = build_checkpoint.BuildCheckpoint.init(
-        &cancelled_probe,
-        PendingBuildProbe.pending,
-    );
-    try std.testing.expectError(
-        error.InputPending,
-        runtime.pendingResumeSourceInterruptible(alloc, &cancelled),
-    );
-    try std.testing.expectEqual(@as(usize, 0), runtime.notebook.pending_resume_source.?.hard_line_starts.len);
-    try std.testing.expectEqual(flow_ptr, runtime.pendingResumeFlow().ptr);
-
-    var build_probe = PendingBuildProbe{};
-    var build = build_checkpoint.BuildCheckpoint.init(&build_probe, PendingBuildProbe.pending);
-    const source = (try runtime.pendingResumeSourceInterruptible(alloc, &build)).?;
-    const source_ptr = source;
-    const index_ptr = source.hard_line_starts.ptr;
-    try std.testing.expect(source.hard_line_starts.len > 0);
-
-    runtime.layout.cols = 41;
-    var resize_probe = PendingBuildProbe{ .pending_after = 2 };
-    var resize = build_checkpoint.BuildCheckpoint.init(&resize_probe, PendingBuildProbe.pending);
-    try std.testing.expectError(
-        error.InputPending,
-        runtime.pendingResumeSourceInterruptible(alloc, &resize),
-    );
-    try std.testing.expectEqual(source_ptr, &runtime.notebook.pending_resume_source.?);
-    try std.testing.expectEqual(@as(u16, 40), runtime.notebook.pending_resume_source.?.cols);
-    runtime.layout.cols = 40;
-
-    for (0..3) |_| {
-        var reuse_probe = PendingBuildProbe{};
-        var reuse = build_checkpoint.BuildCheckpoint.init(&reuse_probe, PendingBuildProbe.pending);
-        const reused = (try runtime.pendingResumeSourceInterruptible(alloc, &reuse)).?;
-        try std.testing.expectEqual(source_ptr, reused);
-        try std.testing.expectEqual(index_ptr, reused.hard_line_starts.ptr);
-        try std.testing.expectEqual(@as(usize, 1), reuse_probe.polls);
+    {
+        var source = try runtime.cachedTranscriptSource(alloc);
+        defer source.deinit(alloc);
+        try std.testing.expectEqualStrings("installed flow\n", source.bytes);
+        try std.testing.expect(source.hard_line_starts.len > 0);
     }
 
-    var metrics: Metrics = .{};
-    var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "later row\n", .unknown_raw);
+    var source = try runtime.cachedTranscriptSource(alloc);
+    defer source.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "installed flow") == null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "later row") != null);
+    try std.testing.expect(runtime.installed_flow_unwritten);
+}
+
+test "an installed resume flow prepared at another width still owes every row" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
+    runtime.layout.cols = 40;
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "resumed row\n", .unknown_raw);
+    runtime.layout.cols = 41;
+    const installed = try source_preparation.prepareFullTranscriptViewportSource(
+        &runtime,
         alloc,
-        &metrics,
-        source,
-        .{ .top = 1, .bottom = 4 },
+        try alloc.dupe(u8, "installed flow\n"),
     );
-    defer prepared.deinit(alloc);
-    try std.testing.expectEqual(source.transcript_visible_lines.ptr, prepared.sourceVisibleLines().ptr);
-    try std.testing.expectEqual(source.transcript_line_visual_rows.ptr, prepared.sourceVisualRows().ptr);
-    try std.testing.expectEqual(
-        source.transcript_visual_row_offsets[source.transcript_visual_row_offsets.len - 1],
-        prepared.sourceTotalVisualRows(),
-    );
+    runtime.layout.cols = 40;
+    runtime.adoptInstalledFlowSource(alloc, installed);
+    try std.testing.expect(runtime.installed_flow_unwritten);
+
+    var source = try runtime.cachedTranscriptSource(alloc);
+    defer source.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "resumed row") != null);
+    try std.testing.expectEqual(@as(u16, 40), source.cols);
 }
 
 test "full transcript staging keeps its selected viewport visible during resize recovery" {
@@ -5118,12 +5097,15 @@ pub fn wrapAssistantText(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
 
 const default_command_output_block_cap: usize = 1024 * 1024;
 const full_transcript_snapshot_clone_max_bytes: usize = 8 * 1024 * 1024;
-const resume_publication_rows_per_frame: u32 = 64;
+pub const history_bytes_per_frame: usize = 128 * 1024;
+pub const min_test_history_bytes_per_frame: usize = 256;
+const history_slice_bytes_env = "FX_TEST_HISTORY_SLICE_BYTES";
 
-const ResumePublicationBatch = enum {
-    paced,
-    rest,
-};
+pub fn historySliceBytesFromValue(value: ?[]const u8) usize {
+    const text = value orelse return history_bytes_per_frame;
+    const parsed = std.fmt.parseInt(usize, text, 10) catch return history_bytes_per_frame;
+    return std.math.clamp(parsed, min_test_history_bytes_per_frame, history_bytes_per_frame);
+}
 
 pub const PaintTraceState = struct {
     transcript_top: u16 = 0,
@@ -5292,6 +5274,12 @@ const CompactTranscriptSourceCache = struct {
         alloc: Allocator,
         replacement: CachedCompactTranscriptSource,
     ) *TranscriptPreparationSource {
+        for (&self.entries) |*entry| {
+            if (entry.*) |*cached| if (cached.content_revision != replacement.content_revision) {
+                cached.source.deinit(alloc);
+                entry.* = null;
+            };
+        }
         var index = self.next_replacement;
         for (self.entries, 0..) |entry, candidate| {
             if (entry == null) {
@@ -5343,7 +5331,6 @@ test "render diagnostic commit skips unchanged same-row paints" {
 
 pub const TranscriptNotebook = struct {
     transcript: std.ArrayList(u8) = .empty,
-    pending_resume_source: ?TranscriptPreparationSource = null,
     folded_command_blocks: std.ArrayList(FoldedCommandBlock) = .empty,
     command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
     full_transcript_content_revision: u64 = 0,
@@ -5377,8 +5364,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "publication_projection_invalid",
     "transcript_band_dirty",
     "has_painted_transcript",
-    "unpainted_resume_hold",
-    "resume_handoff_repaint_pending",
+    "installed_flow_unwritten",
     "last_visible_transcript_top_row",
     "last_visible_transcript_start_line",
     "last_visible_transcript_partial_skip_rows",
@@ -5403,6 +5389,7 @@ const transcript_slot_fields = [_][:0]const u8{
 const transcript_screen_fields = [_][:0]const u8{
     "stdout_file",
     "test_frame_sink",
+    "test_tty",
     "sync_updates_enabled",
     "history_reset_uses_ris",
     "layout",
@@ -5443,6 +5430,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "file_link_root",
     "saved_calls_root",
     "painting",
+    "history_slice_bytes",
     "footer_viewport",
     "extra_input_rows",
     "footer_reserved_base_rows",
@@ -5456,6 +5444,8 @@ const transcript_screen_fields = [_][:0]const u8{
     "last_paint_bottom_reserved_rows",
     "shadow_vt",
     "shadow_vt_alloc",
+    "terminal_owed",
+    "screen_paint_cut",
     "detached_commit_alloc",
     "ui_observer",
 };
@@ -5505,6 +5495,7 @@ pub const TranscriptRuntime = struct {
     assistant_tail: std.ArrayList(render_engine.transcript_blocks.TranscriptEntry) = .empty,
     stdout_file: std.Io.File = std.Io.File.stdout(),
     test_frame_sink: if (@import("builtin").is_test) ?render_engine.terminal_diff.FrameSink else void = if (@import("builtin").is_test) null else {},
+    test_tty: if (@import("builtin").is_test) ?*transcript_io.TestTty else void = if (@import("builtin").is_test) null else {},
     sync_updates_enabled: bool = true,
     history_reset_uses_ris: bool = false,
     layout: Layout = undefined,
@@ -5566,8 +5557,8 @@ pub const TranscriptRuntime = struct {
     painting: bool = false,
     transcript_band_dirty: bool = false,
     has_painted_transcript: bool = false,
-    unpainted_resume_hold: bool = false,
-    resume_handoff_repaint_pending: bool = false,
+    installed_flow_unwritten: bool = false,
+    history_slice_bytes: ?usize = null,
     footer_viewport: footer_viewport_runtime.FooterViewport = .{},
     extra_input_rows: u16 = 0,
     footer_reserved_base_rows: u16 = 3,
@@ -5592,6 +5583,8 @@ pub const TranscriptRuntime = struct {
     replaceable_row: u16 = 1,
     shadow_vt: ?*vt_emulator.Grid = null,
     shadow_vt_alloc: ?Allocator = null,
+    terminal_owed: transcript_io.OwedBytes = .{},
+    screen_paint_cut: std.ArrayList(u8) = .empty,
     detached_commit_alloc: ?Allocator = null,
     ui_observer: render_engine.ui_observer.UiObserver = .{},
 
@@ -5637,10 +5630,6 @@ pub const TranscriptRuntime = struct {
         }
     }
 
-    pub fn slotLeftScreen(slot: *TranscriptSlot) void {
-        slot.resume_handoff_repaint_pending = false;
-    }
-
     pub fn deinitSlot(slot: *TranscriptSlot, alloc: Allocator) void {
         var holder: TranscriptRuntime = .{};
         holder.swapSlot(slot);
@@ -5656,6 +5645,7 @@ pub const TranscriptRuntime = struct {
 
     pub fn deinit(self: *TranscriptRuntime, alloc: Allocator) void {
         self.disableShadowVt();
+        self.screen_paint_cut.deinit(alloc);
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
         self.discardInstalledFullTranscriptPage();
@@ -5667,7 +5657,6 @@ pub const TranscriptRuntime = struct {
         for (self.notebook.tool_details.items) |*detail| detail.deinit(alloc);
         self.notebook.tool_details.deinit(alloc);
         self.notebook.transcript.deinit(alloc);
-        _ = self.releasePendingResumeSource(alloc);
         for (self.notebook.folded_command_blocks.items) |*block| block.deinit(alloc);
         self.notebook.folded_command_blocks.deinit(alloc);
         for (self.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
@@ -5811,23 +5800,9 @@ pub const TranscriptRuntime = struct {
         self.staged_assistant_tails.clearRetainingCapacity();
     }
 
-    fn releasePendingResumeSource(self: *TranscriptRuntime, alloc: Allocator) usize {
-        var source = self.notebook.pending_resume_source orelse return 0;
-        const released_bytes = source.bytes.len;
-        source.deinit(alloc);
-        self.notebook.pending_resume_source = null;
-        return released_bytes;
-    }
-
-    pub fn releaseUnpaintedResumeSource(self: *TranscriptRuntime, alloc: Allocator) usize {
-        if (self.transcript_commit_state != .invalid) return 0;
-        const released = self.releasePendingResumeSource(alloc);
-        if (released > 0) self.unpainted_resume_hold = true;
-        return released;
-    }
-
-    pub fn pendingResumeFlow(self: *const TranscriptRuntime) []const u8 {
-        return if (self.notebook.pending_resume_source) |*source| source.bytes else &.{};
+    fn installedFlowStartsUnwritten(self: *const TranscriptRuntime) bool {
+        if (!self.installed_flow_unwritten) return false;
+        return self.terminal_reset_pending or self.transcript_commit_state != .stable;
     }
 
     pub fn committedRowProvenance(
@@ -6370,14 +6345,6 @@ pub const TranscriptRuntime = struct {
         if (self.pending_session_scrollback_handoff) |pending| {
             debug_trace.logf("scroll", "session_scrollback_handoff_discard remaining_rows={d} reason=transcript_clear", .{pending.remaining_rows});
             self.pending_session_scrollback_handoff = null;
-        }
-        const pending_resume_bytes = self.releasePendingResumeSource(alloc);
-        if (pending_resume_bytes > 0) {
-            debug_trace.logf(
-                "session",
-                "dropping pending resume flow during transcript clear bytes={d}",
-                .{pending_resume_bytes},
-            );
         }
         self.notebook.lifecycle_state.deinit(alloc);
         self.notebook.worker_status.reset();
@@ -8115,12 +8082,8 @@ pub const TranscriptRuntime = struct {
     pub fn transcriptWindowScreenCleared(self: *TranscriptRuntime, alloc: Allocator) !void {
         const window = if (self.transcript_window) |*value| value else return;
         if (window.pending_drops.items.len == 0) return;
-        if (self.notebook.pending_resume_source != null) {
-            debug_trace.logf("transcript_window", "screen cleared: keeping held drops entries={d} reason=resume_source_pending", .{window.pending_drops.items.len});
-            return;
-        }
-        if (self.unpainted_resume_hold) {
-            debug_trace.logf("transcript_window", "screen cleared: keeping held drops entries={d} reason=unpainted_resume", .{window.pending_drops.items.len});
+        if (self.installed_flow_unwritten) {
+            debug_trace.logf("transcript_window", "screen cleared: keeping held drops entries={d} reason=resumed_flow_unwritten", .{window.pending_drops.items.len});
             return;
         }
         const hold: TranscriptWindowDropHold = .none;
@@ -8148,7 +8111,7 @@ pub const TranscriptRuntime = struct {
 
     fn transcriptWindowDropHold(self: *TranscriptRuntime, alloc: Allocator) !TranscriptWindowDropHold {
         if (self.fullTranscriptActive()) return .all;
-        if (self.notebook.pending_resume_source != null or self.resume_handoff_repaint_pending or self.unpainted_resume_hold) return .all;
+        if (self.installed_flow_unwritten) return .all;
         const history = switch (self.transcript_commit_state) {
             .invalid => return .none,
             .stable => |anchor| anchor.history_visual_offset,
@@ -8879,6 +8842,9 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn initViewportWithReservedRows(self: *TranscriptRuntime, metrics: *Metrics, requested_start_row: u16, min_body_rows: u16) !void {
+        if (self.history_slice_bytes == null) {
+            self.history_slice_bytes = historySliceBytesFromValue(io_mod.getenv(history_slice_bytes_env));
+        }
         return transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, min_body_rows);
     }
 
@@ -8891,6 +8857,7 @@ pub const TranscriptRuntime = struct {
         );
         const min_body_rows = self.min_visible_viewport_rows;
         self.reflow_clear_guard_rows = 0;
+        self.forgetScreenPaintCut();
         self.resize_history_row_delta = null;
         self.viewport_clear_pending = false;
         self.render_requests.clearPendingInvalidations();
@@ -9125,8 +9092,13 @@ pub const TranscriptRuntime = struct {
 
     pub fn historyCatchupPending(self: *const TranscriptRuntime) bool {
         return switch (self.transcript_commit_state) {
-            .invalid, .recovering => false,
+            .invalid => false,
             .stable => |anchor| anchor.history_catchup_pending,
+            .recovering => |receipt| recoveryOwesRows(
+                receipt,
+                receipt.accepted_history_visual_offset,
+                receipt.accepted_visual_offset,
+            ),
         };
     }
 
@@ -9221,7 +9193,6 @@ pub const TranscriptRuntime = struct {
                     .recovering => |*receipt| {
                         receipt.projection_rebase_pending = true;
                         receipt.materialized_flow_len = null;
-                        receipt.presentation_valid = false;
                     },
                     .invalid => unreachable,
                 }
@@ -9348,7 +9319,9 @@ pub const TranscriptRuntime = struct {
                 const mapped_history = retainedHistoryOffset(mapping, retained_identity, anchor.history_visual_offset);
                 const new_start = mapping.retained.byteAtVisualOffset(mapped_history);
                 anchor.flow_materialized = anchor.flow_materialized and std.mem.eql(u8, mapping.before.bytes[old_start..], mapping.retained.bytes[new_start..]);
-                if (!anchor.flow_materialized) anchor.normal_buffer_recovery_pending = true;
+                if (!anchor.flow_materialized and !historyOwedBehindView(anchor.*)) {
+                    anchor.normal_buffer_recovery_pending = true;
+                }
                 keepFlowBoundariesHeld(alloc, &anchor.flow_boundaries, anchor.flow, retained_flow);
                 alloc.free(anchor.flow);
                 anchor.flow = retained_flow;
@@ -9368,7 +9341,6 @@ pub const TranscriptRuntime = struct {
                     if (old_start > end or new_start > new_end or !std.mem.eql(u8, mapping.before.bytes[old_start..end], mapping.retained.bytes[new_start..new_end])) {
                         debug_trace.logf("scroll", "retention invalidated materialized endpoint after projection change", .{});
                         receipt.materialized_flow_len = null;
-                        receipt.presentation_valid = false;
                     }
                 }
                 if (receipt.flow_owned) alloc.free(receipt.flow);
@@ -9491,7 +9463,9 @@ pub const TranscriptRuntime = struct {
                                 "action=preserve reason={s} old_bytes={d} new_bytes={d} view={d} history={d} rows={d} start={d} layout={x} recovery={}->true catchup={}",
                                 .{ reason, anchor.flow.len, rendered_flow.len, anchor.visual_offset, anchor.history_visual_offset, anchor.total_visual_rows, anchor.selection.start_line, anchor.layout_id, anchor.normal_buffer_recovery_pending, anchor.history_catchup_pending },
                             );
-                            anchor.normal_buffer_recovery_pending = true;
+                            if (!historyOwedBehindView(anchor.*)) {
+                                anchor.normal_buffer_recovery_pending = true;
+                            }
                             return;
                         }
                     }
@@ -9607,17 +9581,8 @@ pub const TranscriptRuntime = struct {
         resize_reflow_rows: u16,
         semantic_rows: u32,
         semantic_progress_rows: u32,
-        batch: ResumePublicationBatch,
     ) u16 {
-        const semantic_cap = if (self.notebook.pending_resume_source != null and batch == .paced)
-            resume_publication_rows_per_frame
-        else
-            std.math.maxInt(u32);
-        const planned = frameInlineScrollBudgetCapped(
-            resize_reflow_rows,
-            semantic_rows,
-            semantic_cap,
-        );
+        const planned = frameInlineScrollBudget(resize_reflow_rows, semantic_rows);
         if (semantic_rows == 0) return planned;
 
         const materialized = self.materializedTranscriptProjection(
@@ -9629,7 +9594,7 @@ pub const TranscriptRuntime = struct {
                 return frameInlineScrollBudgetCapped(
                     resize_reflow_rows,
                     semantic_rows,
-                    @min(projection.visual_rows, semantic_cap),
+                    projection.visual_rows,
                 );
             }
         }
@@ -9659,7 +9624,7 @@ pub const TranscriptRuntime = struct {
         return frameInlineScrollBudgetCapped(
             resize_reflow_rows,
             semantic_rows,
-            @min(projection.visual_rows, semantic_cap),
+            projection.visual_rows,
         );
     }
 
@@ -9753,7 +9718,7 @@ pub const TranscriptRuntime = struct {
                 if (restore_projection) {
                     facts.semantic_rows = 0;
                     facts.semantic_progress_rows = 0;
-                    facts.planned_rows = self.plannedTranscriptRows(prepared, facts.source_visual_offset, facts.resize_reflow_rows, 0, 0, .paced);
+                    facts.planned_rows = self.plannedTranscriptRows(prepared, facts.source_visual_offset, facts.resize_reflow_rows, 0, 0);
                 }
             }
         }
@@ -9777,6 +9742,9 @@ pub const TranscriptRuntime = struct {
             return .{
                 .target_visual_offset = target_offset,
                 .recovery_rebase = true,
+                .recovery_tracks_semantic_progress = false,
+                .history_behind_live_view = false,
+                .finality_hold = false,
             };
         }
         const anchor = switch (self.transcript_commit_state) {
@@ -9816,22 +9784,12 @@ pub const TranscriptRuntime = struct {
                     0
                 else
                     receipt.remaining_resize_reflow_rows;
-                const finish_at_new_top = self.notebook.pending_resume_source != null and
-                    source_equal and
-                    recovery_progress_compatible and
-                    recovery_tracks_semantic_progress and
-                    receipt.remaining_semantic_progress_rows > 0 and
-                    target_offset > receipt.attempt_visual_offset;
-                const retained_semantic_rows = if (finish_at_new_top)
-                    target_offset -| receipt.accepted_history_visual_offset
-                else if (source_compatible)
+                const retained_semantic_rows = if (source_compatible)
                     receipt.remaining_semantic_rows
                 else
                     0;
                 const retained_semantic_progress_rows =
-                    if (finish_at_new_top)
-                        target_offset -| receipt.accepted_visual_offset
-                    else if (recovery_progress_compatible and
+                    if (recovery_progress_compatible and
                     recovery_tracks_semantic_progress)
                         receipt.remaining_semantic_progress_rows
                     else
@@ -9839,13 +9797,16 @@ pub const TranscriptRuntime = struct {
                 const candidate_semantic_rows = retained_semantic_rows + growth_rows;
                 const candidate_semantic_progress_rows =
                     retained_semantic_progress_rows + growth_rows;
-                const rebase_owes_nothing = receipt.projection_rebase_pending and
-                    !receipt.tracks_semantic_progress;
+                const rebase_owes_nothing = (receipt.projection_rebase_pending and
+                    !receipt.tracks_semantic_progress) or receipt.history_behind_live_view;
                 if (rebase_owes_nothing and candidate_semantic_rows > 0) {
                     debug_trace.logf(
                         "scroll",
-                        "transcript_recovery_debt_deferred semantic_rows={d} reason=projection_rebase_untracked",
-                        .{candidate_semantic_rows},
+                        "transcript_recovery_debt_deferred semantic_rows={d} reason={s}",
+                        .{
+                            candidate_semantic_rows,
+                            if (receipt.history_behind_live_view) "history_behind_live_view" else "projection_rebase_untracked",
+                        },
                     );
                 }
                 const semantic_rows, const semantic_progress_rows = if (rebase_owes_nothing)
@@ -9881,8 +9842,11 @@ pub const TranscriptRuntime = struct {
                     candidate_semantic_rows,
                     candidate_semantic_progress_rows,
                 };
-                const acknowledged_visual_offset =
-                    receipt.accepted_visual_offset + semantic_progress_rows;
+                const acknowledged_visual_offset = writtenAfterAcceptedRows(
+                    receipt.accepted_visual_offset,
+                    semantic_progress_rows,
+                    target_total_visual_rows,
+                );
                 const recovery_projection_deferred = recovery_progress_compatible and
                     recovery_tracks_semantic_progress and
                     transcript_painter.preparedTranscriptProjectionExceedsArea(
@@ -9899,11 +9863,10 @@ pub const TranscriptRuntime = struct {
                         resize_reflow_rows,
                         semantic_rows,
                         semantic_progress_rows,
-                        if (finish_at_new_top) .rest else .paced,
                     );
                 debug_trace.logf(
                     "scroll",
-                    "transcript_transition_plan source_state=recovering source_visual_offset={d} attempt_visual_offset={d} target_visual_offset={d} attempt_total_visual_rows={d} target_total_visual_rows={d} remaining_resize_reflow_rows={d} remaining_semantic_rows={d} remaining_semantic_progress_rows={d} growth_rows={d} semantic_progress_rows={d} planned_rows={d} source_compatible={s} recovery_progress_compatible={s} recovery_rebase={s} recovery_projection_deferred={s} finish_at_new_top={s}",
+                    "transcript_transition_plan source_state=recovering source_visual_offset={d} attempt_visual_offset={d} target_visual_offset={d} attempt_total_visual_rows={d} target_total_visual_rows={d} remaining_resize_reflow_rows={d} remaining_semantic_rows={d} remaining_semantic_progress_rows={d} growth_rows={d} semantic_progress_rows={d} planned_rows={d} source_compatible={s} recovery_progress_compatible={s} recovery_rebase={s} recovery_projection_deferred={s}",
                     .{
                         receipt.accepted_visual_offset,
                         receipt.attempt_visual_offset,
@@ -9920,7 +9883,6 @@ pub const TranscriptRuntime = struct {
                         if (recovery_progress_compatible) "true" else "false",
                         if (recovery_rebase) "true" else "false",
                         if (recovery_projection_deferred) "true" else "false",
-                        if (finish_at_new_top) "true" else "false",
                     },
                 );
                 return .{
@@ -9935,31 +9897,19 @@ pub const TranscriptRuntime = struct {
                     .recovery_progress_compatible = recovery_progress_compatible,
                     .recovery_tracks_semantic_progress = recovery_tracks_semantic_progress,
                     .recovery_projection_deferred = recovery_projection_deferred,
+                    .history_behind_live_view = receipt.history_behind_live_view and
+                        receipt.attempt_cols == self.layout.cols and
+                        self.resize_history_row_delta == null,
+                    .finality_hold = false,
                 };
             },
             .invalid => {
-                if (self.pendingResumeFlow().len > 0) {
-                    const semantic_rows: u32 = frameInlineScrollBudget(0, target_offset);
-                    return .{
-                        .target_visual_offset = target_offset,
-                        .semantic_rows = semantic_rows,
-                        .semantic_progress_rows = semantic_rows,
-                        .planned_rows = self.plannedTranscriptRows(
-                            prepared,
-                            0,
-                            0,
-                            semantic_rows,
-                            semantic_rows,
-                            .paced,
-                        ),
-                        .source_compatible = true,
-                        .recovery_progress_compatible = true,
-                        .recovery_tracks_semantic_progress = true,
-                    };
-                }
                 return .{
                     .target_visual_offset = target_offset,
                     .recovery_rebase = true,
+                    .recovery_tracks_semantic_progress = false,
+                    .history_behind_live_view = false,
+                    .finality_hold = false,
                 };
             },
         };
@@ -9971,14 +9921,16 @@ pub const TranscriptRuntime = struct {
             target_total_visual_rows > anchor.total_visual_rows;
         const width_stable = self.committed_frame_layout.terminal_cols == 0 or
             self.committed_frame_layout.terminal_cols == self.layout.cols;
-        const pending_resume_geometry_rebase = self.notebook.pending_resume_source != null and
-            !std.meta.eql(
-                self.committed_frame_layout.transcript_area,
-                prepared.projectionArea(),
-            );
-        const geometry_rebase = (footer_reservation_changed or pending_resume_geometry_rebase) and
+        const geometry_rebase = footer_reservation_changed and
             width_stable and
             self.resize_history_row_delta == null;
+        const committed_projection_offset = committedProjectionVisualOffset(anchor);
+        const history_behind_viewport = committed_projection_offset > anchor.history_visual_offset;
+        const owed_slice_end: u32 = if (history_behind_viewport or anchor.normal_buffer_recovery_pending)
+            anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes orelse history_bytes_per_frame)
+        else
+            std.math.maxInt(u32);
+        const geometry_history_end = @min(target_offset, owed_slice_end);
         const displaced_history_replay = if (geometry_rebase and
             replay_displaced_footer_history)
             compatibleHistoryReplayRange(
@@ -9987,7 +9939,7 @@ pub const TranscriptRuntime = struct {
                 prepared.bytes,
                 anchor.flow,
                 anchor.history_visual_offset,
-                target_offset,
+                geometry_history_end,
             )
         else
             null;
@@ -10000,29 +9952,29 @@ pub const TranscriptRuntime = struct {
             target_offset,
         );
         const releasable_advance = releasable_offset -| anchor.history_visual_offset;
-        const committed_projection_offset = committedProjectionVisualOffset(anchor);
-        const history_behind_viewport = committed_projection_offset > anchor.history_visual_offset;
+        const replay_end = @min(releasable_offset, owed_slice_end);
+        const replay_advance = replay_end -| anchor.history_visual_offset;
         const history_beyond_screen = releasable_offset > anchor.total_visual_rows;
         const geometry_history_rows: u32 = if (geometry_rebase and
             ((source_compatible and source_visual_growth) or
                 displaced_history_replay != null))
-            target_offset -| anchor.history_visual_offset
+            geometry_history_end -| anchor.history_visual_offset
         else
             0;
         const semantic_rows: u32 = if (geometry_rebase)
             geometry_history_rows
         else if (!recovery_rebase)
             if (anchor.normal_buffer_recovery_pending)
-                target_offset -| anchor.history_visual_offset
+                @min(target_offset, owed_slice_end) -| anchor.history_visual_offset
             else if (anchor.history_catchup_pending)
                 if (!history_behind_viewport or
                     self.compatibleCommittedHistoryReplayRange(
                         prepared,
                         anchor,
                         prepared.bytes,
-                        releasable_offset,
+                        replay_end,
                     ) != null)
-                    releasable_advance
+                    replay_advance
                 else
                     0
             else
@@ -10033,9 +9985,9 @@ pub const TranscriptRuntime = struct {
                 prepared,
                 anchor,
                 prepared.bytes,
-                releasable_offset,
+                replay_end,
             ) != null)
-            releasable_advance
+            replay_advance
         else
             0;
         const finality_hold = releasable_offset < target_offset or
@@ -10044,10 +9996,6 @@ pub const TranscriptRuntime = struct {
                 self.committed_frame_layout.terminal_rows == self.layout.rows and
                 self.resize_history_row_delta == null and
                 releasable_offset > anchor.history_visual_offset +| semantic_rows);
-        const semantic_progress_rows: u32 = if (source_compatible or geometry_rebase)
-            semantic_rows
-        else
-            0;
         const resize_reflow_candidate =
             self.calculateAnchorResizeReflowScrollRows(prepared.selection);
         const measured_boundary_row_pending =
@@ -10059,14 +10007,26 @@ pub const TranscriptRuntime = struct {
             resize_reflow_candidate
         else
             0;
-        const planned = self.plannedTranscriptRows(
-            prepared,
-            committed_projection_offset,
-            resize_reflow_rows,
-            semantic_rows,
-            semantic_rows,
-            .paced,
-        );
+        const replay_behind_live_view = history_behind_viewport and
+            anchor.history_catchup_pending and
+            !geometry_rebase and
+            resize_reflow_rows == 0;
+        const semantic_progress_rows: u32 = if (replay_behind_live_view)
+            0
+        else if (source_compatible or geometry_rebase)
+            semantic_rows
+        else
+            0;
+        const planned = if (replay_behind_live_view)
+            frameInlineScrollBudget(resize_reflow_rows, semantic_rows)
+        else
+            self.plannedTranscriptRows(
+                prepared,
+                committed_projection_offset,
+                resize_reflow_rows,
+                semantic_rows,
+                semantic_rows,
+            );
         if ((history_behind_viewport or history_beyond_screen) and !geometry_rebase and
             semantic_rows == 0 and releasable_advance > 0 and
             (recovery_rebase or anchor.history_catchup_pending))
@@ -10127,7 +10087,8 @@ pub const TranscriptRuntime = struct {
             .recovery_rebase = recovery_rebase,
             .finality_hold = finality_hold,
             .recovery_progress_compatible = !recovery_rebase,
-            .recovery_tracks_semantic_progress = source_compatible or geometry_rebase,
+            .recovery_tracks_semantic_progress = !replay_behind_live_view and (source_compatible or geometry_rebase),
+            .history_behind_live_view = replay_behind_live_view and semantic_rows > 0,
         };
     }
 
@@ -10334,7 +10295,6 @@ pub const TranscriptRuntime = struct {
         source_endpoint_cursor_col: u16,
         destructive_invalidation: bool,
         activity_overlay_active: bool,
-        borrows_pending_resume: bool,
 
         pub fn selection(self: ResolvedTranscriptTarget) ViewportSelection {
             return self.target.selection;
@@ -10410,7 +10370,10 @@ pub const TranscriptRuntime = struct {
             self.resize_history_row_delta == null and
             !destructive_invalidation and
             target.visual_offset >= target.history_visual_offset and
-            scroll_facts.target_visual_offset < committedProjectionVisualOffset(anchor);
+            scroll_facts.target_visual_offset < if (historyOwedBehindView(anchor))
+                anchor.history_visual_offset
+            else
+                committedProjectionVisualOffset(anchor);
     }
 
     fn semanticProgressNeedsStaging(
@@ -10476,9 +10439,10 @@ pub const TranscriptRuntime = struct {
         var target = TransitionTarget.init(prepared, scroll_facts);
         switch (self.transcript_commit_state) {
             .stable => |anchor| {
-                target.history_visual_offset = @min(
+                target.history_visual_offset = writtenAfterAcceptedRows(
+                    anchor.history_visual_offset,
+                    accepted_semantic_rows,
                     target.total_visual_rows,
-                    anchor.history_visual_offset +| accepted_semantic_rows,
                 );
                 target.normal_buffer_recovery_pending =
                     anchor.normal_buffer_recovery_pending;
@@ -10522,7 +10486,11 @@ pub const TranscriptRuntime = struct {
                         self.layout,
                         prepared,
                         projection_area,
-                        scroll_facts.source_visual_offset + accepted_semantic_progress_rows,
+                        writtenAfterAcceptedRows(
+                            scroll_facts.source_visual_offset,
+                            accepted_semantic_progress_rows,
+                            target.total_visual_rows,
+                        ),
                     );
                 }
                 if (target.body_disposition == .paint and
@@ -10598,16 +10566,19 @@ pub const TranscriptRuntime = struct {
                 }
             },
             .recovering => |receipt| {
-                target.history_visual_offset = @min(
+                target.history_visual_offset = writtenAfterAcceptedRows(
+                    receipt.accepted_history_visual_offset,
+                    accepted_semantic_rows,
                     target.total_visual_rows,
-                    receipt.accepted_history_visual_offset +| accepted_semantic_rows,
                 );
                 target.normal_buffer_recovery_pending =
                     receipt.normal_buffer_recovery_pending;
                 if (scroll_facts.publication_hold == .none and recoveringCanAdvanceSemanticProgress(scroll_facts)) {
-                    target.visual_offset =
-                        scroll_facts.source_visual_offset +
-                        accepted_semantic_progress_rows;
+                    target.visual_offset = writtenAfterAcceptedRows(
+                        scroll_facts.source_visual_offset,
+                        accepted_semantic_progress_rows,
+                        target.total_visual_rows,
+                    );
                     if (accepted_semantic_progress_rows <
                         scroll_facts.semantic_progress_rows)
                     {
@@ -10633,6 +10604,11 @@ pub const TranscriptRuntime = struct {
                         target.usePreparedProjection(prepared);
                     }
                 }
+                target.history_catchup_pending = recoveryOwesRows(
+                    receipt,
+                    target.history_visual_offset,
+                    target.visual_offset,
+                );
                 if (receipt.remaining_semantic_rows +| receipt.dropped_semantic_rows >
                     accepted_semantic_rows and
                     receipt.remaining_resize_reflow_rows == 0 and
@@ -10669,11 +10645,20 @@ pub const TranscriptRuntime = struct {
                 );
             },
         }
+        if (self.installedFlowStartsUnwritten()) {
+            target.history_visual_offset = 0;
+            target.history_catchup_pending = target.visual_offset > 0;
+            target.normal_buffer_recovery_pending = false;
+        }
         if (scroll_facts.publication_hold != .none) {
-            try target.stagePreparedProjection(alloc, self.layout, prepared, projection_area, target.history_visual_offset);
-            target.source_endpoint_visual_offset = target.history_visual_offset;
-            target.history_catchup_pending = scroll_facts.target_visual_offset > target.history_visual_offset;
-            target.normal_buffer_recovery_pending = scroll_facts.publication_hold == .restore and target.history_catchup_pending;
+            if (target.history_catchup_pending) {
+                target.normal_buffer_recovery_pending = false;
+            } else {
+                try target.stagePreparedProjection(alloc, self.layout, prepared, projection_area, target.history_visual_offset);
+                target.source_endpoint_visual_offset = target.history_visual_offset;
+                target.history_catchup_pending = scroll_facts.target_visual_offset > target.history_visual_offset;
+                target.normal_buffer_recovery_pending = scroll_facts.publication_hold == .restore and target.history_catchup_pending;
+            }
         }
         if (target.measured_history_origin == null and
             !prepared.measured_history_origin_consumed and
@@ -10859,7 +10844,6 @@ pub const TranscriptRuntime = struct {
     fn resolveTransitionAppendBase(
         self: *const TranscriptRuntime,
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
-        prior_owned_top: u16,
         scroll_facts: TranscriptScrollFacts,
         destructive_invalidation: bool,
         target_flow: []const u8,
@@ -10956,17 +10940,7 @@ pub const TranscriptRuntime = struct {
                     }
                 }
             },
-            .invalid => if (self.pendingResumeFlow().len > 0 and
-                !destructive_invalidation)
-            {
-                return .{
-                    .flow_len = 0,
-                    .visual_offset = 0,
-                    .visual_rows = 0,
-                    .cursor_row = prior_owned_top,
-                    .cursor_col = 1,
-                };
-            },
+            .invalid => {},
         }
         return null;
     }
@@ -11117,44 +11091,14 @@ pub const TranscriptRuntime = struct {
         };
     }
 
-    fn borrowsPendingResumeSource(
-        self: *const TranscriptRuntime,
-        source: *const TranscriptPreparationSource,
-    ) bool {
-        return if (self.notebook.pending_resume_source) |*pending| source == pending else false;
-    }
-
     pub fn prepareTranscriptScrollFactsForFrame(
         self: *const TranscriptRuntime,
         alloc: Allocator,
-        source: *const TranscriptPreparationSource,
         prepared: *transcript_painter.PreparedTranscriptSurfacePaint,
         footer_reservation_changed: bool,
         replay_displaced_footer_history: bool,
     ) !TranscriptScrollFacts {
-        if (self.borrowsPendingResumeSource(source)) switch (self.transcript_commit_state) {
-            .invalid => try transcript_painter.seedPreparedPresentationBoundary(
-                alloc,
-                prepared,
-                0,
-                .{},
-            ),
-            .recovering => |receipt| if (receipt.presentation_valid and
-                receipt.materialized_flow_len != null)
-            {
-                try transcript_painter.seedPreparedPresentationBoundary(
-                    alloc,
-                    prepared,
-                    receipt.materialized_flow_len.?,
-                    .{
-                        .resume_bytes = receipt.presentation_resume_bytes,
-                        .cursor_col = receipt.cursor_col,
-                        .pending_wrap = receipt.presentation_pending_wrap,
-                    },
-                );
-            },
-            .stable => {},
-        } else switch (self.transcript_commit_state) {
+        switch (self.transcript_commit_state) {
             .stable => if (prepared.projection_resume_flow_offset == null) {
                 if (self.keptProjectionSeed(prepared.bytes)) |kept| {
                     try transcript_painter.seedPreparedPresentationBoundary(alloc, prepared, kept.offset, kept.presentation());
@@ -11295,7 +11239,6 @@ pub const TranscriptRuntime = struct {
             .source_endpoint_cursor_col = source_endpoint_cursor_col,
             .destructive_invalidation = destructive_invalidation,
             .activity_overlay_active = activity_overlay_active,
-            .borrows_pending_resume = self.borrowsPendingResumeSource(source),
         };
     }
 
@@ -11312,7 +11255,6 @@ pub const TranscriptRuntime = struct {
     ) !TranscriptTransition {
         const scroll_facts = try self.prepareTranscriptScrollFactsForFrame(
             alloc,
-            source,
             prepared,
             footer_reservation_changed,
             replay_displaced_footer_history,
@@ -11361,9 +11303,7 @@ pub const TranscriptRuntime = struct {
             self.committed_frame_layout.transcript_area,
             plan.invalidation,
         );
-        if (destructive_invalidation != resolved.destructive_invalidation or
-            self.borrowsPendingResumeSource(source) != resolved.borrows_pending_resume)
-        {
+        if (destructive_invalidation != resolved.destructive_invalidation) {
             return error.InvalidTranscriptTransition;
         }
         switch (resolved.target.body_disposition) {
@@ -11387,9 +11327,8 @@ pub const TranscriptRuntime = struct {
                 }
             },
         }
-        const borrows_pending_resume = resolved.borrows_pending_resume;
         const borrows_full_page = self.borrowsInstalledFullTranscriptSource(source);
-        const borrows_source = borrows_pending_resume or borrows_full_page;
+        const borrows_source = borrows_full_page;
         const scroll_plan = resolved.scroll_plan;
         const scroll_facts = resolved.scroll_facts;
         const accepted = resolved.accepted;
@@ -11477,7 +11416,6 @@ pub const TranscriptRuntime = struct {
 
         const append_base = try self.resolveTransitionAppendBase(
             prepared,
-            scroll_plan.prior_owned_top,
             scroll_facts,
             destructive_invalidation,
             target_flow,
@@ -11533,18 +11471,12 @@ pub const TranscriptRuntime = struct {
         var document_append = render_engine.frame_scroll_plan.FrameDocumentAppend{};
         var document_append_bytes: []u8 = &.{};
         var append_pending_wrap = false;
-        var presentation_resume_bytes: []u8 = &.{};
-        var presentation_pending_wrap = false;
-        var presentation_valid = false;
         var flow_boundaries: FlowBoundaries = .{};
         errdefer flow_boundaries.deinit(alloc);
         errdefer if (document_append_bytes.len > 0) {
             alloc.free(document_append_bytes);
         };
-        errdefer if (presentation_resume_bytes.len > 0) {
-            alloc.free(presentation_resume_bytes);
-        };
-        if (plan.reset_terminal) {
+        if (plan.reset_terminal and !self.installedFlowStartsUnwritten()) {
             const replay_padding_rows = target_layout.terminal_rows -| target.cursor_row;
             const replay = try transcript_painter.prepareResetReplayDocumentWithSkip(
                 self,
@@ -11591,97 +11523,59 @@ pub const TranscriptRuntime = struct {
             const base = append_base.?;
             const raw_append =
                 target_flow[base.flow_len..projected_flow_end.?];
-            const resume_boundary: ?transcript_painter.PresentationBoundary = if (base.flow_len == 0)
-                .{}
-            else switch (self.transcript_commit_state) {
-                .recovering => |receipt| if (receipt.presentation_valid and
-                    receipt.materialized_flow_len == base.flow_len)
-                    .{
-                        .resume_bytes = receipt.presentation_resume_bytes,
-                        .cursor_col = base.cursor_col,
-                        .pending_wrap = receipt.presentation_pending_wrap,
-                    }
-                else
-                    null,
-                .invalid, .stable => null,
-            };
-            if (borrows_pending_resume and
-                base.history_replay == null and
-                resume_boundary != null)
-            {
-                var prepared_append = try transcript_painter.prepareResumeDocumentAppend(
-                    alloc,
-                    target_flow,
-                    self.layout.cols,
-                    base.flow_len,
-                    projected_flow_end.?,
-                    target.projection_staged,
-                    resume_boundary.?,
-                    true,
-                );
-                defer prepared_append.deinit(alloc);
-                append_pending_wrap = prepared_append.start_pending_wrap;
-                document_append_bytes = prepared_append.bytes;
-                prepared_append.bytes = &.{};
-                presentation_resume_bytes = prepared_append.endpoint_resume_bytes;
-                prepared_append.endpoint_resume_bytes = &.{};
-                presentation_pending_wrap = prepared_append.endpoint_pending_wrap;
-                presentation_valid = true;
-            } else {
-                const known = self.keptAppendBoundary(target_flow, base);
-                if (known == null and debug_trace.isScopeEnabled("render")) debug_trace.logf("render", "append boundary fed from start state={s} kept={} base={d} replay={}", .{
-                    @tagName(self.transcript_commit_state),
-                    switch (self.transcript_commit_state) {
-                        .stable => |anchor| !anchor.flow_boundaries.isEmpty(),
-                        .invalid, .recovering => false,
-                    },
-                    base.flow_len,
-                    base.history_replay != null,
-                });
-                var start = try transcript_painter.controlBoundaryAt(
-                    alloc,
-                    target_flow,
-                    self.layout.cols,
-                    base.flow_len,
-                    if (known) |value| value.known() else null,
-                );
-                defer start.deinit(alloc);
-                var prepared_append = try transcript_painter.prepareResumeDocumentAppend(
-                    alloc,
-                    target_flow,
-                    self.layout.cols,
-                    base.flow_len,
-                    projected_flow_end.?,
-                    target.projection_staged,
-                    .{
-                        .resume_bytes = start.resume_bytes,
-                        .cursor_col = start.cursor_col,
-                        .pending_wrap = start.pending_wrap,
-                    },
-                    true,
-                );
-                defer prepared_append.deinit(alloc);
-                append_pending_wrap = prepared_append.start_pending_wrap;
-                document_append_bytes = prepared_append.bytes;
-                prepared_append.bytes = &.{};
-                const start_kept: FlowBoundary = .{
-                    .offset = base.flow_len,
-                    .cols = self.layout.cols,
+            const known = self.keptAppendBoundary(target_flow, base);
+            if (known == null and debug_trace.isScopeEnabled("render")) debug_trace.logf("render", "append boundary fed from start state={s} kept={} base={d} replay={}", .{
+                @tagName(self.transcript_commit_state),
+                switch (self.transcript_commit_state) {
+                    .stable => |anchor| !anchor.flow_boundaries.isEmpty(),
+                    .invalid, .recovering => false,
+                },
+                base.flow_len,
+                base.history_replay != null,
+            });
+            var start = try transcript_painter.controlBoundaryAt(
+                alloc,
+                target_flow,
+                self.layout.cols,
+                base.flow_len,
+                if (known) |value| value.known() else null,
+            );
+            defer start.deinit(alloc);
+            var prepared_append = try transcript_painter.prepareResumeDocumentAppend(
+                alloc,
+                target_flow,
+                self.layout.cols,
+                base.flow_len,
+                projected_flow_end.?,
+                target.projection_staged,
+                .{
                     .resume_bytes = start.resume_bytes,
                     .cursor_col = start.cursor_col,
                     .pending_wrap = start.pending_wrap,
-                };
-                if (base.history_replay != null) flow_boundaries.replay = start_kept else flow_boundaries.start = start_kept;
-                start.resume_bytes = &.{};
-                flow_boundaries.end = .{
-                    .offset = projected_flow_end.?,
-                    .cols = self.layout.cols,
-                    .resume_bytes = prepared_append.endpoint_resume_bytes,
-                    .cursor_col = prepared_append.endpoint_cursor_col,
-                    .pending_wrap = prepared_append.endpoint_pending_wrap,
-                };
-                prepared_append.endpoint_resume_bytes = &.{};
-            }
+                },
+                true,
+            );
+            defer prepared_append.deinit(alloc);
+            append_pending_wrap = prepared_append.start_pending_wrap;
+            document_append_bytes = prepared_append.bytes;
+            prepared_append.bytes = &.{};
+            const start_kept: FlowBoundary = .{
+                .offset = base.flow_len,
+                .cols = self.layout.cols,
+                .resume_bytes = start.resume_bytes,
+                .cursor_col = start.cursor_col,
+                .pending_wrap = start.pending_wrap,
+            };
+            if (base.history_replay != null) flow_boundaries.replay = start_kept else flow_boundaries.start = start_kept;
+            start.resume_bytes = &.{};
+            flow_boundaries.end = .{
+                .offset = projected_flow_end.?,
+                .cols = self.layout.cols,
+                .resume_bytes = prepared_append.endpoint_resume_bytes,
+                .cursor_col = prepared_append.endpoint_cursor_col,
+                .pending_wrap = prepared_append.endpoint_pending_wrap,
+            };
+            prepared_append.endpoint_resume_bytes = &.{};
             document_append = .{
                 .bytes = if (document_append_bytes.len > 0)
                     document_append_bytes
@@ -11767,13 +11661,15 @@ pub const TranscriptRuntime = struct {
             .scroll_plan = scroll_plan,
             .document_append = document_append,
             .document_append_bytes = document_append_bytes,
-            .history_settle_pending = scroll_facts.recovery_rebase and
-                !self.fullTranscriptActive() and
-                self.finalityReleasableOffset(
-                    prepared,
-                    target.history_visual_offset,
-                    scroll_facts.target_visual_offset,
-                ) > target.history_visual_offset,
+            .history_settle_pending = !self.fullTranscriptActive() and
+                ((scroll_facts.recovery_rebase and
+                    self.finalityReleasableOffset(
+                        prepared,
+                        target.history_visual_offset,
+                        scroll_facts.target_visual_offset,
+                    ) > target.history_visual_offset) or
+                    (target.history_catchup_pending and
+                        (scroll_facts.semantic_rows > 0 or self.transcript_commit_state == .recovering))),
             .resize_reflow_rows = scroll_facts.resize_reflow_rows,
             .semantic_rows = scroll_facts.semantic_rows,
             .semantic_progress_rows = scroll_facts.semantic_progress_rows,
@@ -11781,15 +11677,13 @@ pub const TranscriptRuntime = struct {
             .recovery_progress_compatible = scroll_facts.recovery_progress_compatible,
             .recovery_tracks_semantic_progress = scroll_facts.recovery_tracks_semantic_progress,
             .recovery_projection_deferred = scroll_facts.recovery_projection_deferred,
+            .history_behind_live_view = scroll_facts.history_behind_live_view,
             .body_disposition = target.body_disposition,
             .target_flow = target_flow,
             .presentation_flow = presentation_flow,
             .retention_identity = retention_identity,
             .target_flow_owned = !borrows_source,
             .borrows_full_page = borrows_full_page,
-            .presentation_resume_bytes = presentation_resume_bytes,
-            .presentation_pending_wrap = presentation_pending_wrap,
-            .presentation_valid = presentation_valid,
             .flow_boundaries = flow_boundaries,
             .target_cache = target_cache,
             .target_cache_unchanged = borrows_source,
@@ -11923,27 +11817,8 @@ pub const TranscriptRuntime = struct {
         }
 
         self.publication_projection_invalid = !result.is_committed() and transition.retention_identity.publication_entries.len > 0;
-        const borrowed_resume_source = if (!transition.target_flow_owned)
-            if (self.notebook.pending_resume_source) |*source|
-                if (transition.target_flow.len == 0 or
-                    source.bytes.ptr == transition.target_flow.ptr) source else null
-            else
-                null
-        else
-            null;
-        if (commit.stable and !transition.target_flow_owned and borrowed_resume_source == null) {
-            debug_trace.logf(
-                "scroll",
-                "transcript_transition_commit state=invalid reason=missing_borrowed_resume_source",
-                .{},
-            );
-            transition.target_flow = &.{};
-            var previous_state = self.transcript_commit_state;
-            self.transcript_commit_state = .invalid;
-            previous_state.deinit(alloc);
-            self.dropResetKeptFlow(alloc);
-            self.markTranscriptDirty();
-        } else if (commit.stable) {
+        std.debug.assert(transition.target_flow_owned);
+        if (commit.stable) {
             var previous_cache: std.ArrayList(u8) = .empty;
             if (!transition.target_cache_unchanged) {
                 previous_cache = self.notebook.transcript;
@@ -11964,18 +11839,11 @@ pub const TranscriptRuntime = struct {
             }
 
             const stable_flow = transition.target_flow;
-            const pending_resume_bytes = if (transition.target_flow_owned)
-                self.releasePendingResumeSource(alloc)
-            else blk: {
-                const pending = borrowed_resume_source.?;
-                pending.bytes = &.{};
-                const bytes = stable_flow.len;
-                _ = self.releasePendingResumeSource(alloc);
-                break :blk bytes;
-            };
             transition.target_flow = &.{};
 
             var previous_state = self.transcript_commit_state;
+            const restore_pending = transition.normal_buffer_recovery_pending and
+                transition.history_visual_offset < transition.visual_offset;
             self.transcript_commit_state = .{ .stable = .{
                 .selection = transition.selection,
                 .visual_offset = transition.visual_offset,
@@ -11996,8 +11864,7 @@ pub const TranscriptRuntime = struct {
                 .layout_id = transition.target_layout.layout_id,
                 .measured_history_origin = commit.committed_measured_history_origin,
                 .row_provenance = transition.row_provenance,
-                .normal_buffer_recovery_pending = transition.normal_buffer_recovery_pending and
-                    (transition.retention_identity.publication_entries.len == 0 or transition.history_catchup_pending or transition.history_visual_offset < transition.visual_offset),
+                .normal_buffer_recovery_pending = restore_pending,
                 .history_catchup_pending = transition.history_catchup_pending,
                 .flow_boundaries = takeCommittedFlowBoundaries(transition, &previous_state, &self.reset_kept_flow, stable_flow),
             } };
@@ -12005,23 +11872,13 @@ pub const TranscriptRuntime = struct {
             transition.retention_identity = .{};
 
             self.notebook.last_rendered_cols = transition.target_layout.terminal_cols;
-            self.resume_handoff_repaint_pending = pending_resume_bytes > 0;
-            if (pending_resume_bytes > 0) {
-                if (transition.target_flow_owned) {
-                    self.invalidateTranscriptAnchor("resume publication retained source handoff");
-                    debug_trace.logf(
-                        "session",
-                        "pending resume flow dropped reason=superseded bytes={d}",
-                        .{pending_resume_bytes},
-                    );
-                } else {
-                    debug_trace.logf(
-                        "session",
-                        "resume historical flow committed bytes={d}",
-                        .{pending_resume_bytes},
-                    );
-                }
-                self.markTranscriptDirty();
+            if (self.installed_flow_unwritten) {
+                self.installed_flow_unwritten = false;
+                debug_trace.logf(
+                    "session",
+                    "resumed history owed rows={d} viewport={d}",
+                    .{ transition.visual_offset -| transition.history_visual_offset, transition.visual_offset },
+                );
             }
             if (!retained_body and !self.fullTranscriptActive()) {
                 self.last_visible_transcript_top_row = transition.selection.top_row;
@@ -12052,7 +11909,6 @@ pub const TranscriptRuntime = struct {
             if (target_has_content and !self.has_painted_transcript) {
                 self.has_painted_transcript = true;
             }
-            if (target_has_content) self.unpainted_resume_hold = false;
 
             previous_state.deinit(alloc);
             self.dropResetKeptFlow(alloc);
@@ -12069,7 +11925,7 @@ pub const TranscriptRuntime = struct {
                     transition.cursor_col,
                 },
             );
-            if (transition.normal_buffer_recovery_pending or
+            if (restore_pending or
                 (commit.accepted.semantic_rows > 0 and if (self.committedRetentionIdentity()) |identity| identity.publication_entries.len > 0 else false))
             {
                 self.markTranscriptDirty();
@@ -12077,25 +11933,6 @@ pub const TranscriptRuntime = struct {
         } else {
             const recovery = resolveTranscriptRecoveryCommit(self, transition, result, commit);
             var previous_state = self.transcript_commit_state;
-            var presentation_resume_bytes: []u8 = &.{};
-            var presentation_pending_wrap = false;
-            var presentation_valid = false;
-            if (result.document_append_applied() and transition.presentation_valid) {
-                presentation_resume_bytes = transition.presentation_resume_bytes;
-                presentation_pending_wrap = transition.presentation_pending_wrap;
-                presentation_valid = true;
-                transition.presentation_resume_bytes = &.{};
-                transition.presentation_valid = false;
-            } else switch (previous_state) {
-                .recovering => |*receipt| {
-                    presentation_resume_bytes = receipt.presentation_resume_bytes;
-                    presentation_pending_wrap = receipt.presentation_pending_wrap;
-                    presentation_valid = receipt.presentation_valid;
-                    receipt.presentation_resume_bytes = &.{};
-                    receipt.presentation_valid = false;
-                },
-                .invalid, .stable => {},
-            }
             const dropped_semantic_rows: u32 = switch (previous_state) {
                 .recovering => |receipt| carried: {
                     const unwritten = receipt.dropped_semantic_rows +|
@@ -12144,15 +11981,14 @@ pub const TranscriptRuntime = struct {
                 .flow = transition.target_flow,
                 .retention_identity = transition.retention_identity,
                 .flow_owned = transition.target_flow_owned,
-                .presentation_resume_bytes = presentation_resume_bytes,
-                .presentation_pending_wrap = presentation_pending_wrap,
-                .presentation_valid = presentation_valid,
                 .cursor_row = recovery.materialized_cursor_row,
                 .cursor_col = recovery.materialized_cursor_col,
                 .document_append_committed = recovery.document_append_committed,
                 .measured_history_origin = commit.committed_measured_history_origin,
                 .row_provenance = transition.row_provenance,
                 .normal_buffer_recovery_pending = transition.normal_buffer_recovery_pending,
+                .history_catchup_pending = transition.history_catchup_pending,
+                .history_behind_live_view = transition.history_behind_live_view,
             } };
             transition.target_flow = &.{};
             transition.row_provenance = &.{};
@@ -12523,20 +12359,104 @@ pub const TranscriptRuntime = struct {
         if (comptime @import("builtin").is_test) {
             if (self.test_frame_sink) |sink| return sink;
         }
-        return transcript_io.frameSinkFrom(@ptrCast(self), writeFrameSink);
+        return transcript_io.frameSinkFrom(@ptrCast(self), writeFrameSink, oweFrameSink);
+    }
+
+    pub fn writeTerminalBytes(self: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
+        switch (try transcript_io.writeControlBytes(self, metrics, .event, bytes)) {
+            .written, .owed => {},
+            .dropped => {
+                debug_trace.logf("terminal", "control write dropped bytes={d} owed={d}: the queue is full", .{ bytes.len, self.terminal_owed.len });
+                return error.TerminalOwedBytesFull;
+            },
+        }
+    }
+
+    pub const ScreenWrite = enum {
+        complete,
+        cut,
+    };
+
+    pub fn writeScreenFrame(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, bytes: []const u8) !ScreenWrite {
+        const resume_at = screenPaintResumeOffset(self.screen_paint_cut.items, bytes);
+        const resumed: ?[]u8 = if (resume_at == 0) null else try std.mem.concat(alloc, u8, &.{ screen_paint_resume_prefix, bytes[resume_at..] });
+        defer if (resumed) |wire| alloc.free(wire);
+        const wire = resumed orelse bytes;
+        const partial = switch (transcript_io.writeFrameBytes(self, metrics, wire)) {
+            .complete => {
+                self.forgetScreenPaintCut();
+                return .complete;
+            },
+            .partial => |partial| partial,
+        };
+        if (partial.err != error.WouldBlock) return partial.err;
+        if (partial.accepted_bytes > 0) {
+            var cleanup_buf: render_engine.terminal_diff.CutCleanupBuffer = undefined;
+            const autowrap = if (self.shadow_vt) |grid| grid.autowrap else false;
+            const cleanup = render_engine.terminal_diff.cutCleanup(&cleanup_buf, wire, partial.accepted_bytes, false, autowrap);
+            if (!transcript_io.oweFrameBytes(self, cleanup)) return error.TerminalSyncRecoveryFailed;
+        }
+        const prefix_len = if (resume_at > 0) screen_paint_resume_prefix.len else 0;
+        const reached = @min(bytes.len, resume_at + (partial.accepted_bytes -| prefix_len));
+        const held = lastScreenPaintRowStart(bytes, resume_at, reached);
+        if (held == 0) {
+            self.forgetScreenPaintCut();
+        } else if (held > resume_at) {
+            self.screen_paint_cut.clearRetainingCapacity();
+            try self.screen_paint_cut.appendSlice(alloc, bytes[0..held]);
+        }
+        debug_trace.logf("terminal", "screen paint cut bytes={d} resumed_at={d} accepted_bytes={d} held={d} owed={d}", .{ bytes.len, resume_at, partial.accepted_bytes, held, self.terminal_owed.len });
+        return .cut;
+    }
+
+    pub fn forgetScreenPaintCut(self: *TranscriptRuntime) void {
+        self.screen_paint_cut.clearRetainingCapacity();
+    }
+
+    pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) void {
+        transcript_io.drainOwedBytes(self, metrics);
+    }
+
+    pub fn owedOutputHandle(self: *const TranscriptRuntime) ?std.posix.fd_t {
+        return transcript_io.owedOutputHandle(self);
+    }
+
+    pub fn terminalTakesBytes(self: *TranscriptRuntime) bool {
+        return transcript_io.terminalTakesBytes(self);
+    }
+
+    pub fn terminalHoldsCommittedFrame(self: *const TranscriptRuntime) bool {
+        return self.transcript_commit_state != .recovering and self.terminal_owed.len == 0;
+    }
+
+    fn oweFrameSink(ctx: *anyopaque, bytes: []const u8) bool {
+        const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
+        return transcript_io.oweFrameBytes(self, bytes);
     }
 
     pub fn writeNotificationBell(
         self: *TranscriptRuntime,
         metrics: *Metrics,
     ) void {
-        switch (transcript_io.writeFrameBytes(self, metrics, "\x07")) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "notifications",
-                "terminal bell write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
+        self.writeControlReport(metrics, .event, "\x07", "notifications", "terminal bell");
+    }
+
+    fn writeControlReport(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        kind: transcript_io.OwedKind,
+        report: []const u8,
+        comptime scope: []const u8,
+        comptime label: []const u8,
+    ) void {
+        const result = transcript_io.writeControlBytes(self, metrics, kind, report) catch |err| {
+            debug_trace.logf(scope, label ++ " write failed bytes={d} err={s}", .{ report.len, @errorName(err) });
+            return;
+        };
+        switch (result) {
+            .written => {},
+            .owed => debug_trace.logf(scope, label ++ " owed bytes={d} owed_total={d} owed_progress={d}", .{ report.len, self.terminal_owed.len, self.terminal_owed.count(.terminal_progress) }),
+            .dropped => debug_trace.logf(scope, label ++ " dropped bytes={d} owed_total={d}: the queue is full", .{ report.len, self.terminal_owed.len }),
         }
     }
 
@@ -12545,14 +12465,15 @@ pub const TranscriptRuntime = struct {
         metrics: *Metrics,
         report: []const u8,
     ) void {
-        switch (transcript_io.writeFrameBytes(self, metrics, report)) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "program_status",
-                "report write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
-        }
+        self.writeControlReport(metrics, .event, report, "program_status", "report");
+    }
+
+    pub fn writeTerminalProgress(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        report: []const u8,
+    ) void {
+        self.writeControlReport(metrics, .terminal_progress, report, "terminal", "progress");
     }
 
     pub fn writeProgramResume(
@@ -12560,14 +12481,7 @@ pub const TranscriptRuntime = struct {
         metrics: *Metrics,
         report: []const u8,
     ) void {
-        switch (transcript_io.writeFrameBytes(self, metrics, report)) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "program_resume",
-                "report write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
-        }
+        self.writeControlReport(metrics, .event, report, "program_resume", "report");
     }
 
     fn writeFrameSink(ctx: *anyopaque, metrics: *Metrics, bytes: []const u8) render_engine.terminal_diff.FrameSinkWriteResult {
@@ -12600,9 +12514,6 @@ pub const TranscriptRuntime = struct {
         tracked_entry_id: ?u32,
     ) !TranscriptPreparationSource {
         _ = try transcript_store.settleTranscriptPublication(self, alloc, null);
-        if (self.notebook.pending_resume_source) |*source| {
-            return source.clone(alloc);
-        }
         return source_preparation.prepareTranscriptSource(self, alloc, tracked_entry_id);
     }
 
@@ -12616,56 +12527,12 @@ pub const TranscriptRuntime = struct {
         };
     }
 
-    pub fn pendingResumeSourceInterruptible(
-        self: *TranscriptRuntime,
-        alloc: Allocator,
-        checkpoint: ?*build_checkpoint.BuildCheckpoint,
-    ) !?*TranscriptPreparationSource {
-        var source = if (self.notebook.pending_resume_source) |*value| value else return null;
-        if (source.cols != self.layout.cols) {
-            debug_trace.logf(
-                "full_transcript_cache",
-                "pending_resume_rebuild old_cols={d} new_cols={d}",
-                .{ source.cols, self.layout.cols },
-            );
-            try build_checkpoint.poll(checkpoint);
-            const bytes = try alloc.dupe(u8, source.bytes);
-            var replacement = try source_preparation.prepareFullTranscriptViewportSourceInterruptible(
-                self,
-                alloc,
-                bytes,
-                checkpoint,
-            );
-            errdefer replacement.deinit(alloc);
-            try replacement.ensureLineIndexInterruptible(alloc, checkpoint);
-            const previous_bytes = source.bytes;
-            source.deinit(alloc);
-            self.notebook.pending_resume_source = replacement;
-            source = &self.notebook.pending_resume_source.?;
-            switch (self.transcript_commit_state) {
-                .recovering => |*receipt| if (!receipt.flow_owned) {
-                    std.debug.assert(receipt.flow.ptr == previous_bytes.ptr);
-                    receipt.flow = source.bytes;
-                },
-                .invalid, .stable => {},
-            }
-        } else if (source.hard_line_starts.len == 0) {
-            try source.ensureLineIndexInterruptible(alloc, checkpoint);
-        } else {
-            try build_checkpoint.poll(checkpoint);
-        }
-        return source;
-    }
-
     pub fn cachedTranscriptSourceInterruptible(
         self: *TranscriptRuntime,
         alloc: Allocator,
         checkpoint: ?*build_checkpoint.BuildCheckpoint,
     ) !TranscriptPreparationSource {
         _ = try transcript_store.settleTranscriptPublication(self, alloc, checkpoint);
-        if (self.notebook.pending_resume_source != null) {
-            return self.prepareTranscriptSource(alloc, null);
-        }
         const tail_shown = self.assistant_tail.items.len > 0;
         if (!tail_shown) {
             if (self.notebook.compact_transcript_source_cache.find(
@@ -12701,6 +12568,25 @@ pub const TranscriptRuntime = struct {
         return cached.clone(alloc);
     }
 
+    pub fn adoptInstalledFlowSource(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        installed: TranscriptPreparationSource,
+    ) void {
+        self.installed_flow_unwritten = true;
+        if (installed.cols != self.layout.cols) {
+            var source = installed;
+            source.deinit(alloc);
+            return;
+        }
+        _ = self.notebook.compact_transcript_source_cache.insert(alloc, .{
+            .source = installed,
+            .content_revision = self.notebook.full_transcript_content_revision,
+            .cols = self.layout.cols,
+            .has_committed_frame = self.has_committed_frame,
+        });
+    }
+
     pub fn adoptCommittedTranscriptSource(
         self: *TranscriptRuntime,
         alloc: Allocator,
@@ -12714,7 +12600,6 @@ pub const TranscriptRuntime = struct {
             false;
         if (self.notebook.full_transcript_content_revision == previous_revision or
             !self.has_committed_frame or
-            self.notebook.pending_resume_source != null or
             self.fullTranscriptActive() or
             publishes_released_rows or
             source.cols != self.layout.cols)
@@ -14265,14 +14150,18 @@ fn resolveTranscriptRecoveryCommit(
         transition.visual_offset
     else
         source_offset;
-    const accepted_visual_offset =
-        projection_base_offset + commit.accepted.semantic_progress_rows;
+    const accepted_visual_offset = writtenAfterAcceptedRows(
+        projection_base_offset,
+        commit.accepted.semantic_progress_rows,
+        transition.total_visual_rows,
+    );
     const materialized = resolveRecoveryMaterializedEndpoint(transition, result, commit);
     return .{
         .accepted_visual_offset = accepted_visual_offset,
-        .accepted_history_visual_offset = @min(
+        .accepted_history_visual_offset = writtenAfterAcceptedRows(
+            source_history_offset,
+            commit.accepted.semantic_rows,
             transition.total_visual_rows,
-            source_history_offset +| commit.accepted.semantic_rows,
         ),
         .materialized_visual_offset = materialized.visual_offset,
         .materialized_visual_rows = materialized.visual_rows,
@@ -14493,7 +14382,6 @@ fn resolveAndSealTranscriptTransitionForRuntimeTest(
 ) !TranscriptTransition {
     const scroll_facts = try runtime.prepareTranscriptScrollFactsForFrame(
         alloc,
-        source,
         prepared,
         false,
         false,
@@ -14542,6 +14430,11 @@ fn testFrameCommitResult(
 test "transition commit snapshot derives accepted rows and stable state from frame result" {
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 2);
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = scroll_plan,
         .document_append = .{},
         .materialized_without_append = .{},
@@ -14637,6 +14530,10 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
         .cursor_col = 1,
     };
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = scroll_plan,
         .document_append = document_append,
         .semantic_rows = 2,
@@ -14740,17 +14637,16 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
     try std.testing.expectEqual(@as(u16, 1), absent.materialized_cursor_col);
 }
 
-test "partial resume publication retains its cursor and requests the next frame" {
+test "a partial publication keeps its flow and debt and requests the next frame" {
     const alloc = std.testing.allocator;
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 128);
     var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
     defer runtime.deinit(alloc);
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, "pending"),
-    );
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = scroll_plan,
         .document_append = .{},
         .materialized_without_append = .{},
@@ -14758,8 +14654,7 @@ test "partial resume publication retains its cursor and requests the next frame"
         .semantic_progress_rows = 256,
         .recovery_progress_compatible = true,
         .recovery_tracks_semantic_progress = true,
-        .target_flow = runtime.notebook.pending_resume_source.?.bytes,
-        .target_flow_owned = false,
+        .target_flow = try alloc.dupe(u8, "pending"),
         .target_cache = .empty,
         .target_cache_unchanged = true,
         .folded_summary_indices = &.{},
@@ -14795,14 +14690,14 @@ test "partial resume publication retains its cursor and requests the next frame"
         .recovering => |receipt| {
             try std.testing.expectEqual(@as(u32, 128), receipt.accepted_visual_offset);
             try std.testing.expectEqual(@as(u32, 128), receipt.remaining_semantic_rows);
+            try std.testing.expectEqualStrings("pending", receipt.flow);
         },
         .invalid, .stable => return error.TestExpectedRecoveringTranscript,
     }
-    try std.testing.expectEqualStrings("pending", runtime.pendingResumeFlow());
     try std.testing.expect(runtime.render_requests.hasReason(.transcript));
 }
 
-test "owned stable transition traces a superseded pending resume source" {
+test "the first stable commit of an installed flow traces the rows it owes and clears the fact" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -14818,15 +14713,16 @@ test "owned stable transition traces a superseded pending resume source" {
     var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
     defer runtime.deinit(alloc);
     runtime.bindDetachedCommitAllocator(alloc);
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, "stale"),
-    );
+    runtime.installed_flow_unwritten = true;
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(8, 1),
         .document_append = .{},
-        .target_flow = try alloc.dupe(u8, "fresh"),
+        .target_flow = try alloc.dupe(u8, "a\nb\nc\nfresh"),
         .target_cache = .empty,
         .folded_summary_indices = &.{},
         .target_layout = .{ .terminal_rows = 8, .terminal_cols = 80 },
@@ -14835,11 +14731,11 @@ test "owned stable transition traces a superseded pending resume source" {
             .bottom_row = 1,
             .start_line = 0,
             .partial_skip_rows = 0,
-            .line_count = 1,
+            .line_count = 4,
         },
-        .visual_offset = 0,
+        .visual_offset = 3,
         .history_visual_offset = 0,
-        .total_visual_rows = 1,
+        .total_visual_rows = 4,
         .materialized_without_append = .{},
         .cursor_row = 1,
         .cursor_col = 6,
@@ -14857,6 +14753,7 @@ test "owned stable transition traces a superseded pending resume source" {
         testFrameCommitResult(0, .committed),
     );
     debug_trace.shutdown();
+    try std.testing.expect(!runtime.installed_flow_unwritten);
 
     var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
     defer trace_file.close(std.testing.io);
@@ -14865,119 +14762,8 @@ test "owned stable transition traces a superseded pending resume source" {
     try std.testing.expect(std.mem.find(
         u8,
         trace,
-        "pending resume flow dropped reason=superseded bytes=5",
+        "resumed history owed rows=3 viewport=3",
     ) != null);
-}
-
-test "stable resume publication starts a fresh retained source epoch" {
-    const alloc = std.testing.allocator;
-    const retained_flow =
-        "tail-1\n" ++
-        "tail-2\n" ++
-        "tail-3\n" ++
-        "tail-final";
-    const full_flow =
-        "old-1\nold-2\nold-3\nold-4\n" ++
-        "old-5\nold-6\nold-7\nold-8\n" ++
-        retained_flow;
-    const layout: Layout = .{
-        .rows = 8,
-        .cols = 40,
-        .content_bottom = 4,
-        .divider_top_row = 5,
-        .input_row = 6,
-        .divider_bottom_row = 7,
-        .hint_row = 8,
-    };
-    var runtime = TranscriptRuntime{
-        .layout = layout,
-        .owned_top_row = 1,
-        .viewport_top_row = 1,
-    };
-    defer runtime.deinit(alloc);
-    try runtime.enableShadowVt(alloc);
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, full_flow),
-    );
-    try runtime.notebook.transcript.appendSlice(alloc, retained_flow);
-
-    var transition = TranscriptTransition{
-        .scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(
-            layout.rows,
-            runtime.owned_top_row,
-        ),
-        .document_append = .{},
-        .materialized_without_append = .{},
-        .target_flow = runtime.notebook.pending_resume_source.?.bytes,
-        .target_flow_owned = false,
-        .target_cache = .empty,
-        .target_cache_unchanged = true,
-        .folded_summary_indices = &.{},
-        .target_layout = .{
-            .layout_id = 17,
-            .owned_top = 1,
-            .owned_band = .{ .top = 1, .bottom = 8 },
-            .body_area = .{ .top = 1, .bottom = 4 },
-            .transcript_area = .{ .top = 1, .bottom = 4 },
-            .footer_area = .{ .top = 5, .bottom = 8 },
-            .solved_frame_height = 8,
-            .terminal_rows = 8,
-            .terminal_cols = 40,
-        },
-        .selection = .{
-            .top_row = 1,
-            .bottom_row = 4,
-            .start_line = 8,
-            .partial_skip_rows = 0,
-            .line_count = 12,
-            .last_visible_row = 4,
-        },
-        .visual_offset = 8,
-        .history_visual_offset = 8,
-        .total_visual_rows = 12,
-        .cursor_row = 4,
-        .cursor_col = 11,
-        .replaceable_last_line = false,
-        .replaceable_start = 0,
-        .replaceable_row = 4,
-        .trace_transcript_frame = false,
-        .trace_visible_rows = 4,
-    };
-    defer transition.deinit(alloc);
-    runtime.consumeTranscriptTransition(
-        alloc,
-        &transition,
-        testFrameCommitResult(0, .committed),
-    );
-
-    try std.testing.expectEqual(@as(usize, 0), runtime.pendingResumeFlow().len);
-    try std.testing.expectEqualStrings(retained_flow, runtime.notebook.transcript.items);
-    try std.testing.expectEqual(
-        TranscriptCommitDiagnosticState.stable,
-        runtime.transcriptCommitDiagnostic().state,
-    );
-
-    var source = try runtime.prepareTranscriptSource(alloc, null);
-    defer source.deinit(alloc);
-    try std.testing.expectEqualStrings(retained_flow, source.bytes);
-    var metrics: Metrics = .{};
-    var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(
-        alloc,
-        &metrics,
-        &source,
-        .{ .top = 1, .bottom = 4 },
-    );
-    defer prepared.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), prepared.selection.start_line);
-    try std.testing.expectEqual(@as(usize, 4), prepared.selection.line_count);
-    try std.testing.expectEqual(@as(u16, 4), prepared.cursor.cursor_row);
-
-    const facts = runtime.planTranscriptScroll(&prepared);
-    try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
-    try std.testing.expectEqual(@as(u32, 0), facts.target_visual_offset);
-    try std.testing.expect(facts.recovery_rebase);
 }
 
 const ResumeHandoffPlan = struct {
@@ -14988,7 +14774,6 @@ const ResumeHandoffPlan = struct {
 
 fn resumeHandoffTestRuntime(
     alloc: Allocator,
-    pending_flow: []const u8,
     transcript: []const u8,
 ) !TranscriptRuntime {
     const layout: Layout = .{
@@ -15007,11 +14792,6 @@ fn resumeHandoffTestRuntime(
     };
     errdefer runtime.deinit(alloc);
     try runtime.enableShadowVt(alloc);
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, pending_flow),
-    );
     try runtime.notebook.transcript.appendSlice(alloc, transcript);
     return runtime;
 }
@@ -15019,20 +14799,25 @@ fn resumeHandoffTestRuntime(
 fn commitResumeHandoff(
     alloc: Allocator,
     runtime: *TranscriptRuntime,
+    flow: []const u8,
     start_line: usize,
     line_count: usize,
     visual_offset: u32,
     cursor_col: u16,
-) void {
+) !void {
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(
             runtime.layout.rows,
             runtime.owned_top_row,
         ),
         .document_append = .{},
         .materialized_without_append = .{},
-        .target_flow = runtime.notebook.pending_resume_source.?.bytes,
-        .target_flow_owned = false,
+        .target_flow = try alloc.dupe(u8, flow),
         .target_cache = .empty,
         .target_cache_unchanged = true,
         .folded_summary_indices = &.{},
@@ -15095,7 +14880,7 @@ fn planAfterResumeHandoff(
     };
 }
 
-test "a resume that grows before its repaint scrolls the rows it pushes off" {
+test "a resumed flow that grows after its first commit scrolls the rows it pushes off" {
     const alloc = std.testing.allocator;
     const flow =
         "line-1\n" ++
@@ -15104,10 +14889,10 @@ test "a resume that grows before its repaint scrolls the rows it pushes off" {
         "line-4\n" ++
         "line-5\n" ++
         "line-6";
-    var runtime = try resumeHandoffTestRuntime(alloc, flow, flow);
+    var runtime = try resumeHandoffTestRuntime(alloc, flow);
     defer runtime.deinit(alloc);
 
-    commitResumeHandoff(alloc, &runtime, 2, 6, 2, 7);
+    try commitResumeHandoff(alloc, &runtime, flow, 2, 6, 2, 7);
     try runtime.notebook.transcript.appendSlice(alloc, "\nline-7\nline-8\nline-9\nline-10");
 
     const result = try planAfterResumeHandoff(alloc, &runtime);
@@ -15117,7 +14902,7 @@ test "a resume that grows before its repaint scrolls the rows it pushes off" {
     try std.testing.expectEqual(@as(u16, 4), result.facts.planned_rows);
 }
 
-test "a resume that grew before its handoff commits scrolls the rows it pushes off" {
+test "a resumed flow that grew before its first commit scrolls the rows it pushes off" {
     const alloc = std.testing.allocator;
     const flow =
         "line-1\n" ++
@@ -15126,87 +14911,17 @@ test "a resume that grew before its handoff commits scrolls the rows it pushes o
         "line-4\n" ++
         "line-5\n" ++
         "line-6";
-    var runtime = try resumeHandoffTestRuntime(alloc, flow, flow);
+    var runtime = try resumeHandoffTestRuntime(alloc, flow);
     defer runtime.deinit(alloc);
 
     try runtime.notebook.transcript.appendSlice(alloc, "\nline-7\nline-8\nline-9\nline-10");
-    commitResumeHandoff(alloc, &runtime, 2, 6, 2, 7);
+    try commitResumeHandoff(alloc, &runtime, flow, 2, 6, 2, 7);
 
     const result = try planAfterResumeHandoff(alloc, &runtime);
     try std.testing.expectEqual(@as(usize, 6), result.start_line);
     try std.testing.expectEqual(@as(usize, 10), result.line_count);
     try std.testing.expectEqual(@as(u32, 6), result.facts.target_visual_offset);
     try std.testing.expectEqual(@as(u16, 4), result.facts.planned_rows);
-}
-
-test "oversized resume publication starts without a prior committed frame" {
-    const alloc = std.testing.allocator;
-    const layout = invalidationTestLayout();
-    var runtime = TranscriptRuntime{
-        .layout = layout,
-        .owned_top_row = 1,
-    };
-    defer runtime.deinit(alloc);
-
-    var flow: std.ArrayList(u8) = .empty;
-    defer flow.deinit(alloc);
-    for (0..@as(usize, std.math.maxInt(u16)) + 21) |_| {
-        try flow.appendSlice(alloc, "row\n");
-    }
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, flow.items),
-    );
-
-    var source = try runtime.prepareTranscriptSource(alloc, null);
-    defer source.deinit(alloc);
-    var metrics: Metrics = .{};
-    var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(
-        alloc,
-        &metrics,
-        &source,
-        .{ .top = 1, .bottom = layout.content_bottom },
-    );
-    defer prepared.deinit(alloc);
-
-    const facts = runtime.planTranscriptScroll(&prepared);
-    try std.testing.expect(facts.target_visual_offset > std.math.maxInt(u16));
-    try std.testing.expectEqual(@as(u32, std.math.maxInt(u16)), facts.semantic_rows);
-    try std.testing.expectEqual(
-        @as(u16, resume_publication_rows_per_frame),
-        facts.planned_rows,
-    );
-    try std.testing.expect(facts.recovery_progress_compatible);
-    try std.testing.expect(facts.recovery_tracks_semantic_progress);
-    const scroll_plan = render_engine.frame_scroll_plan.merge(
-        layout.rows,
-        runtime.owned_top_row,
-        0,
-        facts.planned_rows,
-    );
-    const accepted = acceptedTranscriptRows(
-        scroll_plan,
-        scroll_plan.terminal_scroll_rows,
-        facts.resize_reflow_rows,
-        facts.semantic_rows,
-        facts.semantic_progress_rows,
-    );
-    try std.testing.expectEqual(
-        @as(u32, resume_publication_rows_per_frame),
-        accepted.semantic_rows,
-    );
-    try std.testing.expect(accepted.semantic_rows < facts.semantic_rows);
-
-    const append_base = (try runtime.resolveTransitionAppendBase(
-        &prepared,
-        scroll_plan.prior_owned_top,
-        facts,
-        false,
-        source.bytes,
-        facts.target_visual_offset,
-    )) orelse return error.TestExpectedResumeAppendBase;
-    try std.testing.expectEqual(@as(usize, 0), append_base.flow_len);
 }
 
 test "pending tail projection seals against the complete frame layout" {
@@ -15221,11 +14936,13 @@ test "pending tail projection seals against the complete frame layout" {
     var flow: std.ArrayList(u8) = .empty;
     defer flow.deinit(alloc);
     for (0..100) |_| try flow.appendSlice(alloc, "row\n");
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
+    var source_value = try source_preparation.prepareFullTranscriptViewportSource(
         &runtime,
         alloc,
         try alloc.dupe(u8, flow.items),
     );
+    defer source_value.deinit(alloc);
+    try source_value.ensureLineIndex(alloc);
 
     const candidate = render_engine.frame_layout.solve(.{
         .terminal = layout,
@@ -15235,15 +14952,14 @@ test "pending tail projection seals against the complete frame layout" {
             .min_rows = 3,
             .max_rows = 3,
         },
-        .transcript = runtime.notebook.pending_resume_source.?.preview,
+        .transcript = source_value.preview,
         .prior = runtime.committed_frame_layout,
     });
     const projection_area = render_engine.frame_layout.FrameRect{
         .top = candidate.transcript_area.top,
         .bottom = candidate.transcript_area.bottom - 1,
     };
-    const source = (try runtime.pendingResumeSourceInterruptible(alloc, null)) orelse
-        return error.TestExpectedPendingResumeSource;
+    const source = &source_value;
     var metrics: Metrics = .{};
     var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(
         alloc,
@@ -15254,7 +14970,6 @@ test "pending tail projection seals against the complete frame layout" {
     errdefer prepared.deinit(alloc);
     const facts = try runtime.prepareTranscriptScrollFactsForFrame(
         alloc,
-        source,
         &prepared,
         false,
         false,
@@ -15378,6 +15093,7 @@ test "history recovery preserves retained geometry and stages painted frames" {
             .replaceable_start_row = 1,
         };
         runtime.transcript_commit_state = .{ .stable = .{
+            .history_catchup_pending = false,
             .selection = committed_selection,
             .visual_offset = 64,
             .history_visual_offset = 62,
@@ -15402,7 +15118,6 @@ test "history recovery preserves retained geometry and stages painted frames" {
         defer prepared.deinit(alloc);
         const facts = try runtime.prepareTranscriptScrollFactsForFrame(
             alloc,
-            &source,
             &prepared,
             repaint,
             false,
@@ -15471,6 +15186,11 @@ test "history recovery preserves retained geometry and stages painted frames" {
 test "transition commit keeps unplanned physical scroll as recovery debt" {
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 2);
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = scroll_plan,
         .document_append = .{},
         .materialized_without_append = .{},
@@ -15562,7 +15282,59 @@ test "a line fx wrote marks the text entry that shows it, and nothing else" {
     try std.testing.expect(copy.assistant_turn.operational);
 }
 
-test "pending resume publication rebases when the candidate gains one transcript row" {
+fn historySliceRows(
+    prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
+    cols: u16,
+    first_row: u32,
+    budget: usize,
+) u32 {
+    const rows_left: u32 = @min(prepared.sourceTotalVisualRows() -| first_row, std.math.maxInt(u16));
+    if (rows_left == 0) return 0;
+    const start = flowOffsetBeforeVisualRow(prepared, cols, first_row);
+    var fits: u32 = 1;
+    var too_many: u32 = rows_left + 1;
+    while (too_many - fits > 1) {
+        const rows = fits + (too_many - fits) / 2;
+        const end = flowOffsetBeforeVisualRow(prepared, cols, first_row + rows);
+        if (end -| start <= budget) fits = rows else too_many = rows;
+    }
+    return fits;
+}
+
+fn flowOffsetBeforeVisualRow(
+    prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
+    cols: u16,
+    row: u32,
+) usize {
+    return transcript_painter.preparedTranscriptFlowOffsetForVisualOffset(prepared, cols, row) orelse
+        TranscriptRuntime.flowOffsetForVisualRowsFloor(prepared, row);
+}
+
+fn expectHistorySlices(alloc: Allocator, row_text: []const u8, rows: usize, first_row: u32, expected: u32) !void {
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
+    runtime.layout.cols = 80;
+    defer runtime.deinit(alloc);
+    var flow: std.ArrayList(u8) = .empty;
+    defer flow.deinit(alloc);
+    for (0..rows) |_| try flow.appendSlice(alloc, row_text);
+    var source = try source_preparation.prepareFullTranscriptViewportSource(&runtime, alloc, try flow.toOwnedSlice(alloc));
+    defer source.deinit(alloc);
+    try source.ensureLineIndex(alloc);
+    var metrics: Metrics = .{};
+    var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &source, .{ .top = 1, .bottom = 4 });
+    defer prepared.deinit(alloc);
+    try std.testing.expectEqual(expected, historySliceRows(&prepared, 80, first_row, history_bytes_per_frame));
+}
+
+test "a history slice holds one byte budget of rows, oldest first, and at most the rows one replay counts" {
+    const alloc = std.testing.allocator;
+    const row = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n";
+    try expectHistorySlices(alloc, row, 3000, 0, history_bytes_per_frame / row.len);
+    try expectHistorySlices(alloc, row, 3000, 2990, 10);
+    try expectHistorySlices(alloc, "a\n", 70_000, 0, std.math.maxInt(u16));
+}
+
+test "an installed flow whose transcript area gains one row moves the live view up and writes its debt" {
     const alloc = std.testing.allocator;
     const layout: Layout = .{
         .rows = 73,
@@ -15595,12 +15367,14 @@ test "pending resume publication rebases when the candidate gains one transcript
     var flow: std.ArrayList(u8) = .empty;
     defer flow.deinit(alloc);
     for (0..980) |_| try flow.appendSlice(alloc, "row\n");
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
+    var source_value = try source_preparation.prepareFullTranscriptViewportSource(
         &runtime,
         alloc,
         try flow.toOwnedSlice(alloc),
     );
-    const source = &runtime.notebook.pending_resume_source.?;
+    defer source_value.deinit(alloc);
+    try source_value.ensureLineIndex(alloc);
+    const source = &source_value;
 
     var metrics: Metrics = .{};
     var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(
@@ -15613,29 +15387,32 @@ test "pending resume publication rebases when the candidate gains one transcript
     try std.testing.expectEqual(@as(u32, 980), prepared.sourceTotalVisualRows());
     try std.testing.expectEqual(@as(u32, 911), prepared.sourceVisualOffset());
 
-    runtime.transcript_commit_state = .{ .stable = .{
-        .selection = .{
-            .top_row = 1,
-            .bottom_row = 68,
-            .start_line = 912,
-            .partial_skip_rows = 0,
-            .line_count = 980,
-            .last_visible_row = 68,
+    runtime.transcript_commit_state = .{
+        .stable = .{
+            .normal_buffer_recovery_pending = false,
+            .selection = .{
+                .top_row = 1,
+                .bottom_row = 68,
+                .start_line = 912,
+                .partial_skip_rows = 0,
+                .line_count = 980,
+                .last_visible_row = 68,
+            },
+            .visual_offset = 912,
+            .history_visual_offset = 0,
+            .total_visual_rows = 980,
+            .flow = try alloc.dupe(u8, source.bytes),
+            .cursor_row = 68,
+            .cursor_col = 1,
+            .occupied_last_row = 68,
+            .occupied_last_row_blank = false,
+            .layout_id = 17,
+            .history_catchup_pending = true,
         },
-        .visual_offset = 912,
-        .history_visual_offset = 0,
-        .total_visual_rows = 980,
-        .flow = try alloc.dupe(u8, source.bytes),
-        .cursor_row = 68,
-        .cursor_col = 1,
-        .occupied_last_row = 68,
-        .occupied_last_row_blank = false,
-        .layout_id = 17,
-    } };
+    };
 
     const facts = try runtime.prepareTranscriptScrollFactsForFrame(
         alloc,
-        source,
         &prepared,
         false,
         false,
@@ -15659,7 +15436,7 @@ test "pending resume publication rebases when the candidate gains one transcript
         0,
         facts.planned_rows,
     );
-    _ = try runtime.resolveTranscriptTransitionTargetForFrame(
+    const resolved = try runtime.resolveTranscriptTransitionTargetForFrame(
         alloc,
         source,
         &prepared,
@@ -15669,38 +15446,9 @@ test "pending resume publication rebases when the candidate gains one transcript
         false,
         false,
     );
-    try std.testing.expect(facts.geometry_rebase);
-}
-
-test "pending resume publication yields after a bounded row batch" {
-    const alloc = std.testing.allocator;
-    var runtime: TranscriptRuntime = .{};
-    defer runtime.deinit(alloc);
-    const prepared = transcript_painter.PreparedTranscriptSurfacePaint{ .selection = .{
-        .top_row = 1,
-        .bottom_row = 1,
-        .start_line = 0,
-        .partial_skip_rows = 0,
-        .line_count = 1,
-    } };
-
-    try std.testing.expectEqual(
-        @as(u16, 1_000),
-        runtime.plannedTranscriptRows(&prepared, 0, 0, 1_000, 0, .paced),
-    );
-    runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
-        &runtime,
-        alloc,
-        try alloc.dupe(u8, "pending"),
-    );
-    try std.testing.expectEqual(
-        @as(u16, resume_publication_rows_per_frame),
-        runtime.plannedTranscriptRows(&prepared, 0, 0, 1_000, 0, .paced),
-    );
-    try std.testing.expectEqual(
-        @as(u16, 1_000),
-        runtime.plannedTranscriptRows(&prepared, 0, 0, 1_000, 0, .rest),
-    );
+    try std.testing.expect(!facts.geometry_rebase);
+    try std.testing.expectEqual(@as(usize, 911), resolved.selection().start_line);
+    try std.testing.expectEqual(@as(u32, 911), resolved.target.history_visual_offset);
 }
 
 fn frameInlineScrollBudgetCapped(
@@ -16053,8 +15801,12 @@ test "recovery append prefix requires exact materialized bytes" {
     const receipt_flow = try alloc.dupe(u8, "prefix-good");
     defer alloc.free(receipt_flow);
     const receipt = TranscriptRecoveryReceipt{
+        .normal_buffer_recovery_pending = false,
         .flow = receipt_flow,
         .materialized_flow_len = 7,
+        .tracks_semantic_progress = false,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
     };
 
     try std.testing.expect(recoveryAppendPrefixMatches("prefix-next", receipt, 7));
@@ -16101,6 +15853,7 @@ test "measured recovery rebases from accepted projection before retiring resize 
     defer runtime.deinit(alloc);
     try runtime.notebook.transcript.appendSlice(alloc, flow);
     runtime.transcript_commit_state = .{ .recovering = .{
+        .normal_buffer_recovery_pending = false,
         .accepted_visual_offset = 6,
         .accepted_history_visual_offset = 6,
         .attempt_visual_offset = 8,
@@ -16117,6 +15870,8 @@ test "measured recovery rebases from accepted projection before retiring resize 
         .flow = try alloc.dupe(u8, flow),
         .cursor_row = 4,
         .cursor_col = 1,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
     } };
     const projection = runtime.measuredResizeProjectionForFlow(flow) orelse
         return error.TestExpectedMeasuredResizeProjection;
@@ -16307,6 +16062,7 @@ fn expectHistoryReplayBoundary(target_flow: []const u8, source_pending_wrap: boo
     const previous_flow = try alloc.dupe(u8, target_flow);
     previous_flow[previous_flow.len - 2] = 'X';
     runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
         .selection = prepared.selection,
         .visual_offset = target_offset,
         .history_visual_offset = history_offset,
@@ -16376,7 +16132,7 @@ fn expectHistoryReplayBoundary(target_flow: []const u8, source_pending_wrap: boo
     try std.testing.expect(!transition.document_append.isEmpty());
     try std.testing.expect(!transition.document_append.start_pending_wrap);
     try std.testing.expectEqual(@as(u16, 1), transition.document_append.start_col);
-    const base = (try runtime.resolveTransitionAppendBase(&prepared, scroll_plan.prior_owned_top, facts, false, transition.target_flow, facts.target_visual_offset)).?;
+    const base = (try runtime.resolveTransitionAppendBase(&prepared, facts, false, transition.target_flow, facts.target_visual_offset)).?;
     var boundary = try transcript_painter.prepareTranscriptDocumentAppend(alloc, transition.target_flow, layout.cols, base.flow_len, base.flow_len, false);
     defer boundary.deinit(alloc);
     try std.testing.expectEqual(source_pending_wrap, boundary.start_pending_wrap);
@@ -16438,6 +16194,7 @@ test "history replay starts at committed source top and follows resize eligibili
             .terminal_cols = 40,
         },
         .transcript_commit_state = .{ .stable = .{
+            .normal_buffer_recovery_pending = false,
             .selection = .{
                 .top_row = 5,
                 .bottom_row = 8,
@@ -16482,7 +16239,6 @@ test "history replay starts at committed source top and follows resize eligibili
 
     const append_base = (try runtime.resolveTransitionAppendBase(
         &prepared,
-        runtime.owned_top_row,
         facts,
         false,
         source.bytes,
@@ -16508,7 +16264,6 @@ test "history replay starts at committed source top and follows resize eligibili
     const resize_facts = runtime.planTranscriptScroll(&prepared);
     const resize_append_base = (try runtime.resolveTransitionAppendBase(
         &prepared,
-        scroll_plan.prior_owned_top,
         resize_facts,
         false,
         source.bytes,
@@ -16541,6 +16296,8 @@ test "preserved source rewrite holds the normal buffer at committed history" {
             .terminal_cols = 40,
         },
         .transcript_commit_state = .{ .stable = .{
+            .history_catchup_pending = false,
+            .normal_buffer_recovery_pending = false,
             .selection = .{
                 .top_row = 1,
                 .bottom_row = 4,
@@ -16613,6 +16370,7 @@ test "a target between the on-screen history offset and the logical offset is no
         .last_visible_row = 4,
     };
     const anchor: CommittedTranscriptAnchor = .{
+        .history_catchup_pending = false,
         .selection = selection,
         .visual_offset = 30,
         .history_visual_offset = 27,
@@ -16636,9 +16394,12 @@ test "a target between the on-screen history offset and the logical offset is no
         .measured_history_origin = null,
     };
     const facts: TranscriptScrollFacts = .{
+        .finality_hold = false,
         .source_compatible = true,
         .geometry_rebase = false,
         .target_visual_offset = 28,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
     };
 
     try std.testing.expect(!runtime.paintedStableTargetWouldRewind(target, anchor, facts, false));
@@ -16683,6 +16444,11 @@ test "frame scroll commit consumption releases rows before transition advancemen
 
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 4, 3, 1);
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = scroll_plan,
         .document_append = .{},
         .materialized_without_append = .{},
@@ -16968,4 +16734,132 @@ test "staged assistant tail FIFO applies matching id and frees older staged entr
 
     runtime.discardStagedAssistantTail();
     try std.testing.expectEqual(@as(usize, 0), runtime.staged_assistant_tails.items.len);
+}
+
+test "historySliceBytesFromValue parses and clamps FX_TEST_HISTORY_SLICE_BYTES" {
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue(null));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue(""));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("not-a-number"));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("8kb"));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("-256"));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("99999999999999999999999999999"));
+
+    try std.testing.expectEqual(min_test_history_bytes_per_frame, historySliceBytesFromValue("0"));
+    try std.testing.expectEqual(min_test_history_bytes_per_frame, historySliceBytesFromValue("1"));
+    try std.testing.expectEqual(min_test_history_bytes_per_frame, historySliceBytesFromValue("255"));
+    try std.testing.expectEqual(min_test_history_bytes_per_frame, historySliceBytesFromValue("256"));
+
+    try std.testing.expectEqual(@as(usize, 8192), historySliceBytesFromValue("8192"));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("131072"));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("131073"));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("1048576"));
+}
+
+test "initViewport resolves FX_TEST_HISTORY_SLICE_BYTES once and preserves explicit overrides" {
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put(history_slice_bytes_env, "8192");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var runtime: TranscriptRuntime = .{};
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    try runtime.initViewport(&metrics, 1);
+    try std.testing.expectEqual(@as(?usize, 8192), runtime.history_slice_bytes);
+
+    try env.put(history_slice_bytes_env, "4096");
+    try runtime.initViewport(&metrics, 1);
+    try std.testing.expectEqual(@as(?usize, 8192), runtime.history_slice_bytes);
+
+    var explicit: TranscriptRuntime = .{};
+    defer explicit.deinit(alloc);
+    explicit.history_slice_bytes = 1024;
+    try explicit.initViewport(&metrics, 1);
+    try std.testing.expectEqual(@as(?usize, 1024), explicit.history_slice_bytes);
+}
+
+fn testScreenPaint(alloc: Allocator, first_row: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("\x1b[?25l\x1b[H\x1b[2J");
+    for (1..41) |row| {
+        try out.writer.print("\x1b[{d};1H\x1b[0m\x1b[K", .{row});
+        if (row == 1) try out.writer.writeAll(first_row) else try out.writer.print("row {d} 日本語テスト ", .{row});
+        try out.writer.splatByteAll('x', 90);
+        try out.writer.writeAll("\x1b[0m");
+    }
+    return out.toOwnedSlice();
+}
+
+fn testScreenWire(alloc: Allocator, file: std.Io.File) ![]u8 {
+    const len: usize = @intCast(try file.length(std.testing.io));
+    const bytes = try alloc.alloc(u8, len);
+    errdefer alloc.free(bytes);
+    _ = try file.readPositionalAll(std.testing.io, bytes, 0);
+    return bytes;
+}
+
+test "a screen paint a busy terminal cuts goes on after the rows it took, and starts again when the screen changed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "screen-paint.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{ .stdout_file = file };
+    defer shell.deinit(alloc);
+    var tty = transcript_io.TestTty{ .file = file };
+    shell.test_tty = &tty;
+    var metrics: Metrics = .{};
+
+    const paint = try testScreenPaint(alloc, "first ");
+    defer alloc.free(paint);
+    var writes: usize = 0;
+    while (true) : (writes += 1) {
+        try std.testing.expect(writes < 20);
+        tty.budget = 1000;
+        if (try shell.writeScreenFrame(alloc, &metrics, paint) == .complete) break;
+        const held = shell.screen_paint_cut.items;
+        try std.testing.expect(held.len > 0 and held.len < paint.len);
+        try std.testing.expect(std.mem.startsWith(u8, paint, held));
+        try std.testing.expect(isScreenPaintRowStart(paint, held.len));
+    }
+    try std.testing.expect(writes > 3);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.len);
+
+    const wire = try testScreenWire(alloc, file);
+    defer alloc.free(wire);
+    try std.testing.expect(wire.len < paint.len + 400 * writes);
+    var want = try vt_emulator.Grid.init(alloc, 140, 40);
+    defer want.deinit();
+    try want.feed(paint);
+    var got = try vt_emulator.Grid.init(alloc, 140, 40);
+    defer got.deinit();
+    try got.feed(wire);
+    var want_row: std.ArrayList(u8) = .empty;
+    defer want_row.deinit(alloc);
+    var got_row: std.ArrayList(u8) = .empty;
+    defer got_row.deinit(alloc);
+    for (1..41) |row| {
+        want_row.clearRetainingCapacity();
+        got_row.clearRetainingCapacity();
+        try want.rowText(@intCast(row), &want_row);
+        try got.rowText(@intCast(row), &got_row);
+        try std.testing.expectEqualStrings(want_row.items, got_row.items);
+    }
+    try std.testing.expect(!got.cursor_visible);
+
+    tty.budget = 1000;
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.cut, try shell.writeScreenFrame(alloc, &metrics, paint));
+    try std.testing.expect(shell.screen_paint_cut.items.len > 0);
+    const changed = try testScreenPaint(alloc, "changed ");
+    defer alloc.free(changed);
+    tty.budget = std.math.maxInt(usize);
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.complete, try shell.writeScreenFrame(alloc, &metrics, changed));
+    const after = try testScreenWire(alloc, file);
+    defer alloc.free(after);
+    try std.testing.expect(std.mem.endsWith(u8, after, changed));
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
 }

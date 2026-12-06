@@ -39,6 +39,13 @@ pub const ActivityProjection = union(enum) {
         warning,
         success,
         danger,
+
+        pub fn blinks(tone: Tone) bool {
+            return switch (tone) {
+                .thinking, .live => true,
+                .neutral, .warning, .success, .danger => false,
+            };
+        }
     };
 
     pub const TurnThinking = struct {

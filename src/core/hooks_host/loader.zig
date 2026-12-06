@@ -1,5 +1,5 @@
 const std = @import("std");
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const collections = @import("../shared/collections.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
 const io_mod = @import("../shared/io.zig");
@@ -8,6 +8,10 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 
 const max_file_bytes = 1024 * 1024;
+
+const project_hook_file = ".fx/hooks.json";
+const claude_project_files = [_][]const u8{ ".claude/settings.json", ".claude/settings.local.json" };
+pub const repo_hook_files = [_][]const u8{project_hook_file} ++ claude_project_files;
 
 pub const Paths = struct {
     home: ?[]const u8,
@@ -23,37 +27,51 @@ const Watched = struct { path: []u8, stamp: Stamp };
 
 pub const Problem = struct { path: []u8, where: []u8, message: []u8 };
 
+pub const HookFile = struct {
+    path: []const u8,
+    file_index: usize,
+    file_layer: hooks.config.Layer,
+    layer: hooks.config.Layer,
+    hooks_sha256: trust.Hash,
+    state: trust.FileState,
+
+    pub fn owner(self: HookFile) trust.Owner {
+        return trust.ownerOf(self.layer);
+    }
+
+    pub fn source(self: HookFile, workspace_root: []const u8) trust.Source {
+        return .{ .path = self.path, .workspace = if (self.layer == .workspace) workspace_root else null };
+    }
+};
+
 pub const Snapshot = struct {
     files: []hooks.config.File = &.{},
     hooks: []*const hooks.config.Hook = &.{},
-    trusted: []bool = &.{},
-    changed: []bool = &.{},
-    trusted_by_agent: []bool = &.{},
+    hook_files: []HookFile = &.{},
+    hook_file_of: []usize = &.{},
     disabled: []bool = &.{},
-    digests: [][Sha256.digest_length]u8 = &.{},
     sources: [][]const u8 = &.{},
     problems: []Problem = &.{},
     watched: []Watched = &.{},
     workspace_root: []u8 = &.{},
     home: ?[]u8 = null,
     claude_settings: bool = false,
+    folder_trusted: bool = false,
     trust_refused: bool = false,
 
-    pub fn trustedByAgent(self: *const Snapshot, index: usize) bool {
-        return index < self.trusted_by_agent.len and self.trusted_by_agent[index];
+    pub fn stateOf(self: *const Snapshot, index: usize) trust.FileState {
+        return self.hook_files[self.hook_file_of[index]].state;
     }
 
     pub fn deinit(self: *Snapshot, alloc: std.mem.Allocator) void {
         for (self.files) |*file| file.deinit(alloc);
         if (self.files.len > 0) alloc.free(self.files);
         if (self.hooks.len > 0) alloc.free(self.hooks);
-        if (self.trusted.len > 0) alloc.free(self.trusted);
-        if (self.trusted_by_agent.len > 0) alloc.free(self.trusted_by_agent);
-        if (self.changed.len > 0) alloc.free(self.changed);
+        if (self.hook_files.len > 0) alloc.free(self.hook_files);
+        if (self.hook_file_of.len > 0) alloc.free(self.hook_file_of);
         if (self.disabled.len > 0) alloc.free(self.disabled);
         if (self.workspace_root.len > 0) alloc.free(self.workspace_root);
         if (self.home) |text| alloc.free(text);
-        if (self.digests.len > 0) alloc.free(self.digests);
         if (self.sources.len > 0) alloc.free(self.sources);
         for (self.problems) |problem| {
             alloc.free(problem.path);
@@ -67,21 +85,21 @@ pub const Snapshot = struct {
     }
 
     pub fn runnable(self: *const Snapshot, alloc: std.mem.Allocator, trust_required: bool) std.mem.Allocator.Error![]*const hooks.config.Hook {
-        var list: std.ArrayList(*const hooks.config.Hook) = .empty;
+        var list: collections.List(*const hooks.config.Hook) = .empty;
         errdefer list.deinit(alloc);
         for (self.hooks, 0..) |hook, index| {
             if (self.trust_refused or self.disabled[index]) continue;
-            if (trust_required and !self.trusted[index] and !self.changed[index]) continue;
+            if (trust_required and self.stateOf(index) == .waits_for_trust) continue;
             try list.append(alloc, hook);
         }
         return list.toOwnedSlice(alloc);
     }
 
-    pub fn pending(self: *const Snapshot) usize {
+    pub fn countInState(self: *const Snapshot, state: trust.FileState) usize {
         if (self.trust_refused) return 0;
         var count: usize = 0;
-        for (self.trusted, self.changed, self.disabled) |is_trusted, is_changed, is_disabled| {
-            if (!is_trusted and !is_changed and !is_disabled) count += 1;
+        for (self.disabled, 0..) |is_disabled, index| {
+            if (!is_disabled and self.stateOf(index) == state) count += 1;
         }
         return count;
     }
@@ -94,6 +112,14 @@ pub const Snapshot = struct {
         return count;
     }
 };
+
+fn parseOptions(file_layer: hooks.config.Layer, workspace_root: []const u8) hooks.config.ParseOptions {
+    return switch (file_layer) {
+        .profile, .workspace => .{ .layer = .profile, .workspace_root = workspace_root },
+        .project => .{ .layer = .project },
+        .claude_user, .claude_project => .{ .layer = file_layer, .report_unknown_keys = false },
+    };
+}
 
 fn samePath(alloc: std.mem.Allocator, a: []const u8, b: []const u8) std.mem.Allocator.Error!bool {
     if (std.mem.eql(u8, a, b)) return true;
@@ -120,19 +146,14 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
         null;
     defer if (profile_path) |text| alloc.free(text);
 
-    const project_path = try std.Io.Dir.path.join(alloc, &.{ paths.workspace_root, ".fx/hooks.json" });
+    const project_path = try std.Io.Dir.path.join(alloc, &.{ paths.workspace_root, project_hook_file });
     defer alloc.free(project_path);
 
     var profile_parsed = false;
-    if (profile_path) |text| {
-        profile_parsed = try builder.readCandidate(text, .{
-            .layer = .profile,
-            .workspace_root = paths.workspace_root,
-        }, true);
-    }
+    if (profile_path) |text| profile_parsed = try builder.readCandidate(text, .profile);
     const same_as_profile = if (profile_path) |text| try samePath(alloc, text, project_path) else false;
     if (!same_as_profile) {
-        _ = try builder.readCandidate(project_path, .{ .layer = .project }, false);
+        _ = try builder.readCandidate(project_path, .project);
     } else {
         _ = try builder.watch(project_path, statStamp(project_path) orelse .missing);
     }
@@ -141,19 +162,17 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
         if (paths.home) |home| {
             const user_settings = try std.Io.Dir.path.join(alloc, &.{ home, ".claude/settings.json" });
             defer alloc.free(user_settings);
-            _ = try builder.readCandidate(user_settings, .{ .layer = .claude_user, .report_unknown_keys = false }, false);
+            _ = try builder.readCandidate(user_settings, .claude_user);
 
-            const project_settings = try std.Io.Dir.path.join(alloc, &.{ paths.workspace_root, ".claude/settings.json" });
-            defer alloc.free(project_settings);
-            if (!try samePath(alloc, user_settings, project_settings)) {
-                _ = try builder.readCandidate(project_settings, .{ .layer = .claude_project, .report_unknown_keys = false }, false);
-            } else {
-                _ = try builder.watch(project_settings, statStamp(project_settings) orelse .missing);
+            for (claude_project_files) |relative| {
+                const project_settings = try std.Io.Dir.path.join(alloc, &.{ paths.workspace_root, relative });
+                defer alloc.free(project_settings);
+                if (try samePath(alloc, user_settings, project_settings)) {
+                    _ = try builder.watch(project_settings, statStamp(project_settings) orelse .missing);
+                } else {
+                    _ = try builder.readCandidate(project_settings, .claude_project);
+                }
             }
-
-            const local_settings = try std.Io.Dir.path.join(alloc, &.{ paths.workspace_root, ".claude/settings.local.json" });
-            defer alloc.free(local_settings);
-            _ = try builder.readCandidate(local_settings, .{ .layer = .claude_project, .report_unknown_keys = false }, false);
         }
     }
 
@@ -171,27 +190,15 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
             error.OutOfMemory => return error.OutOfMemory,
             error.TrustFileUnsafe => {
                 trust_refused = true;
-                try builder.problem(
-                    trust_file,
-                    "",
-                    "other users can write this file; fx runs no hook until you run chmod go-w on it",
-                );
+                try builder.problem(trust_file, "", "other users can write this file; fx runs no hook until you run chmod go-w on it");
             },
             error.TrustFileNotRegular => {
                 trust_refused = true;
-                try builder.problem(
-                    trust_file,
-                    "",
-                    "this is not a regular file; fx runs no hook until you replace it with a file",
-                );
+                try builder.problem(trust_file, "", "this is not a regular file; fx runs no hook until you replace it with a file");
             },
             error.TrustFileInvalid => {
                 trust_refused = true;
-                try builder.problem(
-                    trust_file,
-                    "",
-                    "is not a trust file fx wrote; fx runs no hook until you fix or remove it",
-                );
+                try builder.problem(trust_file, "", "is not a trust file fx wrote; fx runs no hook until you fix or remove it");
             },
             error.TrustFileUnreadable => {
                 trust_refused = true;
@@ -200,24 +207,95 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
         }
     }
 
+    try builder.collectSources();
     try builder.collectHooks();
-    try builder.markTrusted(&store);
+    builder.folder_trusted = store.isFolderTrusted(paths.workspace_root);
+    builder.markTrust(&store);
     try builder.markDisabled(&store);
     builder.trust_refused = trust_refused;
     if (trust_refused) debug_trace.logf("hooks", "the trust file is refused, so no hook runs for {s}", .{paths.workspace_root});
 
-    var trusted_count: usize = 0;
-    for (builder.trusted.items) |is_trusted| {
-        if (is_trusted) trusted_count += 1;
-    }
-    debug_trace.logf("hooks", "loaded {d} hooks for {s}: {d} trusted, {d} problems", .{
+    debug_trace.logf("hooks", "loaded {d} hooks from {d} hook files for {s}: folder trusted={}, {d} problems", .{
         builder.hooks.items.len,
+        builder.hook_files.items.len,
         paths.workspace_root,
-        trusted_count,
+        builder.folder_trusted,
         builder.problems.items.len,
     });
 
     return builder.finish();
+}
+
+pub fn stateNow(alloc: std.mem.Allocator, snapshot: *const Snapshot, index: usize) std.mem.Allocator.Error!trust.FileState {
+    const hook_file = snapshot.hook_files[index];
+    const now = (try hooksSha256Now(alloc, hook_file.path, hook_file.file_layer, hook_file.layer, snapshot.workspace_root)) orelse return .changed;
+    if (!std.mem.eql(u8, &now, &hook_file.hooks_sha256)) return .changed;
+    const home = snapshot.home orelse return .waits_for_trust;
+    const trust_file = try trust.path(alloc, home);
+    defer alloc.free(trust_file);
+    var store = trust.load(alloc, trust_file) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .waits_for_trust,
+    };
+    defer store.deinit(alloc);
+    const folder_trusted = store.isFolderTrusted(snapshot.workspace_root);
+    return trust.decide(&store, hook_file.owner(), folder_trusted, hook_file.source(snapshot.workspace_root), now);
+}
+
+pub fn hooksSha256Now(
+    alloc: std.mem.Allocator,
+    file_path: []const u8,
+    file_layer: hooks.config.Layer,
+    layer: hooks.config.Layer,
+    workspace_root: []const u8,
+) std.mem.Allocator.Error!?trust.Hash {
+    const bytes = switch (try readHookFile(alloc, file_path, file_layer == .profile)) {
+        .bytes => |bytes| bytes,
+        .missing, .refused, .failed => return null,
+    };
+    defer alloc.free(bytes);
+    var parsed = try hooks.config.parse(alloc, bytes, parseOptions(file_layer, workspace_root));
+    defer parsed.deinit(alloc);
+    return trust.hooksSha256(parsed.hooks, layer);
+}
+
+const ReadResult = union(enum) {
+    bytes: []u8,
+    missing,
+    refused: []const u8,
+    failed: anyerror,
+};
+
+fn readHookFile(alloc: std.mem.Allocator, file_path: []const u8, check_mode: bool) std.mem.Allocator.Error!ReadResult {
+    const io = io_mod.getIo();
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), file_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return .missing,
+        else => return .{ .failed = err },
+    };
+    if (stat.kind != .file) return .{ .refused = "is not a regular file" };
+    if (stat.size > max_file_bytes) return .{ .refused = "is larger than 1 MiB; fx ignores it" };
+    if (check_mode and stat.permissions.toMode() & trust.group_or_other_write != 0) {
+        return .{ .refused = "other users can write this file; fx ignores it until you run chmod go-w on it" };
+    }
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), file_path, .follow) catch |err| switch (err) {
+        error.DurablePathUnsafe => return .{ .refused = "is not a regular file" },
+        else => return .{ .failed = err },
+    };
+    defer file.close(io);
+    const bytes = io_mod.readFileToEnd(alloc, &file, max_file_bytes + 1) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failed = err },
+    };
+    return .{ .bytes = bytes };
+}
+
+pub fn shownName(arena: std.mem.Allocator, file_path: []const u8, workspace_root: []const u8) std.mem.Allocator.Error![]const u8 {
+    if (file_path.len > workspace_root.len + 1 and std.mem.startsWith(u8, file_path, workspace_root) and file_path[workspace_root.len] == '/') {
+        return file_path[workspace_root.len + 1 ..];
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    profile_paths.writeDisplayText(&out.writer, file_path) catch return error.OutOfMemory;
+    return out.written();
 }
 
 pub fn changed(snapshot: *const Snapshot) bool {
@@ -245,18 +323,18 @@ const SeenId = struct { id: []const u8, path: []const u8 };
 const Builder = struct {
     alloc: std.mem.Allocator,
     paths: Paths,
-    files: std.ArrayList(hooks.config.File) = .empty,
-    file_paths: std.ArrayList([]const u8) = .empty,
-    hooks: std.ArrayList(*const hooks.config.Hook) = .empty,
-    trusted: std.ArrayList(bool) = .empty,
-    trusted_by_agent: std.ArrayList(bool) = .empty,
-    changed: std.ArrayList(bool) = .empty,
-    disabled: std.ArrayList(bool) = .empty,
-    digests: std.ArrayList([Sha256.digest_length]u8) = .empty,
-    sources: std.ArrayList([]const u8) = .empty,
-    problems: std.ArrayList(Problem) = .empty,
-    watched: std.ArrayList(Watched) = .empty,
+    files: collections.List(hooks.config.File) = .empty,
+    file_paths: collections.List([]const u8) = .empty,
+    file_layers: collections.List(hooks.config.Layer) = .empty,
+    hook_files: collections.List(HookFile) = .empty,
+    hooks: collections.List(*const hooks.config.Hook) = .empty,
+    hook_file_of: collections.List(usize) = .empty,
+    disabled: collections.List(bool) = .empty,
+    sources: collections.List([]const u8) = .empty,
+    problems: collections.List(Problem) = .empty,
+    watched: collections.List(Watched) = .empty,
     claude_settings: bool = false,
+    folder_trusted: bool = false,
     trust_refused: bool = false,
 
     fn deinit(self: *Builder) void {
@@ -264,12 +342,11 @@ const Builder = struct {
         for (self.files.items) |*file| file.deinit(alloc);
         self.files.deinit(alloc);
         self.file_paths.deinit(alloc);
+        self.file_layers.deinit(alloc);
+        self.hook_files.deinit(alloc);
         self.hooks.deinit(alloc);
-        self.trusted.deinit(alloc);
-        self.trusted_by_agent.deinit(alloc);
-        self.changed.deinit(alloc);
+        self.hook_file_of.deinit(alloc);
         self.disabled.deinit(alloc);
-        self.digests.deinit(alloc);
         self.sources.deinit(alloc);
         for (self.problems.items) |entry| {
             alloc.free(entry.path);
@@ -282,76 +359,44 @@ const Builder = struct {
     }
 
     fn finish(self: *Builder) std.mem.Allocator.Error!Snapshot {
-        var snapshot = Snapshot{ .claude_settings = self.claude_settings, .trust_refused = self.trust_refused };
+        var snapshot = Snapshot{
+            .claude_settings = self.claude_settings,
+            .folder_trusted = self.folder_trusted,
+            .trust_refused = self.trust_refused,
+        };
         errdefer snapshot.deinit(self.alloc);
         snapshot.files = try self.files.toOwnedSlice(self.alloc);
         snapshot.hooks = try self.hooks.toOwnedSlice(self.alloc);
-        snapshot.trusted = try self.trusted.toOwnedSlice(self.alloc);
-        snapshot.trusted_by_agent = try self.trusted_by_agent.toOwnedSlice(self.alloc);
-        snapshot.changed = try self.changed.toOwnedSlice(self.alloc);
+        snapshot.hook_files = try self.hook_files.toOwnedSlice(self.alloc);
+        snapshot.hook_file_of = try self.hook_file_of.toOwnedSlice(self.alloc);
         snapshot.disabled = try self.disabled.toOwnedSlice(self.alloc);
-        snapshot.digests = try self.digests.toOwnedSlice(self.alloc);
         snapshot.sources = try self.sources.toOwnedSlice(self.alloc);
         snapshot.problems = try self.problems.toOwnedSlice(self.alloc);
         snapshot.watched = try self.watched.toOwnedSlice(self.alloc);
         snapshot.workspace_root = try self.alloc.dupe(u8, self.paths.workspace_root);
         snapshot.home = if (self.paths.home) |home| try self.alloc.dupe(u8, home) else null;
         self.file_paths.deinit(self.alloc);
+        self.file_layers.deinit(self.alloc);
         return snapshot;
     }
 
-    fn readCandidate(
-        self: *Builder,
-        file_path: []const u8,
-        options: hooks.config.ParseOptions,
-        check_mode: bool,
-    ) std.mem.Allocator.Error!bool {
-        const io = io_mod.getIo();
-        const stat = std.Io.Dir.cwd().statFile(io, file_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => {
-                _ = try self.watch(file_path, .missing);
+    fn readCandidate(self: *Builder, file_path: []const u8, file_layer: hooks.config.Layer) std.mem.Allocator.Error!bool {
+        const watched_path = try self.watch(file_path, statStamp(file_path) orelse .missing);
+        const bytes = switch (try readHookFile(self.alloc, file_path, file_layer == .profile)) {
+            .bytes => |bytes| bytes,
+            .missing => return false,
+            .refused => |message| {
+                try self.problem(file_path, "", message);
                 return false;
             },
-            else => {
-                _ = try self.watch(file_path, .missing);
+            .failed => |err| {
                 try self.problemFormat(file_path, "", "could not read this file: {s}", .{@errorName(err)});
                 return false;
             },
-        };
-
-        const watched_path = try self.watch(file_path, stampOf(stat));
-        if (stat.kind != .file) {
-            try self.problem(file_path, "", "is not a regular file");
-            return false;
-        }
-        if (stat.size > max_file_bytes) {
-            try self.problem(file_path, "", "is larger than 1 MiB; fx ignores it");
-            return false;
-        }
-        if (check_mode and stat.permissions.toMode() & trust.group_or_other_write != 0) {
-            try self.problem(file_path, "", "other users can write this file; fx ignores it until you run chmod go-w on it");
-            return false;
-        }
-
-        var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), file_path, .follow) catch |err| switch (err) {
-            error.DurablePathUnsafe => {
-                try self.problem(file_path, "", "is not a regular file");
-                return false;
-            },
-            else => {
-                try self.problemFormat(file_path, "", "could not read this file: {s}", .{@errorName(err)});
-                return false;
-            },
-        };
-        defer file.close(io);
-
-        const bytes = io_mod.readFileToEnd(self.alloc, &file, max_file_bytes + 1) catch |err| {
-            try self.problemFormat(file_path, "", "could not read this file: {s}", .{@errorName(err)});
-            return false;
         };
         defer self.alloc.free(bytes);
 
-        var parsed = try hooks.config.parse(self.alloc, bytes, options);
+        var parsed = try hooks.config.parse(self.alloc, bytes, parseOptions(file_layer, self.paths.workspace_root));
         var kept = false;
         defer if (!kept) parsed.deinit(self.alloc);
         for (parsed.diagnostics) |diagnostic| {
@@ -367,11 +412,35 @@ const Builder = struct {
         try self.files.append(self.alloc, parsed);
         kept = true;
         try self.file_paths.append(self.alloc, watched_path);
+        try self.file_layers.append(self.alloc, file_layer);
         return true;
     }
 
+    fn collectSources(self: *Builder) std.mem.Allocator.Error!void {
+        for (self.files.items, 0..) |*file, file_index| {
+            for (file.hooks) |*hook| {
+                if (self.hookFileIndex(file_index, hook.layer) != null) continue;
+                try self.hook_files.append(self.alloc, .{
+                    .path = self.file_paths.items[file_index],
+                    .file_index = file_index,
+                    .file_layer = self.file_layers.items[file_index],
+                    .layer = hook.layer,
+                    .hooks_sha256 = trust.hooksSha256(file.hooks, hook.layer),
+                    .state = .waits_for_trust,
+                });
+            }
+        }
+    }
+
+    fn hookFileIndex(self: *const Builder, file_index: usize, layer: hooks.config.Layer) ?usize {
+        for (self.hook_files.items, 0..) |hook_file, index| {
+            if (hook_file.file_index == file_index and hook_file.layer == layer) return index;
+        }
+        return null;
+    }
+
     fn collectHooks(self: *Builder) std.mem.Allocator.Error!void {
-        var seen: std.ArrayList(SeenId) = .empty;
+        var seen: collections.List(SeenId) = .empty;
         defer seen.deinit(self.alloc);
 
         for (self.files.items, 0..) |*file, file_index| {
@@ -384,39 +453,17 @@ const Builder = struct {
                     });
                     continue;
                 }
-                seen.append(self.alloc, .{ .id = hook.id, .path = file_path }) catch |err| {
-                    return err;
-                };
+                try seen.append(self.alloc, .{ .id = hook.id, .path = file_path });
                 try self.hooks.append(self.alloc, hook);
                 try self.sources.append(self.alloc, file_path);
+                try self.hook_file_of.append(self.alloc, self.hookFileIndex(file_index, hook.layer).?);
             }
         }
     }
 
-    fn markTrusted(self: *Builder, store: *const trust.Store) std.mem.Allocator.Error!void {
-        for (self.hooks.items, 0..) |hook, index| {
-            var named = try trust.namedFiles(self.alloc, hook.command, self.paths.workspace_root, self.paths.home);
-            defer named.deinit(self.alloc);
-
-            if (named.dropped > 0) {
-                try self.problemFormat(self.sources.items[index], hook.where, "this hook names more than {d} files; trust covers only the first {d}", .{
-                    trust.max_named_files,
-                    trust.max_named_files,
-                });
-            }
-
-            for (named.files) |file_path| {
-                _ = try self.watch(file_path, statStamp(file_path) orelse .missing);
-            }
-
-            const value = try trust.digest(self.alloc, hook, self.paths.workspace_root, named.files);
-            try self.digests.append(self.alloc, value);
-            const identity = try trust.identityOf(self.alloc, hook, self.sources.items[index]);
-            defer self.alloc.free(identity);
-            const trusted = store.contains(value);
-            try self.trusted.append(self.alloc, trusted);
-            try self.trusted_by_agent.append(self.alloc, trusted and store.trustedByAgent(value));
-            try self.changed.append(self.alloc, !trusted and store.holdsOtherDigest(identity, value));
+    fn markTrust(self: *Builder, store: *const trust.Store) void {
+        for (self.hook_files.items) |*hook_file| {
+            hook_file.state = trust.decide(store, hook_file.owner(), self.folder_trusted, hook_file.source(self.paths.workspace_root), hook_file.hooks_sha256);
         }
     }
 
@@ -453,7 +500,7 @@ const Builder = struct {
     }
 };
 
-fn claimId(seen: *std.ArrayList(SeenId), id: []const u8) ?[]const u8 {
+fn claimId(seen: *collections.List(SeenId), id: []const u8) ?[]const u8 {
     for (seen.items) |entry| {
         if (std.mem.eql(u8, entry.id, id)) return entry.path;
     }
@@ -470,7 +517,7 @@ fn stampOf(stat: std.Io.File.Stat) Stamp {
 }
 
 fn statStamp(file_path: []const u8) ?Stamp {
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), file_path, .{}) catch |err| switch (err) {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), file_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return .missing,
         else => return null,
     };
@@ -558,9 +605,10 @@ test "a profile and a project file both load, in run order" {
     try std.testing.expectEqual(@as(usize, 0), snapshot.problems.len);
     try std.testing.expectEqual(hooks.EventName.pre_tool_use, snapshot.hooks[0].event);
     try std.testing.expectEqual(hooks.EventName.stop, snapshot.hooks[1].event);
-    try std.testing.expect(!snapshot.trusted[0]);
-    try std.testing.expect(!snapshot.trusted[1]);
-    try std.testing.expectEqual(@as(usize, 2), snapshot.pending());
+    try std.testing.expectEqual(trust.FileState.waits_for_trust, snapshot.stateOf(0));
+    try std.testing.expectEqual(trust.FileState.waits_for_trust, snapshot.stateOf(1));
+    try std.testing.expectEqual(@as(usize, 2), snapshot.countInState(.waits_for_trust));
+    try std.testing.expectEqual(@as(usize, 2), snapshot.hook_files.len);
 
     const all = try snapshot.runnable(alloc, false);
     defer alloc.free(all);
@@ -571,76 +619,114 @@ test "a profile and a project file both load, in run order" {
     try std.testing.expectEqual(@as(usize, 0), trusted_only.len);
 }
 
-test "a hook whose digest changed since it was trusted reads as changed and does not run, and a hook with no entry still waits" {
-    const alloc = std.testing.allocator;
-    var fixture = try Fixture.init(alloc);
-    defer fixture.deinit(alloc);
-    const profile_text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./p.sh\"}]}]}}";
-    try writeProfile(alloc, &fixture, profile_text);
-    try writeProject(alloc, &fixture, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./s.sh\"}]}]}}");
-
-    const profile_path = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks.json"});
-    defer alloc.free(profile_path);
-    var parsed = try hooks.config.parse(alloc, profile_text, .{ .layer = .profile, .workspace_root = fixture.workspace });
-    defer parsed.deinit(alloc);
-    const identity = try trust.identityOf(alloc, &parsed.hooks[0], profile_path);
-    defer alloc.free(identity);
-    var store = trust.Store{};
-    defer store.deinit(alloc);
-    try store.addWithIdentity(alloc, @splat(0x55), "PreToolUse hook ./p.sh", identity);
-    const trust_file = try trust.path(alloc, fixture.home);
-    defer alloc.free(trust_file);
-    try trust.save(alloc, trust_file, &store);
-
+fn approveAll(alloc: std.mem.Allocator, fixture: *const Fixture, folder: ?[]const u8) !void {
     var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer snapshot.deinit(alloc);
-
-    try std.testing.expectEqual(@as(usize, 2), snapshot.hooks.len);
-    try std.testing.expect(!snapshot.trusted[0]);
-    try std.testing.expect(snapshot.changed[0]);
-    try std.testing.expect(!snapshot.trusted[1]);
-    try std.testing.expect(!snapshot.changed[1]);
-    try std.testing.expectEqual(@as(usize, 1), snapshot.pending());
-
-    const runnable_now = try snapshot.runnable(alloc, true);
-    defer alloc.free(runnable_now);
-    try std.testing.expectEqual(@as(usize, 1), runnable_now.len);
-    try std.testing.expectEqualStrings("./p.sh", runnable_now[0].command.shell);
+    const trust_file = try trust.path(alloc, fixture.home);
+    defer alloc.free(trust_file);
+    var store = try trust.load(alloc, trust_file);
+    defer store.deinit(alloc);
+    if (folder) |path| _ = try store.trustFolder(alloc, path);
+    for (snapshot.hook_files) |hook_file| {
+        _ = try store.approve(alloc, hook_file.source(fixture.workspace), hook_file.hooks_sha256);
+    }
+    try trust.save(alloc, trust_file, &store);
 }
 
-test "a trusted digest runs, an untrusted one waits" {
+const profile_hooks = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./p.sh\"}]}]}}";
+const project_hooks = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./s.sh\"}]}]}}";
+
+test "a repo file's hooks run only in a trusted folder, and the person's own file needs only its approval" {
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
-    const profile_text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./p.sh\"}]}]}}";
-    try writeProfile(alloc, &fixture, profile_text);
-    try writeProject(alloc, &fixture, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./s.sh\"}]}]}}");
+    try writeProfile(alloc, &fixture, profile_hooks);
+    try writeProject(alloc, &fixture, project_hooks);
 
-    var parsed = try hooks.config.parse(alloc, profile_text, .{ .layer = .profile, .workspace_root = fixture.workspace });
-    defer parsed.deinit(alloc);
-    var named = try trust.namedFiles(alloc, parsed.hooks[0].command, fixture.workspace, fixture.home);
-    defer named.deinit(alloc);
-    const value = try trust.digest(alloc, &parsed.hooks[0], fixture.workspace, named.files);
+    try approveAll(alloc, &fixture, null);
+    {
+        var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+        defer snapshot.deinit(alloc);
+        try std.testing.expect(!snapshot.folder_trusted);
+        try std.testing.expectEqual(trust.FileState.runs, snapshot.stateOf(0));
+        try std.testing.expectEqual(trust.FileState.waits_for_trust, snapshot.stateOf(1));
+        const trusted_only = try snapshot.runnable(alloc, true);
+        defer alloc.free(trusted_only);
+        try std.testing.expectEqual(@as(usize, 1), trusted_only.len);
+        try std.testing.expectEqual(snapshot.hooks[0], trusted_only[0]);
+    }
 
-    var store = trust.Store{};
-    defer store.deinit(alloc);
-    try store.add(alloc, value, "profile hook");
-    const trust_file = try trust.path(alloc, fixture.home);
-    defer alloc.free(trust_file);
-    try trust.save(alloc, trust_file, &store);
+    try approveAll(alloc, &fixture, fixture.workspace);
+    var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+    defer snapshot.deinit(alloc);
+    try std.testing.expect(snapshot.folder_trusted);
+    try std.testing.expectEqual(trust.FileState.runs, snapshot.stateOf(1));
+    const all = try snapshot.runnable(alloc, true);
+    defer alloc.free(all);
+    try std.testing.expectEqual(@as(usize, 2), all.len);
+}
+
+test "a hook file whose hooks changed since the approval reads as changed, before and after a reload" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeProject(alloc, &fixture, project_hooks);
+    try approveAll(alloc, &fixture, fixture.workspace);
 
     var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(trust.FileState.runs, snapshot.stateOf(0));
+    try std.testing.expectEqual(trust.FileState.runs, try stateNow(alloc, &snapshot, 0));
 
+    try writeProject(alloc, &fixture, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./other.sh\"}]}]}}");
+    try std.testing.expect(changed(&snapshot));
+    try std.testing.expectEqual(trust.FileState.changed, try stateNow(alloc, &snapshot, 0));
+
+    var reloaded = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+    defer reloaded.deinit(alloc);
+    try std.testing.expectEqual(trust.FileState.changed, reloaded.stateOf(0));
+    try std.testing.expectEqual(@as(usize, 1), reloaded.countInState(.changed));
+    const runnable_now = try reloaded.runnable(alloc, true);
+    defer alloc.free(runnable_now);
+    try std.testing.expectEqual(@as(usize, 1), runnable_now.len);
+}
+
+test "the check before a run holds a hook once the folder's trust is taken back" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeProject(alloc, &fixture, project_hooks);
+    try approveAll(alloc, &fixture, fixture.workspace);
+
+    var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(trust.FileState.runs, snapshot.stateOf(0));
+
+    const trust_file = try trust.path(alloc, fixture.home);
+    defer alloc.free(trust_file);
+    var store = try trust.load(alloc, trust_file);
+    defer store.deinit(alloc);
+    _ = store.untrustFolder(alloc, fixture.workspace, &.{});
+    try trust.save(alloc, trust_file, &store);
+    try std.testing.expectEqual(trust.FileState.waits_for_trust, try stateNow(alloc, &snapshot, 0));
+}
+
+test "the profile file's hooks for a workspace are a source of their own, apart from its own hooks" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const text = try alloc.print("{{\"hooks\":{{\"Stop\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"a\"}}]}}]}},\"workspaces\":{{\"{s}\":{{\"hooks\":{{\"Stop\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"b\"}}]}}]}}}}}}}}", .{fixture.workspace});
+    defer alloc.free(text);
+    try writeProfile(alloc, &fixture, text);
+
+    var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+    defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), snapshot.hooks.len);
-    try std.testing.expect(snapshot.trusted[0]);
-    try std.testing.expect(!snapshot.trusted[1]);
-    try std.testing.expectEqual(@as(usize, 1), snapshot.pending());
-
-    const trusted_only = try snapshot.runnable(alloc, true);
-    defer alloc.free(trusted_only);
-    try std.testing.expectEqual(@as(usize, 1), trusted_only.len);
-    try std.testing.expectEqual(snapshot.hooks[0], trusted_only[0]);
+    try std.testing.expectEqual(@as(usize, 2), snapshot.hook_files.len);
+    try std.testing.expectEqual(hooks.config.Layer.profile, snapshot.hook_files[0].layer);
+    try std.testing.expectEqual(hooks.config.Layer.workspace, snapshot.hook_files[1].layer);
+    try std.testing.expectEqual(@as(?[]const u8, null), snapshot.hook_files[0].source(fixture.workspace).workspace);
+    try std.testing.expectEqualStrings(fixture.workspace, snapshot.hook_files[1].source(fixture.workspace).workspace.?);
 }
 
 test "a profile file others can write is ignored" {
@@ -807,77 +893,6 @@ test "a matcher the matcher language does not know is a problem that names it, a
     try std.testing.expect(findProblem(&snapshot, "matcher \"\\b\" is not valid"));
 }
 
-test "a hook's script is watched and its digest follows the content" {
-    const alloc = std.testing.allocator;
-    var fixture = try Fixture.init(alloc);
-    defer fixture.deinit(alloc);
-    try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./guard.sh\"}]}]}}");
-    const guard = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "guard.sh" });
-    defer alloc.free(guard);
-    try writeFixture(alloc, guard, "echo 1");
-
-    var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
-    defer snapshot.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), snapshot.hooks.len);
-    var saw_guard = false;
-    for (snapshot.watched) |entry| {
-        if (std.mem.eql(u8, entry.path, guard)) saw_guard = true;
-    }
-    try std.testing.expect(saw_guard);
-    try std.testing.expect(!changed(&snapshot));
-    const first_digest = snapshot.digests[0];
-
-    try writeFixture(alloc, guard, "echo 1 && echo a longer line");
-    try std.testing.expect(changed(&snapshot));
-
-    var second = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
-    defer second.deinit(alloc);
-    try std.testing.expect(!std.mem.eql(u8, &first_digest, &second.digests[0]));
-}
-
-test "a named file rewritten after the snapshot is read reads as changed, and its hook loses trust" {
-    const alloc = std.testing.allocator;
-    var fixture = try Fixture.init(alloc);
-    defer fixture.deinit(alloc);
-    const profile_text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./guard.sh\"}]}]}}";
-    try writeProfile(alloc, &fixture, profile_text);
-    const guard = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "guard.sh" });
-    defer alloc.free(guard);
-    try writeFixture(alloc, guard, "echo 1");
-
-    var parsed = try hooks.config.parse(alloc, profile_text, .{ .layer = .profile, .workspace_root = fixture.workspace });
-    defer parsed.deinit(alloc);
-    var named = try trust.namedFiles(alloc, parsed.hooks[0].command, fixture.workspace, fixture.home);
-    defer named.deinit(alloc);
-    const value = try trust.digest(alloc, &parsed.hooks[0], fixture.workspace, named.files);
-
-    var store = trust.Store{};
-    defer store.deinit(alloc);
-    try store.add(alloc, value, "profile hook");
-    const trust_file = try trust.path(alloc, fixture.home);
-    defer alloc.free(trust_file);
-    try trust.save(alloc, trust_file, &store);
-
-    var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
-    defer snapshot.deinit(alloc);
-    try std.testing.expect(snapshot.trusted[0]);
-    var stamped = false;
-    for (snapshot.watched) |entry| {
-        if (!std.mem.eql(u8, entry.path, guard)) continue;
-        stamped = true;
-        try std.testing.expect(std.meta.eql(entry.stamp, statStamp(guard).?));
-    }
-    try std.testing.expect(stamped);
-    try std.testing.expect(!changed(&snapshot));
-
-    try writeFixture(alloc, guard, "echo 1 && echo a longer line");
-    try std.testing.expect(changed(&snapshot));
-
-    var after = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
-    defer after.deinit(alloc);
-    try std.testing.expect(!after.trusted[0]);
-}
-
 test "creating or deleting a watched file counts as a change" {
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);
@@ -954,7 +969,7 @@ test "a trust file others can write trusts nothing" {
     defer snapshot.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), snapshot.hooks.len);
-    try std.testing.expect(!snapshot.trusted[0]);
+    try std.testing.expect(snapshot.stateOf(0) != .runs);
     try std.testing.expect(findProblem(&snapshot, "fx runs no hook"));
 }
 
@@ -971,7 +986,7 @@ test "a trust path that is not a regular file trusts nothing and says so" {
     defer snapshot.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), snapshot.hooks.len);
-    try std.testing.expect(!snapshot.trusted[0]);
+    try std.testing.expect(snapshot.stateOf(0) != .runs);
     try std.testing.expectEqual(@as(usize, 1), snapshot.problems.len);
     try std.testing.expectEqualStrings(
         "this is not a regular file; fx runs no hook until you replace it with a file",
@@ -1005,7 +1020,7 @@ test "a refused trust file stops every hook, whatever the trust rule" {
     const trusted_only = try snapshot.runnable(alloc, true);
     defer alloc.free(trusted_only);
     try std.testing.expectEqual(@as(usize, 0), trusted_only.len);
-    try std.testing.expectEqual(@as(usize, 0), snapshot.pending());
+    try std.testing.expectEqual(@as(usize, 0), snapshot.countInState(.waits_for_trust));
     try std.testing.expect(snapshot.trust_refused);
     try std.testing.expectEqual(@as(usize, 0), snapshot.disabledCount());
 }
@@ -1039,7 +1054,7 @@ test "a hook disabled for this workspace never runs and does not wait for trust"
     const trusted_only = try snapshot.runnable(alloc, true);
     defer alloc.free(trusted_only);
     try std.testing.expectEqual(@as(usize, 0), trusted_only.len);
-    try std.testing.expectEqual(@as(usize, 1), snapshot.pending());
+    try std.testing.expectEqual(@as(usize, 1), snapshot.countInState(.waits_for_trust));
 }
 
 test "problems from the hook files pass through" {
@@ -1056,4 +1071,90 @@ test "problems from the hook files pass through" {
     try std.testing.expectEqual(@as(usize, 1), snapshot.problems.len);
     try std.testing.expectEqualStrings(project_file, snapshot.problems[0].path);
     try std.testing.expectEqualStrings("unknown event \"Nope\"", snapshot.problems[0].message);
+}
+
+test "hooks loader reports a problem when a candidate parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    {
+        var fixture = try Fixture.init(alloc);
+        defer fixture.deinit(alloc);
+        var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), snapshot.hooks.len);
+        try std.testing.expectEqual(@as(usize, 0), snapshot.problems.len);
+    }
+
+    {
+        var fixture = try Fixture.init(alloc);
+        defer fixture.deinit(alloc);
+        try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./p.sh\",\"id\":\"ok\"}]}]}}");
+        var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.hooks.len);
+        try std.testing.expectEqual(@as(usize, 0), snapshot.problems.len);
+    }
+
+    {
+        var fixture = try Fixture.init(alloc);
+        defer fixture.deinit(alloc);
+        var file = try fixture.tmp.dir.createFile(io, "workspace/.fx", .{});
+        file.close(io);
+        const project_file = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, ".fx/hooks.json" });
+        defer alloc.free(project_file);
+
+        var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.problems.len);
+        try std.testing.expectEqualStrings(project_file, snapshot.problems[0].path);
+        try std.testing.expectEqualStrings("could not read this file: NotDir", snapshot.problems[0].message);
+    }
+
+    {
+        var fixture = try Fixture.init(alloc);
+        defer fixture.deinit(alloc);
+        var file = try fixture.tmp.dir.createFile(io, "blocked_workspace", .{});
+        file.close(io);
+        const blocked_ws = try io_mod.dirRealpathAlloc(alloc, fixture.tmp.dir, "blocked_workspace");
+        defer alloc.free(blocked_ws);
+        const project_file = try std.Io.Dir.path.join(alloc, &.{ blocked_ws, ".fx/hooks.json" });
+        defer alloc.free(project_file);
+
+        var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = blocked_ws });
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.problems.len);
+        try std.testing.expectEqualStrings(project_file, snapshot.problems[0].path);
+        try std.testing.expectEqualStrings("could not read this file: NotDir", snapshot.problems[0].message);
+    }
+}
+
+test "statStamp returns null when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "hooks.json" });
+    defer alloc.free(missing_path);
+    try std.testing.expectEqual(@as(?Stamp, .missing), statStamp(missing_path));
+
+    try tmp.dir.createDirPath(io, "present");
+    const present_path = try std.Io.Dir.path.join(alloc, &.{ root, "present", "hooks.json" });
+    defer alloc.free(present_path);
+    try writeFixture(alloc, present_path, "{}");
+    const present_stamp = statStamp(present_path) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(present_stamp == .present);
+
+    var blocker = try tmp.dir.createFile(io, "blocker", .{});
+    blocker.close(io);
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "hooks.json" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectEqual(@as(?Stamp, null), statStamp(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "hooks.json" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectEqual(@as(?Stamp, null), statStamp(ancestor_blocked));
 }

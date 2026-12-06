@@ -1,9 +1,11 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const process_tree = @import("process_tree.zig");
+const process_group = @import("../shared/process_group.zig");
 const io_mod = @import("../shared/io.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
@@ -17,6 +19,7 @@ const types = @import("../shared/types.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
+const child_env = @import("../child_env/child_env.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
@@ -41,6 +44,7 @@ pub const Config = struct {
     shell_grant_epoch: ?u64 = null,
     termination_grace_ms: ?i64 = null,
     timeout_stop: TimeoutStop = .force,
+    identity: child_env.Identity = .{},
     extra_environment: []const EnvironmentVariable = &.{},
     process_observer_ctx: ?*anyopaque = null,
     on_process_started: ?*const fn (ctx: ?*anyopaque, pid: std.posix.pid_t, include_root: bool) void = null,
@@ -52,15 +56,8 @@ pub const EnvironmentVariable = struct {
     value: []const u8,
 };
 
-const ai_agent_env = "AI_AGENT";
-const ai_agent_name = "fx";
-
-pub fn applyAgentEnvironment(environment: *std.process.Environ.Map) !void {
-    try environment.put(ai_agent_env, ai_agent_name);
-}
-
 fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !void {
-    try applyAgentEnvironment(environment);
+    try child_env.apply(environment, cfg.identity);
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 
@@ -109,6 +106,11 @@ const foreground_session_replace_failure_marker_bytes =
     foreground_session_replace_failure_prefix.len +
     foreground_session_failure_nonce_hex_bytes + 1;
 const foreground_session_force_signal = std.posix.SIG.USR1;
+comptime {
+    if (supports_foreground_session) {
+        std.debug.assert(foreground_session_force_signal == process_group.supervisor_stop_signal);
+    }
+}
 const ForegroundSessionTerminationRequest = enum(std.c.sig_atomic_t) {
     none,
     graceful,
@@ -189,17 +191,17 @@ fn formatForegroundSessionControl(
     at_deadline: ForegroundSessionTerminationRequest,
 ) ![]const u8 {
     const deadline_text = if (deadline_ms) |value|
-        try scratch.print("{d}", .{value})
+        try fmt_rt.allocPrint(scratch, "{d}", .{value})
     else
         "none";
     if (at_deadline == .graceful) {
         const grace = termination_grace_ms orelse foreground_target_termination_grace_ms;
         if (grace <= 0) return error.InvalidTerminationGrace;
-        return scratch.print("{s}:{d}:graceful", .{ deadline_text, grace });
+        return fmt_rt.allocPrint(scratch, "{s}:{d}:graceful", .{ deadline_text, grace });
     }
     const grace = termination_grace_ms orelse return deadline_text;
     if (grace <= 0) return error.InvalidTerminationGrace;
-    return scratch.print("{s}:{d}", .{ deadline_text, grace });
+    return fmt_rt.allocPrint(scratch, "{s}:{d}", .{ deadline_text, grace });
 }
 
 fn deadlineRequest(stop: TimeoutStop) ForegroundSessionTerminationRequest {
@@ -442,6 +444,7 @@ const ChildWaiter = struct {
     ready: std.atomic.Value(bool) = .init(false),
     done: std.Io.Event = .unset,
     result: std.process.Child.WaitError!std.process.Child.Term = undefined,
+    door_slot: ?process_group.Slot = null,
     completed_ms: i64 = 0,
     future: ?std.Io.Future(void) = null,
 
@@ -462,6 +465,7 @@ const ChildWaiter = struct {
 
     fn waitMain(self: *ChildWaiter) void {
         self.result = self.child.wait(self.io);
+        if (self.door_slot) |slot| process_group.release(slot);
         self.completed_ms = io_mod.milliTimestamp();
         self.ready.store(true, .release);
         self.done.set(self.io);
@@ -1529,7 +1533,7 @@ fn executeProcessWithInput(
     var environment = try io_mod.cloneEnvironMap(scratch);
     defer environment.deinit();
     try applyCommandEnvironment(&environment, cfg);
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = argv,
         .stdin = if (closed_input) .pipe else .ignore,
         .stdout = .pipe,
@@ -1537,7 +1541,9 @@ fn executeProcessWithInput(
         .cwd = .{ .path = cwd },
         .environ_map = &environment,
         .pgid = if (isolate_process_group and builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
-    });
+    }, .{});
+    defer process_group.release(spawned.slot);
+    var child = spawned.child;
     if (child.stdin) |input| {
         input.close(io_mod.getIo());
         child.stdin = null;
@@ -1563,6 +1569,7 @@ fn executeProcessWithInput(
         null,
         process_group_id,
         .process_group,
+        spawned.slot,
     );
     const duration_ms = elapsedMs(started_ms, io_mod.milliTimestamp());
 
@@ -1653,14 +1660,16 @@ fn executeProcessWithDetachedSession(
     try helper_argv.appendSlice(scratch, argv);
 
     const started_ms = io_mod.milliTimestamp();
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = helper_argv.items,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
         .cwd = .{ .path = cwd },
         .environ_map = environ_map,
-    });
+    }, .{ .supervisor = true });
+    defer process_group.release(spawned.slot);
+    var child = spawned.child;
 
     var output = OutputCollector.init(scratch, cfg);
     defer output.deinit();
@@ -1700,6 +1709,7 @@ fn executeProcessWithDetachedSession(
         &launch_failure_probe,
         process_group_id,
         .foreground_supervisor,
+        spawned.slot,
     );
     collected.source = reconcileForegroundTerminationSource(
         collected.source,
@@ -1727,21 +1737,23 @@ pub fn spawnDetachedSession(
     argv: []const []const u8,
     cwd: []const u8,
     environ_map: ?*const std.process.Environ.Map,
-) !std.process.Child {
+) !DetachedSession {
     if (comptime !supports_foreground_session) return error.OperationUnsupported;
     const executable = try foregroundSessionExecutable(scratch);
     var helper_argv: std.ArrayList([]const u8) = .empty;
     try helper_argv.appendSlice(scratch, &.{ executable, foreground_session_token, "none" });
     try helper_argv.appendSlice(scratch, argv);
     const started_ms = io_mod.milliTimestamp();
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = helper_argv.items,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
         .cwd = .{ .path = cwd },
         .environ_map = environ_map,
-    });
+    }, .{ .supervisor = true });
+    errdefer process_group.release(spawned.slot);
+    var child = spawned.child;
     debug_trace.logf("core", "detached session supervisor spawned pid={?d} elapsed_ms={d}", .{
         child.id,
         io_mod.milliTimestamp() - started_ms,
@@ -1773,12 +1785,19 @@ pub fn spawnDetachedSession(
         child.id,
         io_mod.milliTimestamp() - started_ms,
     });
-    return child;
+    return .{ .child = child, .slot = spawned.slot };
 }
 
+pub const DetachedSession = struct {
+    child: std.process.Child,
+    slot: process_group.Slot,
+};
+
 pub fn finishDetachedSession(
-    child: *std.process.Child,
+    session: *DetachedSession,
 ) std.process.Child.WaitError!std.process.Child.Term {
+    defer process_group.release(session.slot);
+    const child = &session.child;
     const io = io_mod.getIo();
     const pid = child.id.?;
     if (child.stdin) |lifeline| {
@@ -1787,6 +1806,7 @@ pub fn finishDetachedSession(
     }
     debug_trace.logf("core", "detached session lifeline closed pid={d}", .{pid});
     var waiter = ChildWaiter.init(child);
+    waiter.door_slot = session.slot;
     waiter.start() catch |err| {
         debug_trace.logf("core", "detached session exit watch unavailable pid={d} err={s}", .{ pid, @errorName(err) });
         return child.wait(io);
@@ -1909,7 +1929,7 @@ fn executeProcessWithScriptUnisolated(
     environ_map: ?*const std.process.Environ.Map,
 ) !CollectedProcess {
     const started_ms = io_mod.milliTimestamp();
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = argv,
         .stdin = .pipe,
         .stdout = .pipe,
@@ -1917,7 +1937,9 @@ fn executeProcessWithScriptUnisolated(
         .cwd = .{ .path = cwd },
         .pgid = if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
         .environ_map = environ_map,
-    });
+    }, .{});
+    defer process_group.release(spawned.slot);
+    var child = spawned.child;
 
     var output = OutputCollector.init(scratch, cfg);
     defer output.deinit();
@@ -1943,6 +1965,7 @@ fn executeProcessWithScriptUnisolated(
         null,
         process_group_id,
         .process_group,
+        spawned.slot,
     );
     const duration_ms = elapsedMs(started_ms, io_mod.milliTimestamp());
 
@@ -2098,18 +2121,18 @@ fn artifactName(
     stem: []const u8,
     suffix: []const u8,
 ) ![]u8 {
-    return alloc.print("{s}{s}", .{ stem, suffix });
+    return fmt_rt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
 }
 
 fn artifactPath(alloc: Allocator, dir: []const u8, stem: []const u8, suffix: []const u8) ![]u8 {
-    const name = try alloc.print("{s}{s}", .{ stem, suffix });
+    const name = try fmt_rt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
     defer alloc.free(name);
     return std.Io.Dir.path.join(alloc, &.{ dir, name });
 }
 
 fn fallbackCommandArtifactDir(alloc: Allocator) ![]u8 {
     const temp_root = io_mod.getenv("TMPDIR") orelse "/tmp";
-    const pid_text = try alloc.print("{d}", .{currentProcessId()});
+    const pid_text = try fmt_rt.allocPrint(alloc, "{d}", .{currentProcessId()});
     defer alloc.free(pid_text);
     return std.Io.Dir.path.join(alloc, &.{ temp_root, command_artifact_fallback_dir_name, pid_text });
 }
@@ -3825,11 +3848,13 @@ fn collectSpawnedProcess(
     launch_failure_probe: ?*ForegroundLaunchFailureProbe,
     process_group_id: ?std.posix.pid_t,
     termination_protocol: TerminationProtocol,
+    door_slot: ?process_group.Slot,
 ) !CollectedTermination {
     var observer = ProcessObserver.init(child) catch |err| {
         cleanupChild(child);
         return err;
     };
+    observer.waiter.door_slot = door_slot;
     defer observer.deinit();
     observer.start() catch |err| {
         debug_trace.logf(
@@ -4215,6 +4240,49 @@ test "agent environment preserves the supplied environment without mutating it" 
     try std.testing.expectEqualStrings("fx:retained", result.stdout);
     try std.testing.expectEqualStrings("", result.stderr);
     try std.testing.expectEqualStrings("other-agent", environment.get("AI_AGENT").?);
+}
+
+test "command environment clears inherited FX_SESSION_ID unless session_id is non-empty" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("FX_SESSION_ID", "outer-session");
+
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    const cleared = try executeProcessWithScript(
+        scratch_state.allocator(),
+        .{ .max_command_output_bytes = 4096 },
+        &.{ "/bin/sh", "-c", "printf '%s' \"${FX_SESSION_ID-unset}\"" },
+        "/tmp",
+        "",
+        &environment,
+    );
+    try std.testing.expectEqualStrings("unset", cleared.stdout);
+    try std.testing.expectEqualStrings("outer-session", environment.get("FX_SESSION_ID").?);
+
+    const cleared_empty = try executeProcessWithScript(
+        scratch_state.allocator(),
+        .{ .max_command_output_bytes = 4096, .identity = .{ .session_id = "" } },
+        &.{ "/bin/sh", "-c", "printf '%s' \"${FX_SESSION_ID-unset}\"" },
+        "/tmp",
+        "",
+        &environment,
+    );
+    try std.testing.expectEqualStrings("unset", cleared_empty.stdout);
+    try std.testing.expectEqualStrings("outer-session", environment.get("FX_SESSION_ID").?);
+
+    const overridden = try executeProcessWithScript(
+        scratch_state.allocator(),
+        .{ .max_command_output_bytes = 4096, .identity = .{ .session_id = "inner-subagent" } },
+        &.{ "/bin/sh", "-c", "printf '%s' \"${FX_SESSION_ID-unset}\"" },
+        "/tmp",
+        "",
+        &environment,
+    );
+    try std.testing.expectEqualStrings("inner-subagent", overridden.stdout);
+    try std.testing.expectEqualStrings("outer-session", environment.get("FX_SESSION_ID").?);
 }
 
 test "authorized command executes exactly once" {
@@ -7320,6 +7388,7 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
         null,
         pgid,
         .process_group,
+        null,
     );
 
     try std.testing.expectEqual(command_contract.CommandStatus.indeterminate, collected.status);
@@ -7378,6 +7447,7 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
             null,
             unwind_pgid,
             .process_group,
+            null,
         ),
     );
     try std.testing.expectEqual(@as(usize, 1), unwind.started_count);

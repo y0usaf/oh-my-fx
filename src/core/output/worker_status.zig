@@ -165,10 +165,10 @@ test "worker status shows the recovery module's text behind the sign its kind ca
     var state: State = .none;
     state.set_route_recovery(.{
         .kind = .waiting,
-        .text = testText("Connection lost · next try in 4s · attempt 2 · 12s"),
+        .text = testText("Connection lost · retrying in 4s (try 3) · 12s"),
         .attempt = 2,
     });
-    try expectLabel(&state, "⚠ Connection lost · next try in 4s · attempt 2 · 12s", null, .warning);
+    try expectLabel(&state, "⚠ Connection lost · retrying in 4s (try 3) · 12s", null, .warning);
 
     state.set_route_recovery(.{
         .kind = .retrying,

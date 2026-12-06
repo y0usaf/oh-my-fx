@@ -12,7 +12,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
-const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const mods = @import("mods.zig");
 const mcp_config = mods.mcp_config;
 
@@ -268,17 +268,17 @@ fn isHelp(a: []const u8) bool {
 }
 
 const Flag = enum { yes, json };
-const VerbFlags = struct { docs: []const OptionDoc, ids: []const Flag };
+const VerbFlags = struct { docs: command_specs.PackedOptionList, ids: []const Flag };
 
-fn verbFlagsFor(comptime docs: []const OptionDoc) VerbFlags {
+fn verbFlagsFor(comptime docs: command_specs.PackedOptionList) VerbFlags {
     const ids = comptime ids: {
-        var ids: [docs.len]Flag = undefined;
-        for (docs, &ids) |doc, *id| {
-            const name = cli_flags.flagName(doc)[2..];
+        var ids: [docs.items.len]Flag = undefined;
+        for (0..docs.items.len) |i| {
+            const name = cli_flags.flagName(docs.flag(i))[2..];
             var field: [name.len]u8 = undefined;
             for (name, &field) |c, *f| f.* = if (c == '-') '_' else c;
             const final = field;
-            id.* = @field(Flag, &final);
+            ids[i] = @field(Flag, &final);
         }
         break :ids ids;
     };
@@ -287,10 +287,10 @@ fn verbFlagsFor(comptime docs: []const OptionDoc) VerbFlags {
 
 fn verbFlags(verb: Verb, surface: Surface) VerbFlags {
     return switch (verb) {
-        .add, .update => verbFlagsFor(&builtin_commands.mod_add_options),
-        .list => if (surface == .cli) verbFlagsFor(&builtin_commands.mod_list_options) else verbFlagsFor(&.{}),
-        .show => if (surface == .cli) verbFlagsFor(&builtin_commands.mod_show_options) else verbFlagsFor(&.{}),
-        .enable, .disable, .remove => verbFlagsFor(&.{}),
+        .add, .update => verbFlagsFor(builtin_commands.mod_add_options),
+        .list => if (surface == .cli) verbFlagsFor(builtin_commands.mod_list_options) else verbFlagsFor(.empty),
+        .show => if (surface == .cli) verbFlagsFor(builtin_commands.mod_show_options) else verbFlagsFor(.empty),
+        .enable, .disable, .remove => verbFlagsFor(.empty),
     };
 }
 
@@ -666,8 +666,12 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
     const preview_text = try preview.renderText(arena);
 
     if (yes) {
-        try (if (c.surface == .shell) c.out else c.err).writeAll(preview_text);
-        if (c.surface != .shell) c.err.flush() catch {};
+        if (c.surface == .shell) {
+            try c.out.writeAll(preview_text);
+        } else {
+            c.err.writeAll(preview_text) catch {};
+            c.err.flush() catch {};
+        }
         if (c.errHungUp()) return error.TerminalHungUp;
     } else {
         if (c.surface == .shell) {
@@ -748,6 +752,7 @@ noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name
     var any_failed = false;
     var any_changed = false;
     for (listing.mods) |item| {
+        if (c.errHungUp()) return error.TerminalHungUp;
         switch (try runSingleUpdate(c, arena, root, item.name, yes, true)) {
             .ok, .shell_pending => {},
             .changed => any_changed = true,
@@ -785,11 +790,12 @@ noinline fn runSingleUpdate(
                 const preview = try buildInstallPreview(arena, &prep.install);
                 const preview_text = try preview.renderText(arena);
                 if (yes) {
-                    const target_w = if (c.surface == .shell) c.out else c.err;
-                    try target_w.writeAll(preview_text);
-                    try target_w.writeByte('\n');
-                    try writeUpdateChanges(target_w, diff);
-                    if (c.surface != .shell) c.err.flush() catch {};
+                    if (c.surface == .shell) {
+                        try writeUpdatePreview(c.out, preview_text, diff);
+                    } else {
+                        writeUpdatePreview(c.err, preview_text, diff) catch {};
+                        c.err.flush() catch {};
+                    }
                     if (c.errHungUp()) return error.TerminalHungUp;
                 } else if (c.surface == .shell) {
                     try c.out.writeAll(preview_text);
@@ -895,6 +901,7 @@ noinline fn runSingleUpdate(
 }
 
 noinline fn writeRefreshResult(c: Context, name: []const u8, res: mods.RefreshResult, batch: bool) !bool {
+    defer if (batch) c.out.flush() catch {};
     const safe_name = text_utils.terminalSafe(name);
     switch (res) {
         .updated => |u| {
@@ -1156,6 +1163,12 @@ fn hasSend(sends: []const output_contracts.ModProviderSend, target: output_contr
     return false;
 }
 
+fn writeUpdatePreview(w: *Writer, preview_text: []const u8, diff: UpdateSafetyDiff) !void {
+    try w.writeAll(preview_text);
+    try w.writeByte('\n');
+    try writeUpdateChanges(w, diff);
+}
+
 fn writeUpdateChanges(w: *Writer, diff: UpdateSafetyDiff) !void {
     if (diff.command) try w.writeAll("This update adds or changes a sign-in command.\n");
     if (diff.mcp) try w.writeAll("This update adds or changes an MCP server.\n");
@@ -1336,7 +1349,7 @@ fn scanModThemes(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) ScannedAsset
         if (st.kind != .file) continue;
         if (!std.mem.endsWith(u8, item.name, ".json")) continue;
         const stem = item.name[0 .. item.name.len - ".json".len];
-        if (!shared_theme.validThemeName(stem)) continue;
+        if (!themes.validThemeName(stem)) continue;
         if (list.items.len >= max_scanned_assets) {
             more += 1;
             continue;

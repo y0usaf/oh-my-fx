@@ -1,6 +1,7 @@
 const std = @import("std");
 const command_lex = @import("command_lex.zig");
 const env_settings = @import("../config/env_settings.zig");
+const packed_words = @import("../shared/packed_words.zig");
 const safe_git = @import("safe_git.zig");
 
 const max_command_bytes = 8 * 1024;
@@ -24,7 +25,7 @@ pub fn knownReversibleAutoCommand(
         return false;
     }
 
-    var argv = command_lex.tokenize_argv(alloc, trimmed) catch |err| switch (err) {
+    var argv = command_lex.tokenize_argv(alloc, command) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -57,14 +58,7 @@ fn isUnsupportedAutoOperator(token: command_lex.ArgvToken) bool {
 fn isUnsupportedAutoControlOperator(token: command_lex.ArgvToken) bool {
     if (token.quoted) return false;
     if (std.mem.eql(u8, token.value, "&&")) return false;
-    return std.mem.eql(u8, token.value, "|") or
-        std.mem.eql(u8, token.value, "||") or
-        std.mem.eql(u8, token.value, "&") or
-        std.mem.eql(u8, token.value, ";") or
-        std.mem.eql(u8, token.value, "(") or
-        std.mem.eql(u8, token.value, ")") or
-        std.mem.eql(u8, token.value, "{") or
-        std.mem.eql(u8, token.value, "}");
+    return command_lex.isControlOperator(token.value);
 }
 
 fn withoutStderrToStdout(tokens: []const command_lex.ArgvToken) []const command_lex.ArgvToken {
@@ -111,7 +105,39 @@ fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
     if (std.mem.eql(u8, executable, "zig")) {
         return words.len > 0 and std.mem.eql(u8, words[0].value, "build");
     }
+    if (std.mem.eql(u8, executable, "fx")) return readsCurrentSession(words);
     return false;
+}
+
+fn readsCurrentSession(words: []const command_lex.ArgvToken) bool {
+    if (words.len < 2 or
+        !std.mem.eql(u8, words[0].value, "session") or
+        !std.mem.eql(u8, words[1].value, "current"))
+    {
+        return false;
+    }
+    var index: usize = 2;
+    while (index < words.len) : (index += 1) {
+        const word = words[index].value;
+        if (std.mem.eql(u8, word, "--json")) continue;
+        if (std.mem.startsWith(u8, word, "--tail=")) {
+            if (!isTailCount(word["--tail=".len..])) return false;
+            continue;
+        }
+        if (std.mem.eql(u8, word, "--tail") and index + 1 < words.len and
+            isTailCount(words[index + 1].value))
+        {
+            index += 1;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn isTailCount(value: []const u8) bool {
+    if (!boundedDecimal(value, 1000)) return false;
+    return std.mem.trimStart(u8, value, "0").len > 0;
 }
 
 fn tokenHasDynamicShellSyntax(raw: []const u8) bool {
@@ -148,7 +174,7 @@ fn reversibleGit(words: []const command_lex.ArgvToken) bool {
     return false;
 }
 
-const reversible_git_fetch_flags = [_][]const u8{
+const reversible_git_fetch_flags = packed_words.pack(.{
     "--all",                    "--tags",               "-t",
     "--no-tags",                "-n",                   "--quiet",
     "-q",                       "--verbose",            "-v",
@@ -160,12 +186,12 @@ const reversible_git_fetch_flags = [_][]const u8{
     "--set-upstream",           "--refetch",            "--prefetch",
     "--ipv4",                   "-4",                   "--ipv6",
     "-6",                       "--recurse-submodules", "--no-recurse-submodules",
-};
+});
 
-const reversible_git_fetch_value_options = [_][]const u8{
+const reversible_git_fetch_value_options = packed_words.pack(.{
     "--depth=", "--deepen=",             "--shallow-since=", "--shallow-exclude=",
     "--jobs=",  "--recurse-submodules=",
-};
+});
 
 fn reversibleGitFetch(words: []const command_lex.ArgvToken) bool {
     var options_ended = false;
@@ -184,7 +210,7 @@ fn reversibleGitFetch(words: []const command_lex.ArgvToken) bool {
     return true;
 }
 
-const builtin_git_url_schemes = [_][]const u8{ "file", "git", "ssh", "git+ssh", "ssh+git", "http", "https" };
+const builtin_git_url_schemes = packed_words.pack(.{ "file", "git", "ssh", "git+ssh", "ssh+git", "http", "https" });
 
 fn namesGitRemoteHelper(value: []const u8) bool {
     var end: usize = 0;
@@ -197,20 +223,12 @@ fn namesGitRemoteHelper(value: []const u8) bool {
     const rest = value[end..];
     if (std.mem.startsWith(u8, rest, "::")) return true;
     if (!std.mem.startsWith(u8, rest, "://")) return false;
-    for (builtin_git_url_schemes) |scheme| {
-        if (std.ascii.eqlIgnoreCase(value[0..end], scheme)) return false;
-    }
-    return true;
+    return !packed_words.containsIgnoreCase(&builtin_git_url_schemes, value[0..end]);
 }
 
 fn isReversibleGitFetchOption(value: []const u8) bool {
-    for (reversible_git_fetch_flags) |flag| {
-        if (std.mem.eql(u8, value, flag)) return true;
-    }
-    for (reversible_git_fetch_value_options) |prefix| {
-        if (std.mem.startsWith(u8, value, prefix)) return true;
-    }
-    return false;
+    return packed_words.contains(&reversible_git_fetch_flags, value) or
+        packed_words.startsWithAny(&reversible_git_fetch_value_options, value);
 }
 
 fn reversibleNpm(words: []const command_lex.ArgvToken) bool {
@@ -259,6 +277,13 @@ const PrintfPolicy = struct {
     executable: []const u8,
     format_language: PrintfFormatLanguage = .portable_literal_newline_percent_string,
 };
+
+test "an escaped blank at the end of a review-free command stays in its last word" {
+    for ([_][]const u8{ "which node\\ ", "which node\\\t", "  which node\\  " }) |command| {
+        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "which node\\", false));
+}
 
 test "known reversible auto commands exclude destructive and hidden effects" {
     for ([_][]const u8{
@@ -340,6 +365,44 @@ test "known reversible auto commands exclude destructive and hidden effects" {
         "npm run dev",
         true,
     ));
+}
+
+test "fx session current runs in auto mode without review, and no other fx command does" {
+    for ([_][]const u8{
+        "fx session current",
+        "fx session current --json",
+        "fx session current --tail 1",
+        "fx session current --tail 3",
+        "fx session current --tail=3 --json",
+        "fx session current --json --tail 1000",
+        "fx session current 2>&1",
+        "git status && fx session current",
+    }) |command| {
+        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    for ([_][]const u8{
+        "fx",
+        "fx session",
+        "fx session last",
+        "fx session --id current",
+        "fx session fork current",
+        "fx session current extra",
+        "fx session current --tail",
+        "fx session current --tail x",
+        "fx session current --tail=",
+        "fx session current --tail 1001",
+        "fx session current --tail 0",
+        "fx session current --tail=0",
+        "fx session current --tail 000 --json",
+        "fx session current --id x",
+        "fx ask hi",
+        "\"$FX_BIN\" session current",
+        "./fx session current",
+        "fx session current > out.json",
+        "fx session current; rm -rf x",
+    }) |command| {
+        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
 }
 
 const LsSymlinkSemantics = enum {
@@ -453,7 +516,7 @@ fn planWithGit(
         return .{ .approval_required = .unsupported_platform };
     }
 
-    const trimmed = std.mem.trim(u8, command, " \t\n");
+    const trimmed = std.mem.trim(u8, command, command_lex.whitespace);
     if (trimmed.len == 0) return .{ .approval_required = .unknown_command };
     if (trimmed.len > max_command_bytes) return .{ .approval_required = .unsupported_argument };
     if (validateShellShape(trimmed)) |reason| {
@@ -595,11 +658,7 @@ fn parseStage(
 
 fn isOperatorToken(token: command_lex.ArgvToken) bool {
     if (token.quoted) return false;
-    return std.mem.eql(u8, token.value, "|") or
-        std.mem.eql(u8, token.value, "||") or
-        std.mem.eql(u8, token.value, "&") or
-        std.mem.eql(u8, token.value, "&&") or
-        std.mem.eql(u8, token.value, ";") or
+    return command_lex.isListOperator(token.value) or
         command_lex.redirection_kind(token.value) != null;
 }
 
@@ -2006,6 +2065,7 @@ test "planner bounds ls operands at sixty four" {
 const parity_programs = [_][]const u8{
     "printf", "pwd",  "ls",    "wc",  "cat", "head", "tail", "grep",
     "git",    "node", "which", "npm", "bun", "pnpm", "yarn", "zig",
+    "fx",
 };
 
 const parity_guarded_builtins = [_][]const u8{
@@ -2078,7 +2138,7 @@ const ParityMode = enum { must_run_without_review, if_run_without_review };
 fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const ParityExpectation {
     var expectations: std.ArrayList(ParityExpectation) = .empty;
     if (try knownReversibleAutoCommand(arena, command, false)) {
-        const argv = try command_lex.tokenize_argv(arena, std.mem.trim(u8, command, " \t"));
+        const argv = try command_lex.tokenize_argv(arena, command);
         var stages: std.ArrayList([]const []const u8) = .empty;
         var start: usize = 0;
         for (0..argv.tokens.len + 1) |index| {
@@ -2090,7 +2150,7 @@ fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const Pa
     }
     const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git);
     if (admission == .direct_read_only) {
-        const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, " \t\n"));
+        const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, command_lex.whitespace));
         var stages: std.ArrayList([]const []const u8) = .empty;
         for (segments) |segment| {
             const argv = try command_lex.tokenize_argv(arena, segment.text);
@@ -2340,6 +2400,8 @@ const parity_review_free_commands = [_][]const u8{
     "npm -v",
     "which node",
     "which node npm bun",
+    "which node\\ ",
+    "which node\\\t",
     "git status",
     "git status --short --branch",
     "git remote -v",
@@ -2398,6 +2460,10 @@ const parity_review_free_commands = [_][]const u8{
     "ls | wc -l",
     "printf x | cat",
     "git log -n 5 | head -n 3",
+    "fx session current",
+    "fx session current --json",
+    "fx session current --tail 3",
+    "fx session current --tail=3 --json",
 };
 
 const parity_probe_commands = [_][]const u8{

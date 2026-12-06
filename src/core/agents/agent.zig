@@ -13,6 +13,7 @@ const session_runtime = @import("../session/session.zig");
 const session_persistence = @import("../session/session_persistence.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const child_run_mod = @import("child_run.zig");
+const mcp_call_agent = @import("mcp_call_agent.zig");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../tooling/tool_set.zig");
 
@@ -38,6 +39,7 @@ pub const Agent = struct {
     next_image_id: usize = 1,
     managed_executions: managed_execution.Runtime = managed_execution.Runtime.init(std.heap.c_allocator),
     monitors: monitor.Registry = .{},
+    mcp_call: mcp_call_agent.McpCallAgent = .{},
     change_tracker: change_tracker.ChangeTracker = .{},
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     effort: types.ReasoningEffort = .auto,

@@ -12,7 +12,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
-const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const notification_sound = @import("../notifications/sound.zig");
@@ -30,6 +30,7 @@ pub const StartupState = struct {
     credential: ?credentials.Credential = null,
     deferred_credential: ?auth_runtime.StartupCredentialRequest = null,
     credential_load_failure: ?credentials.LoadFailure = null,
+    credential_read: ?CredentialRead = null,
     auth_mode: credentials.AuthMode = .local,
     credential_source_preference: ?credentials.Source = null,
     credential_onboarding_skipped: bool = false,
@@ -40,6 +41,9 @@ pub const StartupState = struct {
     provider: model_provider.ProviderId = .gateway,
     selected_model: []u8 = &.{},
     configured_model: []u8 = &.{},
+    durable_provider_model: ?[]u8 = null,
+    seed_provider: model_provider.ProviderId = .gateway,
+    seed_model: []u8 = &.{},
     model_source: config_runtime.ModelSource = .compiled_default,
     permission_mode: PermissionMode = default_permission_mode,
     yolo_acknowledged: bool = false,
@@ -66,6 +70,7 @@ pub const StartupState = struct {
     prompt_history_store_allowed: bool = true,
     config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
     effort: types.ReasoningEffort = .auto,
+    effort_if_unlisted: ?types.ReasoningEffort = null,
     provider_order: [][]const u8 = &.{},
     provider_strict: bool = false,
     review_model: []u8 = &.{},
@@ -89,7 +94,8 @@ pub const StartupState = struct {
     theme_monitor_enabled: bool = false,
     theme: ?[]const u8 = null,
     personal_shortcuts: ?*shortcut_rules.Map = null,
-    theme_source: shared_theme.PinnedSource = .{},
+    theme_source: themes.Source = .{},
+    theme_notice: ?[]u8 = null,
 
     pub fn deinit(self: *StartupState, alloc: Allocator) void {
         self.theme_source.deinit(alloc);
@@ -99,6 +105,8 @@ pub const StartupState = struct {
         if (self.credential) |*credential| credential.deinit(alloc);
         if (self.selected_model.len > 0) alloc.free(self.selected_model);
         if (self.configured_model.len > 0) alloc.free(self.configured_model);
+        if (self.durable_provider_model) |model| alloc.free(model);
+        if (self.seed_model.len > 0) alloc.free(self.seed_model);
         if (self.review_model.len > 0) alloc.free(self.review_model);
         if (self.sandbox_team.len > 0) alloc.free(self.sandbox_team);
         if (self.sandbox_project.len > 0) alloc.free(self.sandbox_project);
@@ -112,6 +120,7 @@ pub const StartupState = struct {
             alloc.free(self.config_diagnostics);
         }
         if (self.theme) |value| alloc.free(value);
+        if (self.theme_notice) |text| alloc.free(text);
         if (self.personal_shortcuts) |map| alloc.destroy(map);
         self.* = .{ .agent_step_limit = self.agent_step_limit };
     }
@@ -155,6 +164,26 @@ pub const StartupState = struct {
         return value;
     }
 
+    pub fn takeCredentialRead(
+        self: *StartupState,
+        provider: model_provider.ProviderId,
+        preferred: ?credentials.Source,
+        mode: CredentialLoadMode,
+    ) ?credentials.Resolution {
+        const read = self.credential_read orelse return null;
+        if (!read.provider.same_authority(provider) or !std.meta.eql(read.preferred, preferred) or read.mode != mode) return null;
+        if (self.credential) |credential| {
+            if (credential.needsRefreshAt(io_mod.milliTimestamp())) return null;
+        }
+        self.credential_read = null;
+        return .{
+            .credential = self.takeCredential(),
+            .stored_key_status = self.stored_key_status,
+            .fx_login_status = self.fx_login_status,
+            .failure = self.credential_load_failure,
+        };
+    }
+
     pub fn takeSelectedModel(self: *StartupState) []u8 {
         const value = self.selected_model;
         self.selected_model = &.{};
@@ -173,7 +202,10 @@ pub const StartupState = struct {
     }
 
     pub fn applyLaunchTurnOverrides(self: *StartupState, effort: ?types.ReasoningEffort, fast: ?bool, ultrafast: ?bool) void {
-        if (effort) |value| self.effort = value;
+        if (effort) |value| {
+            self.effort_if_unlisted = self.effort;
+            self.effort = value;
+        }
         if (fast) |value| {
             self.fast_mode = value;
             self.fast_mode_model_bound = value;
@@ -218,7 +250,13 @@ pub const StartupState = struct {
         return value;
     }
 
-    pub fn takeThemeSource(self: *StartupState) shared_theme.PinnedSource {
+    pub fn takeProviderOrder(self: *StartupState) [][]const u8 {
+        const value = self.provider_order;
+        self.provider_order = &.{};
+        return value;
+    }
+
+    pub fn takeThemeSource(self: *StartupState) themes.Source {
         const value = self.theme_source;
         self.theme_source = .{};
         return value;
@@ -509,6 +547,12 @@ fn loadStartupStateForWorkspace(alloc: Allocator, workspace_root: []const u8, de
 
 const CredentialLoadMode = credentials.LoadMode;
 
+const CredentialRead = struct {
+    provider: model_provider.ProviderId,
+    preferred: ?credentials.Source,
+    mode: CredentialLoadMode,
+};
+
 const KeychainRead = enum { blocking, deferred };
 
 fn keychainReadDeferrable(
@@ -575,6 +619,15 @@ fn loadStartupStateWithKeychainRead(
     else
         try config_runtime.loadMergedSettingsDetailed(alloc, state.workspace_root);
     defer detailed.deinit(alloc);
+    state.durable_provider_model = if (provider_override) |override| durable: {
+        const bound = override.bind(detailed.settings.providers orelse .{}) catch break :durable null;
+        const selection = config_runtime.selectProviderModel(default_model, &detailed.settings, bound, null) catch break :durable null;
+        break :durable try alloc.dupe(u8, selection.model);
+    } else null;
+    const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, detailed.profile_provider orelse .gateway, null) catch
+        try config_runtime.selectProviderModel(default_model, &detailed.settings, .gateway, null);
+    state.seed_provider = seed.provider;
+    state.seed_model = try alloc.dupe(u8, seed.model);
     try config_runtime.applySettingOverrides(alloc, &detailed.settings, settings_overrides);
     const settings = &detailed.settings;
     for (detailed.diagnostics) |diagnostic| {
@@ -653,6 +706,11 @@ fn loadStartupStateWithKeychainRead(
             state.credential_load_failure = resolution.failure;
             state.stored_key_status = resolution.stored_key_status;
             state.fx_login_status = resolution.fx_login_status;
+            state.credential_read = .{
+                .provider = state.provider,
+                .preferred = settings.credential_source,
+                .mode = mode,
+            };
         }
     }
     try resolveSettings(alloc, &state, &detailed);
@@ -1126,6 +1184,22 @@ test "ultrafast startup separates profile preferences from process overrides" {
         error.InvalidUltrafastOverride,
         loadStartupStateForWorkspace(alloc, profile_on_root, "default/model", 25),
     );
+}
+
+test "a launch --effort marks the first turn's check, also when it equals the saved effort" {
+    const xhigh = types.ReasoningEffort.literal("xhigh");
+    var other = StartupState{ .agent_step_limit = 0, .effort = .literal("low") };
+    other.applyLaunchTurnOverrides(xhigh, null, null);
+    try std.testing.expectEqual(xhigh, other.effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .literal("low")), other.effort_if_unlisted);
+
+    var same = StartupState{ .agent_step_limit = 0, .effort = xhigh };
+    same.applyLaunchTurnOverrides(xhigh, null, null);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, xhigh), same.effort_if_unlisted);
+
+    var none = StartupState{ .agent_step_limit = 0, .effort = xhigh };
+    none.applyLaunchTurnOverrides(null, null, null);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), none.effort_if_unlisted);
 }
 
 test "host-managed startup skips every local credential source" {

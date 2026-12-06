@@ -39,6 +39,9 @@ const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_host = @import("tool_host.zig");
 const child_state = @import("child_state.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
+const permission_request = @import("../permissions/permission_request.zig");
+const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
+const mcp_call_bridge = @import("../mcp_host/mcp_call_bridge.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -89,6 +92,8 @@ const Context = struct {
     output_tokens: u64 = 0,
     turn_outcome: ?types.TurnPresentationOutcome = null,
     refreshed_credential: ?credentials.Credential = null,
+    credential_mutex: std.Io.Mutex = .init,
+    mcp_call: McpCallRun = .{},
 
     fn toolContext(self: *Context) tool_runtime.Context {
         var result = self.config.tool_context;
@@ -128,7 +133,78 @@ const Context = struct {
             .session_id = self.turn.child_id,
             .subagent_id = self.subagent_id,
         };
+        result.program_identity = .{
+            .session_id = self.config.tool_context.programIdentity().session_id,
+            .agent = self.turn.child_name,
+        };
+        result.agent_trace = .{ .kind = .subagent, .parent_session_id = self.admission.parent_id };
+        result.mcp_call_agent = if (self.mcp_call.id != 0)
+            .{ .context = @ptrCast(self), .id = self.mcp_call.id, .open_fn = openMcpCall }
+        else
+            null;
         return result;
+    }
+};
+
+const McpCallRun = struct {
+    id: u32 = 0,
+    ended: std.atomic.Value(bool) = .init(false),
+    asking: std.atomic.Value(u32) = .init(0),
+
+    fn start(self: *McpCallRun) void {
+        if (comptime !mcp_call_bridge.supported) return;
+        self.id = mcp_call_capability.nextAgentId();
+    }
+
+    fn end(self: *McpCallRun, turn: *execution.TurnContext) void {
+        if (comptime !mcp_call_bridge.supported) return;
+        if (self.id == 0) return;
+        self.ended.store(true, .seq_cst);
+        if (self.asking.load(.seq_cst) > 0) {
+            debug_trace.logf("mcp-call", "subagent run ended while a command's fx mcp call asked its parent; the question is dropped dropped=bridge_approval", .{});
+            if (turn.hosted_worker == null) turn.worker.requestStop();
+        }
+        mcp_call_bridge.agentEnded(self.id);
+    }
+};
+
+fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    if (context.mcp_call.ended.load(.seq_cst)) return error.AgentEnded;
+    var ctx = blk: {
+        context.credential_mutex.lockUncancelable(io_mod.getIo());
+        defer context.credential_mutex.unlock(io_mod.getIo());
+        var ctx = context.toolContext();
+        ctx.api_key = try arena.dupe(u8, ctx.api_key);
+        ctx.gateway_team = if (ctx.gateway_team) |team| try arena.dupe(u8, team) else null;
+        ctx.account_id = if (ctx.account_id) |id| try arena.dupe(u8, id) else null;
+        break :blk ctx;
+    };
+    const asker = try arena.create(RunAsker);
+    asker.* = .{ .context = context };
+    ctx.permission_prompter = .{ .context = @ptrCast(asker), .request_fn = RunAsker.request };
+    ctx.mcp_call_agent = null;
+    ctx.cancel_flag = null;
+    return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+}
+
+const RunAsker = struct {
+    context: *Context,
+
+    fn request(
+        raw: *anyopaque,
+        alloc: Allocator,
+        request_value: permission_request.PermissionRequest,
+        call: types.ToolCall,
+        review: ?*const diff_mod.FileReview,
+        grants: ?[]const types.PermissionGrant,
+    ) anyerror!permission_request.OwnedPermissionResponse {
+        const self: *RunAsker = @ptrCast(@alignCast(raw));
+        const bridge_run = &self.context.mcp_call;
+        _ = bridge_run.asking.fetchAdd(1, .seq_cst);
+        defer _ = bridge_run.asking.fetchSub(1, .seq_cst);
+        if (bridge_run.ended.load(.seq_cst)) return error.PermissionPromptUnavailable;
+        return self.context.turn.permissionPrompter().request(alloc, request_value, call, review, grants);
     }
 };
 
@@ -215,6 +291,8 @@ pub fn run(
     };
     defer if (context.refreshed_credential) |*credential| credential.deinit(turn.alloc);
     defer if (routed_config.tool_context.managed_executions) |runtime| runtime.detachOutputContext(@ptrCast(&context));
+    context.mcp_call.start();
+    defer context.mcp_call.end(turn);
     turn.workspace_capture = config.workspace_capture;
     turn.capture_cancel = cancel;
     turn.beginTurn() catch |err| {
@@ -312,6 +390,7 @@ pub fn run(
             .outcome_allocator = turn.alloc,
             .user_hooks = config.user_hooks,
             .trust_required = config.hooks_trust_required,
+            .parent_session_id = admission.parent_id,
         },
         .{
             .system_prompt = child_system_prompt,
@@ -677,8 +756,13 @@ fn refreshGatewayCredential(
         debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
         return null;
     }
+    var transport: oauth_transport.Cancellable = .{
+        .inner = context.config.tool_context.oauth_transport,
+        .cancel_flag = context.cancel,
+        .cancel_until_sent = true,
+    };
     var refreshed = (try auth_runtime.refreshCredentialForAccount(
-        context.config.tool_context.oauth_transport,
+        transport.provider(),
         context.turn.alloc,
         source,
         mode,
@@ -701,6 +785,8 @@ fn refreshGatewayCredential(
 
     const worker_token = try alloc.dupe(u8, refreshed.token);
     errdefer secret.zeroAndFree(alloc, worker_token);
+    context.credential_mutex.lockUncancelable(io_mod.getIo());
+    defer context.credential_mutex.unlock(io_mod.getIo());
     if (context.refreshed_credential) |*current| current.deinit(context.turn.alloc);
     context.refreshed_credential = refreshed;
     refreshed.token = &.{};
@@ -1338,8 +1424,12 @@ test "a cancel during a child's expired Codex login refresh ends the run as a ca
         fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
             return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
         }
-        fn execute(_: ?*anyopaque, _: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
-            return error.Cancelled;
+        fn execute(raw: ?*anyopaque, _: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const cancel: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            cancel.store(true, .seq_cst);
+            if (gate.cancelBeforeSend()) return error.Cancelled;
+            return error.TestUnexpectedResult;
         }
         fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
     };
@@ -1400,7 +1490,7 @@ test "a cancel during a child's expired Codex login refresh ends the run as a ca
             .output_chunk_ctx = undefined,
             .on_output_chunk = Hooks.output,
             .cancel_flag = &parent_cancel,
-            .oauth_transport = .{ .context = null, .execute_fn = Hooks.execute },
+            .oauth_transport = .{ .context = &cancel, .execute_fn = Hooks.execute },
         },
         .provider_set = .{
             .gateway = .{},
@@ -1421,4 +1511,102 @@ test "a cancel during a child's expired Codex login refresh ends the run as a ca
     };
 
     try std.testing.expectError(error.Cancelled, run(config, &turn, message, admission, &cancel));
+}
+
+test "a cancel during a mid-turn Codex login refresh ends the refresh as a cancel" {
+    const authority = @import("authority.zig");
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const Hooks = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+        }
+        fn execute(raw: ?*anyopaque, _: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const cancel: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            cancel.store(true, .seq_cst);
+            if (gate.cancelBeforeSend()) return error.Cancelled;
+            return error.TestUnexpectedResult;
+        }
+        fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+    };
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
+        .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Hooks.resolve }, .{});
+    defer host.deinit();
+    const child = try parent.openChild("mid-turn-refresh-child", &.{});
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "gpt-5.4-mini",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = .codex,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    const config = Config{
+        .host = host,
+        .tool_context = .{
+            .workspace_root = "/tmp/workspace",
+            .ignored_list_entries = &.{},
+            .max_list_entries = 100,
+            .max_read_file_bytes = 65536,
+            .max_read_file_lines = 400,
+            .max_read_file_line_len = 2000,
+            .max_command_output_bytes = 65536,
+            .api_key = "",
+            .model = "parent-model",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+            .gateway_retry_count = 1,
+            .gateway_chat_url = "",
+            .agent_step_limit = 8,
+            .permission_mode = .yolo,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = turn.workerRuntime(),
+            .session = turn.sessionRuntime(),
+            .context_registry = registry,
+            .tool_registry = builtin_tools.registry,
+            .output_chunk_ctx = undefined,
+            .on_output_chunk = Hooks.output,
+            .cancel_flag = &parent_cancel,
+            .oauth_transport = .{ .context = &cancel, .execute_fn = Hooks.execute },
+        },
+        .provider_set = .{
+            .gateway = .{},
+            .codex = .{},
+            .grok = .{},
+            .google = .{},
+        },
+        .system_prompt = "",
+        .advertised_tool_names = &.{"shell"},
+        .context_registry = registry,
+        .context_enabled = false,
+    };
+    var context: Context = .{
+        .config = config,
+        .turn = &turn,
+        .admission = admission,
+        .cancel = &cancel,
+        .subagent_id = 0,
+    };
+    try std.testing.expectError(error.Cancelled, refreshGatewayCredential(&context, alloc, .chatgpt_subscription, .force, null, null));
 }

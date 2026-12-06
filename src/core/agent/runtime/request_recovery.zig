@@ -4,6 +4,7 @@ const recovery = @import("../../recovery/recovery.zig");
 const types = @import("../../shared/types.zig");
 const io_mod = @import("../../shared/io.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const close_latch = @import("../../shared/close_latch.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const runtime_deps = @import("deps.zig");
 
@@ -61,11 +62,12 @@ pub const RequestRecovery = struct {
     mutex: std.Io.Mutex = .init,
     state: recovery.State = .{},
     attempts: u16 = 0,
+    latest_try: u16 = 0,
     send: Send = .{},
     recovery_shown: bool = false,
     responded: bool = false,
     host_showing: bool = false,
-    own_resend_try: ?u16 = null,
+    own_resend: ?types.OwnResend = null,
     last_failure: ?Failure.Kind = null,
     saved: ?struct { kind: types.RouteRecoveryStatus.Kind, attempt: usize } = null,
     ticker: ?std.Thread = null,
@@ -73,7 +75,7 @@ pub const RequestRecovery = struct {
     ticker_wake: std.Io.Condition = .init,
     inner_pulse: ?agent_stream_provider.CooperativePulse = null,
     record: ?recovery.Record = null,
-    record_own_resend_try: ?u16 = null,
+    record_own_resend: ?types.OwnResend = null,
     record_written: bool = false,
     record_live: bool = false,
     closed: bool = false,
@@ -101,7 +103,7 @@ pub const RequestRecovery = struct {
 
     pub const Resume = types.RecoveryResume;
 
-    const BeforeYield = struct { state: recovery.State, record: ?recovery.Record, record_own_resend_try: ?u16 };
+    const BeforeYield = struct { state: recovery.State, record: ?recovery.Record, record_own_resend: ?types.OwnResend };
 
     pub fn start(self: *RequestRecovery, fast: bool, resumed: ?Resume) !?Send {
         if (self.deps.begin_route_recovery_request) |begin| begin(self.deps.ctx);
@@ -134,7 +136,7 @@ pub const RequestRecovery = struct {
         const record = self.record orelse return .keep;
         self.record_written = true;
         self.record_live = true;
-        return .{ .save = .{ .record = record, .own_resend_try = self.record_own_resend_try } };
+        return .{ .save = .{ .record = record, .own_resend = self.record_own_resend } };
     }
 
     pub fn responseRecord(self: *RequestRecovery, complete: bool) types.RecoveryRecordWrite {
@@ -155,7 +157,7 @@ pub const RequestRecovery = struct {
 
     pub fn closeActive() usize {
         const io = io_mod.getIo();
-        process_closing.store(true, .seq_cst);
+        close_latch.close();
         if (!io_mod.lockWithin(&registry_mutex, io_mod.close_wait_ms)) {
             debug_trace.logf("recovery", "closing skipped every request reason=registry_busy", .{});
             return 0;
@@ -170,27 +172,20 @@ pub const RequestRecovery = struct {
         return written;
     }
 
-    pub fn holdWhileClosing() void {
-        if (!process_closing.load(.seq_cst)) return;
-        if (builtin.is_test) _ = held_turns_for_test.fetchAdd(1, .seq_cst);
-        while (process_closing.load(.seq_cst)) io_mod.sleep(close_hold_poll_ms * std.time.ns_per_ms);
-    }
-
     fn lockForReopen(self: *RequestRecovery) void {
         const io = io_mod.getIo();
         while (true) {
             if (builtin.is_test) _ = reopen_locks_for_test.fetchAdd(1, .seq_cst);
             self.mutex.lockUncancelable(io);
-            if (!process_closing.load(.seq_cst)) return;
+            if (!close_latch.isClosing()) return;
             self.mutex.unlock(io);
-            holdWhileClosing();
+            close_latch.holdWhileClosing("request_reopen");
         }
     }
 
     pub fn resetClosingForTest() void {
         if (comptime !builtin.is_test) @compileError("resetClosingForTest is test-only");
-        process_closing.store(false, .seq_cst);
-        held_turns_for_test.store(0, .seq_cst);
+        close_latch.resetForTest();
         reopen_locks_for_test.store(0, .seq_cst);
     }
 
@@ -201,7 +196,7 @@ pub const RequestRecovery = struct {
 
     pub fn heldTurnsForTest() u32 {
         if (comptime !builtin.is_test) @compileError("heldTurnsForTest is test-only");
-        return held_turns_for_test.load(.seq_cst);
+        return close_latch.heldForTest();
     }
 
     fn close(self: *RequestRecovery) bool {
@@ -212,6 +207,11 @@ pub const RequestRecovery = struct {
         }
         defer self.mutex.unlock(io);
         if (self.closed) return false;
+        if (self.deps.cancel_intent) |flag| if (flag.load(.seq_cst)) {
+            self.closed = true;
+            debug_trace.eventf("recovery", "closed", self.trace_ctx, "record_written=false reason=cancelled", .{});
+            return false;
+        };
         _ = self.stepLocked(.closing) catch |err| {
             debug_trace.logf("recovery", "closing status publication failed err={s}", .{@errorName(err)});
         };
@@ -231,7 +231,7 @@ pub const RequestRecovery = struct {
         if (self.closed) return false;
         const state_before = self.state;
         const record_before = self.record;
-        const own_resend_try_before = self.record_own_resend_try;
+        const own_resend_before = self.record_own_resend;
         const written_before = self.record_written;
         _ = self.stepLocked(.closing) catch |err| {
             debug_trace.logf("recovery", "closing status publication failed err={s}", .{@errorName(err)});
@@ -239,12 +239,12 @@ pub const RequestRecovery = struct {
         if (!self.record_written) {
             self.state = state_before;
             self.record = record_before;
-            self.record_own_resend_try = own_resend_try_before;
+            self.record_own_resend = own_resend_before;
             self.record_written = written_before;
             debug_trace.eventf("recovery", "yield_close_failed", self.trace_ctx, "reason=clean_record_not_saved", .{});
             return false;
         }
-        self.before_yield = .{ .state = state_before, .record = record_before, .record_own_resend_try = own_resend_try_before };
+        self.before_yield = .{ .state = state_before, .record = record_before, .record_own_resend = own_resend_before };
         self.closed = true;
         debug_trace.eventf("recovery", "closed", self.trace_ctx, "record_written=true", .{});
         return true;
@@ -259,7 +259,7 @@ pub const RequestRecovery = struct {
         self.before_yield = null;
         self.state = before.state;
         self.record = before.record;
-        self.record_own_resend_try = before.record_own_resend_try;
+        self.record_own_resend = before.record_own_resend;
         self.record_written = false;
         self.closed = false;
         self.writeRecordLocked();
@@ -395,7 +395,7 @@ pub const RequestRecovery = struct {
         self.host_showing = false;
         const recovered: types.RouteRecoveryStatus = .{
             .kind = .recovered,
-            .attempt = self.attempts,
+            .attempt = self.latest_try,
             .failure = self.last_failure,
         };
         defer self.saveStatusLocked(recovered);
@@ -427,7 +427,7 @@ pub const RequestRecovery = struct {
         self.host_showing = false;
         const failed_status: types.RouteRecoveryStatus = .{
             .kind = .failed,
-            .attempt = self.attempts,
+            .attempt = self.latest_try,
             .failure = self.last_failure,
         };
         self.deps.push_route_recovery_status(self.deps.ctx, failed_status) catch |err| {
@@ -467,15 +467,16 @@ pub const RequestRecovery = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        return self.own_resend_try;
+        const resend = self.own_resend orelse return null;
+        return resend.try_number;
     }
 
-    pub fn takeOwnResendTry(self: *RequestRecovery) ?u16 {
+    pub fn takeOwnResend(self: *RequestRecovery) ?types.OwnResend {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const taken = self.own_resend_try;
-        self.own_resend_try = null;
+        const taken = self.own_resend;
+        self.own_resend = null;
         return taken;
     }
 
@@ -584,23 +585,25 @@ pub const RequestRecovery = struct {
         const now_ms = self.nowMs();
         const plan = recovery.step(&self.state, value, now_ms);
         switch (value) {
-            .failed, .succeeded, .user_cancel => self.own_resend_try = null,
+            .failed, .succeeded, .user_cancel => self.own_resend = null,
             else => {},
         }
+        if (plan.send != null or value == .start) self.latest_try = recovery.currentTry(&self.state);
         if (plan.send) |send| {
             self.attempts +|= 1;
             self.send = send;
             self.responded = false;
-            self.own_resend_try = switch (value) {
-                .tick, .failed => recovery.nextAutomaticTry(&self.state),
+            self.own_resend = switch (value) {
+                .tick, .failed => types.OwnResend.of(&self.state),
                 else => null,
             };
         }
         if (plan.send != null or plan.status != null or plan.finish != null) {
-            debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} no_effort_updates={} status={s} finish={s}", .{
+            debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} try={d} send={s} no_fast={} no_effort_updates={} status={s} finish={s}", .{
                 @tagName(value),
                 now_ms,
                 self.attempts,
+                self.latest_try,
                 if (plan.send != null) "true" else "false",
                 self.send.no_fast,
                 self.send.no_effort_updates,
@@ -610,7 +613,7 @@ pub const RequestRecovery = struct {
         }
         if (plan.save) |record| {
             self.record = record;
-            self.record_own_resend_try = if (plan.send != null) self.own_resend_try else null;
+            self.record_own_resend = if (plan.send != null) self.own_resend else null;
             self.record_written = false;
             if (plan.send == null) self.writeRecordLocked();
         }
@@ -626,17 +629,19 @@ pub const RequestRecovery = struct {
             },
             .failed => {
                 if (self.record_live) {
-                    debug_trace.eventf("recovery", "record_dropped", self.trace_ctx, "reason=retry_budget_exhausted cause={s} attempt={d}", .{
+                    debug_trace.eventf("recovery", "record_dropped", self.trace_ctx, "reason=retry_budget_exhausted cause={s} attempt={d} try={d}", .{
                         if (self.last_failure) |cause| @tagName(cause) else "none",
                         self.attempts,
+                        self.latest_try,
                     });
                     _ = self.saveLocked(.clear);
                 }
                 self.recovery_shown = true;
                 self.budget_exhausted = true;
-                debug_trace.eventf("recovery", "retry_budget_exhausted", self.trace_ctx, "cause={s} attempt={d} budget_ms={d}", .{
+                debug_trace.eventf("recovery", "retry_budget_exhausted", self.trace_ctx, "cause={s} attempt={d} try={d} budget_ms={d}", .{
                     if (self.last_failure) |cause| @tagName(cause) else "none",
                     self.attempts,
+                    self.latest_try,
                     self.retry_budget_ms orelse 0,
                 });
             },
@@ -647,7 +652,7 @@ pub const RequestRecovery = struct {
     fn writeRecordLocked(self: *RequestRecovery) void {
         if (self.record_written) return;
         const record = self.record orelse return;
-        if (self.saveLocked(.{ .save = .{ .record = record, .own_resend_try = self.record_own_resend_try } })) {
+        if (self.saveLocked(.{ .save = .{ .record = record, .own_resend = self.record_own_resend } })) {
             self.record_written = true;
             self.record_live = true;
         }
@@ -668,7 +673,7 @@ pub const RequestRecovery = struct {
             debug_trace.eventf("recovery", "status_not_shown", self.trace_ctx, "need=content_filter reason=host_cannot_ask", .{});
             return;
         }
-        if (types.RouteRecoveryStatus.fromRecovery(status, self.attempts)) |converted| {
+        if (types.RouteRecoveryStatus.fromRecovery(status, recovery.currentTry(&self.state))) |converted| {
             var shown = converted;
             shown.failure = self.last_failure;
             self.recovery_shown = true;
@@ -701,9 +706,6 @@ pub const RequestRecovery = struct {
     }
 };
 
-const close_hold_poll_ms: u64 = 50;
-var process_closing = std.atomic.Value(bool).init(false);
-var held_turns_for_test = std.atomic.Value(u32).init(0);
 var reopen_locks_for_test = std.atomic.Value(u32).init(0);
 
 var registry_mutex: std.Io.Mutex = .init;
@@ -714,14 +716,14 @@ fn register(request: *RequestRecovery) void {
     {
         registry_mutex.lockUncancelable(io);
         defer registry_mutex.unlock(io);
-        if (!process_closing.load(.seq_cst)) {
+        if (!close_latch.isClosing()) {
             if (request.registered) return;
             registry.append(&request.registry_node);
             request.registered = true;
             return;
         }
     }
-    RequestRecovery.holdWhileClosing();
+    close_latch.holdWhileClosing("request_record");
 }
 
 fn unregister(request: *RequestRecovery) void {
@@ -761,7 +763,7 @@ test "a transient failure waits with the module's status, then resends" {
     _ = try request.failed(.{ .kind = .dropped });
     const waiting = fake.route_recovery_statuses.items[0];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, waiting.kind);
-    try std.testing.expectEqualStrings("Connection lost · next try in 1s · attempt 1", waiting.text.slice());
+    try std.testing.expectEqualStrings("Connection lost · retrying in 1s (try 2)", waiting.text.slice());
     try std.testing.expectEqual(@as(usize, 1), waiting.attempt);
 
     const send = (try request.waitForSend()).?;
@@ -1121,13 +1123,13 @@ test "a server's Retry-After is honored up to the 30 second ceiling" {
 
     _ = try request.start(false, null);
     _ = try request.failed(.{ .kind = .server, .retry_after_ms = 3_000 });
-    try std.testing.expectEqualStrings("Gateway error · next try in 3s · attempt 1", fake.route_recovery_statuses.items[0].text.slice());
+    try std.testing.expectEqualStrings("Gateway error · retrying in 3s (try 2)", fake.route_recovery_statuses.items[0].text.slice());
     var started_ms = request.nowMs();
     _ = (try request.waitForSend()).?;
     try std.testing.expectEqual(@as(u64, 3_000), request.nowMs() - started_ms);
 
     _ = try request.failed(.{ .kind = .server, .retry_after_ms = 120_000 });
-    try std.testing.expect(std.mem.startsWith(u8, fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1].text.slice(), "Gateway error · next try in 30s · attempt 2"));
+    try std.testing.expect(std.mem.startsWith(u8, fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1].text.slice(), "Gateway error · retrying in 30s (try 3)"));
     started_ms = request.nowMs();
     _ = (try request.waitForSend()).?;
     try std.testing.expectEqual(@as(u64, 30_000), request.nowMs() - started_ms);
@@ -1147,9 +1149,9 @@ test "the countdown refreshes once a second while waiting" {
     var buf: [8][]const u8 = undefined;
     const texts = statusTexts(&fake, &buf);
     try std.testing.expectEqual(@as(usize, 4), texts.len);
-    try std.testing.expectEqualStrings("Rate limited · next try in 3s · attempt 1", texts[0]);
-    try std.testing.expectEqualStrings("Rate limited · next try in 2s · attempt 1", texts[1]);
-    try std.testing.expectEqualStrings("Rate limited · next try in 1s · attempt 1", texts[2]);
+    try std.testing.expectEqualStrings("Rate limited · retrying in 3s (try 2)", texts[0]);
+    try std.testing.expectEqualStrings("Rate limited · retrying in 2s (try 2)", texts[1]);
+    try std.testing.expectEqualStrings("Rate limited · retrying in 1s (try 2)", texts[2]);
     try std.testing.expectEqualStrings("Rate limited · retrying (try 2)", texts[3]);
 }
 
@@ -1233,6 +1235,37 @@ test "a too long request's hook hears only the answer after the repeated report"
     try std.testing.expect(!hook.retries_on_its_own);
 }
 
+fn tryOf(resend: ?types.OwnResend) ?u16 {
+    const value = resend orelse return null;
+    return value.try_number;
+}
+
+test "fx's own resend keeps the status row's cause, as it was when the module sent it" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = (try request.start(false, null)).?;
+    _ = try request.failed(.{ .kind = .server, .retry_after_ms = 1_000 });
+    _ = (try request.waitForSend()).?;
+    const saved = request.sendRecord().save.own_resend.?;
+    try std.testing.expectEqual(@as(u16, 2), saved.try_number);
+    try std.testing.expectEqualStrings("Gateway error", saved.recordCause().?);
+    const taken = request.takeOwnResend().?;
+    try std.testing.expect(try request.failed(.{ .kind = .content_filter }) != null);
+    try std.testing.expectEqualStrings("Gateway error", taken.recordCause().?);
+    const blocked = request.takeOwnResend().?;
+    try std.testing.expectEqual(@as(u16, 3), blocked.try_number);
+    try std.testing.expectEqualStrings("Blocked by the content filter", blocked.recordCause().?);
+    try std.testing.expect(try request.failed(.{ .kind = .rejected, .updates_refused = true }) != null);
+    const refused = request.takeOwnResend().?;
+    try std.testing.expectEqual(@as(u16, 4), refused.try_number);
+    try std.testing.expectEqual(@as(?[]const u8, null), refused.recordCause());
+}
+
 test "only a send the module makes on its own after a failure counts as its own resend, once" {
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
@@ -1242,21 +1275,21 @@ test "only a send the module makes on its own after a failure counts as its own 
     defer request.deinit();
 
     _ = try request.start(false, null);
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
     _ = try request.failed(.{ .kind = .dropped });
     _ = (try request.waitForSend()).?;
     try std.testing.expectEqual(@as(?u16, 2), request.ownResendTry());
-    try std.testing.expectEqual(@as(?u16, 2), request.takeOwnResendTry());
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, 2), tryOf(request.takeOwnResend()));
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
     try std.testing.expect(try request.failed(.{ .kind = .content_filter }) != null);
-    try std.testing.expectEqual(@as(?u16, 3), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, 3), tryOf(request.takeOwnResend()));
     _ = try request.failed(.{ .kind = .rejected });
     _ = (try request.userContinue()).?;
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
     _ = try request.failed(.{ .kind = .sign_in });
     _ = request.virtual_now_ms.fetchAdd(181_000, .seq_cst);
     try std.testing.expect(try request.event(.tick) != null);
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
 }
 
 test "no resend of fx's own outlives the send it was for" {
@@ -1291,10 +1324,10 @@ test "a resend after a sign-in that finished on the wire is the user's, not fx's
     _ = try request.failed(.{ .kind = .sign_in });
     _ = request.virtual_now_ms.fetchAdd(181_000, .seq_cst);
     try std.testing.expect(try request.event(.tick) != null);
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
     continue_flag.store(true, .seq_cst);
     try std.testing.expect(try request.failed(.{ .kind = .sign_in }) != null);
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
 }
 
 test "a resumed request names its tries from the try that was cut off" {
@@ -1310,11 +1343,103 @@ test "a resumed request names its tries from the try that was cut off" {
     try std.testing.expect(try request.start(false, .{ .record = on_the_wire }) != null);
     try std.testing.expectEqual(@as(u16, 2), request.tryNumber());
     try std.testing.expectEqual(@as(u16, 1), request.attempt());
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
     _ = try request.failed(.{ .kind = .server });
     _ = (try request.waitForSend()).?;
     try std.testing.expectEqual(@as(u16, 3), request.tryNumber());
-    try std.testing.expectEqual(@as(?u16, 3), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, 3), tryOf(request.takeOwnResend()));
+}
+
+fn namedTry(text: []const u8) ?usize {
+    const open = "(try ";
+    const start = (std.mem.find(u8, text, open) orelse return null) + open.len;
+    const end = std.mem.findScalarPos(u8, text, start, ')') orelse return null;
+    return std.fmt.parseInt(usize, text[start..end], 10) catch null;
+}
+
+test "a resumed request reports the try its status names" {
+    const Ending = enum { succeeds, fails, passes_budget };
+    for ([_]Ending{ .succeeds, .fails, .passes_budget }) |ending| {
+        var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+        defer fake.deinit();
+        const deps = fake.deps();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var first: recovery.State = .{};
+        const on_the_wire = recovery.step(&first, .{ .start = .{} }, 1_000).save.?;
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        if (ending == .passes_budget) request.retry_budget_ms = recovery.min_test_retry_budget_ms;
+
+        _ = try request.start(false, .{ .record = on_the_wire });
+        switch (ending) {
+            .succeeds, .fails => {
+                _ = try request.failed(.{ .kind = .server });
+                _ = (try request.waitForSend()).?;
+                if (ending == .succeeds) try request.succeeded() else request.endWithError();
+            },
+            .passes_budget => {
+                _ = try request.failed(.{ .kind = .server, .retry_after_ms = 1_000 });
+                try std.testing.expect(request.budgetExhausted());
+                request.endWithError();
+            },
+        }
+
+        const statuses = fake.route_recovery_statuses.items;
+        try std.testing.expectEqualStrings("Resuming the interrupted request (try 2)", statuses[0].text.slice());
+        for (statuses[0 .. statuses.len - 1]) |status| {
+            const named = namedTry(status.text.slice()) orelse return error.TestUnexpectedResult;
+            const expected = if (status.kind == .waiting) named - 1 else named;
+            std.testing.expectEqual(expected, status.attempt) catch |err| {
+                std.debug.print("ending={s} status={s} attempt={d}\n", .{ @tagName(ending), status.text.slice(), status.attempt });
+                return err;
+            };
+        }
+        const last = statuses[statuses.len - 1];
+        const last_try: usize = if (ending == .passes_budget) 2 else 3;
+        try std.testing.expectEqual(@as(types.RouteRecoveryStatus.Kind, if (ending == .succeeds) .recovered else .failed), last.kind);
+        try std.testing.expectEqual(last_try, last.attempt);
+    }
+}
+
+test "a resumed request traces this process's sends beside the try its reports name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    defer debug_trace.resetForTest();
+
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    fake.enable_recovery_record = true;
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var first: recovery.State = .{};
+    const on_the_wire = recovery.step(&first, .{ .start = .{} }, 1_000).save.?;
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+    request.retry_budget_ms = recovery.min_test_retry_budget_ms;
+
+    _ = try request.start(false, .{ .record = on_the_wire });
+    try std.testing.expect(request.sendRecord() == .save);
+    _ = try request.failed(.{ .kind = .server, .retry_after_ms = 1_000 });
+    try std.testing.expect(request.budgetExhausted());
+
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    var read_buf: [1024]u8 = undefined;
+    var reader = file.reader(std.testing.io, &read_buf);
+    const trace = try reader.interface.allocRemaining(alloc, std.Io.Limit.limited(64 * 1024));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=start now_ms=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, " attempt=1 try=2 send=true") != null);
+    try std.testing.expect(std.mem.find(u8, trace, " attempt=1 try=2 send=false") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "cause=server attempt=1 try=2 budget_ms=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=retry_budget_exhausted cause=server attempt=1 try=2") != null);
 }
 
 test "a failure past the retry budget makes no try of its own" {
@@ -1441,19 +1566,19 @@ test "only the record that goes before fx's own resend names its try" {
     defer request.deinit();
 
     _ = (try request.start(false, null)).?;
-    try std.testing.expectEqual(@as(?u16, null), request.sendRecord().save.own_resend_try);
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.sendRecord().save.own_resend));
     _ = try request.failed(.{ .kind = .dropped });
-    try std.testing.expectEqual(@as(?u16, null), fake.recovery_own_resend_try);
+    try std.testing.expectEqual(@as(?u16, null), tryOf(fake.recovery_own_resend));
     _ = (try request.waitForSend()).?;
-    try std.testing.expectEqual(@as(?u16, 2), request.sendRecord().save.own_resend_try);
-    _ = request.takeOwnResendTry();
+    try std.testing.expectEqual(@as(?u16, 2), tryOf(request.sendRecord().save.own_resend));
+    _ = request.takeOwnResend();
     try std.testing.expect(try request.failed(.{ .kind = .content_filter }) != null);
     request.flushRecord();
-    try std.testing.expectEqual(@as(?u16, 3), fake.recovery_own_resend_try);
-    _ = request.takeOwnResendTry();
+    try std.testing.expectEqual(@as(?u16, 3), tryOf(fake.recovery_own_resend));
+    _ = request.takeOwnResend();
     _ = try request.failed(.{ .kind = .rejected });
     _ = (try request.userContinue()).?;
-    try std.testing.expectEqual(@as(?u16, null), request.sendRecord().save.own_resend_try);
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.sendRecord().save.own_resend));
 }
 
 test "a success whose response write never ran clears through the host" {
@@ -1493,6 +1618,27 @@ test "closing saves a clean record that resumes without a death, and nothing rep
     var probe: recovery.State = .{};
     const plan = recovery.step(&probe, .{ .start = .{ .resume_from = fake.recovery_record.? } }, 0);
     try std.testing.expect(plan.send != null);
+}
+
+test "closing a request of a turn the person cancelled saves no clean record, and nothing after it does (D108)" {
+    defer RequestRecovery.resetClosingForTest();
+    var fake = recordingFake();
+    defer fake.deinit();
+    var deps = fake.deps();
+    var cancelled = std.atomic.Value(bool).init(true);
+    deps.cancel_intent = &cancelled;
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    {
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        _ = (try request.start(false, null)).?;
+        _ = request.sendRecord();
+        try std.testing.expectEqual(@as(usize, 0), RequestRecovery.closeActive());
+        try std.testing.expectEqual(@as(?recovery.Record, null), fake.recovery_record);
+        _ = try request.failed(.{ .kind = .dropped });
+        try std.testing.expectEqual(@as(?recovery.Record, null), fake.recovery_record);
+        try std.testing.expect(request.sendRecord() == .keep);
+    }
 }
 
 test "a yield saves a clean record that resumes without a death" {
@@ -1846,6 +1992,30 @@ test "an Enter as soon as a request's first question shows answers it" {
     try std.testing.expect(continue_flag.load(.seq_cst));
     try std.testing.expectEqual(Send{}, (try request.waitForSend()).?);
     try std.testing.expectEqual(@as(u16, 1), request.attempt());
+}
+
+test "a resume that opens on a question reports the try that was cut off" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var probe: recovery.State = .{};
+    _ = recovery.step(&probe, .{ .start = .{} }, 0);
+    _ = recovery.step(&probe, .{ .failed = .{ .kind = .server } }, 0);
+    try std.testing.expect(recovery.step(&probe, .tick, 60_000).send != null);
+    const record = recovery.step(&probe, .{ .failed = .{ .kind = .quota } }, 60_000).save.?;
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    try std.testing.expectEqual(@as(?Send, null), try request.start(false, .{ .record = record }));
+    try std.testing.expectEqual(@as(u16, 0), request.attempt());
+    const asked = fake.route_recovery_statuses.items[0];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.need_user, asked.kind);
+    try std.testing.expectEqual(@as(usize, 2), asked.attempt);
+    request.endWithError();
+    const last = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, last.kind);
+    try std.testing.expectEqual(@as(usize, 2), last.attempt);
 }
 
 fn signInWaitRecord() recovery.Record {

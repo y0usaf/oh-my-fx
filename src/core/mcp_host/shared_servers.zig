@@ -1,4 +1,6 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -57,13 +59,13 @@ pub const Shared = struct {
     gpa: Allocator,
     options: Options,
     client: owner_client.Client,
-    slots: std.ArrayList(Slot) = .empty,
+    slots: collections.List(Slot) = .empty,
     calls: std.array_hash_map.Auto(u32, usize) = .empty,
     next_id: u32 = 1,
-    pending: std.ArrayList(engine.Event) = .empty,
+    pending: collections.List(engine.Event) = .empty,
     arena: std.heap.ArenaAllocator,
     disconnected: bool = false,
-    refused: std.ArrayList([]u8) = .empty,
+    refused: collections.List([]u8) = .empty,
 
     pub fn init(options: Options) Error!Shared {
         var client = owner_client.Client.init(options.io, options.gpa, options.fx_home, options.spawn_owner, options.wake) catch |err| switch (err) {
@@ -390,7 +392,7 @@ pub const Shared = struct {
                 slot.tools_pending = false;
                 if (page.ok) {
                     slot.tools_store.discard();
-                    const result = a.print("{{\"tools\":{s}}}", .{page.tools}) catch null;
+                    const result = fmt_rt.allocPrint(a, "{{\"tools\":{s}}}", .{page.tools}) catch null;
                     const parsed = if (result) |text| tools.parsePage(text) catch null else null;
                     if (parsed) |parsed_page| {
                         if (slot.tools_store.addPage(s.gpa, parsed_page)) |_| {
@@ -583,7 +585,7 @@ fn dupOrNull(gpa: Allocator, text: ?[]const u8) ?[]u8 {
 
 fn wireConfig(a: Allocator, config: engine.Config) Allocator.Error!wire.ServerConfig {
     const stdio = config.transport.stdio;
-    var env: std.ArrayList(wire.ServerConfig.Entry) = .empty;
+    var env: collections.List(wire.ServerConfig.Entry) = .empty;
     if (stdio.environ_map) |map| {
         var it = map.iterator();
         while (it.next()) |entry| try env.append(a, .{ .name = try a.dupe(u8, entry.key_ptr.*), .value = try a.dupe(u8, entry.value_ptr.*) });
@@ -620,7 +622,7 @@ fn removeTestDir(path: []const u8) void {
 }
 
 fn shortHome(alloc: Allocator, tag: []const u8) ![]u8 {
-    const path = try alloc.print("/tmp/fx-shared-{s}-{d}", .{ tag, std.c.getpid() });
+    const path = try fmt_rt.allocPrint(alloc, "/tmp/fx-shared-{s}-{d}", .{ tag, std.c.getpid() });
     removeTestDir(path);
     try std.Io.Dir.cwd().createDir(testing.io, path, .fromMode(0o700));
     return path;

@@ -161,7 +161,7 @@ while IFS= read -r -d '' path; do
     tests/e2e/fixtures/mcp-modern-http.ts)
       require_mcp "$path: a file the MCP drivers load changed"
       require_subagent "$path: a file the accepted-input driver loads changed" ;;
-    tests/e2e/tmux-helpers.ts | tests/evals/eval-helpers.ts)
+    tests/e2e/tmux-helpers.ts | tests/e2e/fixtures/held-replies.ts | tests/evals/eval-helpers.ts)
       require_mcp "$path: a file the MCP drivers load changed"
       require_subagent "$path: a file the subagent and session drivers load changed"
       require_managed_execution "$path: a file the shell quiet notice driver loads changed"
@@ -173,7 +173,7 @@ while IFS= read -r -d '' path; do
       require_mcp "$path: a file the MCP drivers load changed" ;;
   esac
   case "$path" in
-    tests/e2e/tmux-helpers.ts | tests/e2e/saved-sessions.ts | tests/evals/eval-helpers.ts)
+    tests/e2e/tmux-helpers.ts | tests/e2e/fixtures/held-replies.ts | tests/e2e/saved-sessions.ts | tests/evals/eval-helpers.ts)
       require_transcript_window "$path: a file the transcript window drivers load changed" ;;
   esac
 done < "$tmp"

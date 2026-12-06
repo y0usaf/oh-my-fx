@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const model_provider = @import("model_provider.zig");
 const image_route = @import("../images/image_route.zig");
 
@@ -21,6 +22,56 @@ pub const ResolvedProviderOptions = struct {
     provider_strict: bool = false,
     effort_updates: ?EffortUpdates = null,
 };
+
+pub const GatewayRouting = struct {
+    order: []const []const u8 = &.{},
+    strict: bool = false,
+
+    pub const Purpose = enum {
+        agent,
+        side,
+    };
+
+    pub fn on(provider: model_provider.ProviderId, order: []const []const u8, strict: bool) GatewayRouting {
+        if (provider != .gateway) return .{};
+        return .{ .order = order, .strict = strict };
+    }
+
+    pub fn apply(self: GatewayRouting, options: ResolvedProviderOptions, purpose: Purpose) ResolvedProviderOptions {
+        var routed = options;
+        const sends = purpose == .agent or self.strict;
+        routed.provider_order = if (sends) self.order else &.{};
+        routed.provider_strict = sends and self.strict;
+        return routed;
+    }
+};
+
+test "the agent's requests send the order, and other requests send only a strict list" {
+    const order = [_][]const u8{ "azure", "anthropic" };
+    const preferred: GatewayRouting = .{ .order = &order };
+    const strict: GatewayRouting = .{ .order = &order, .strict = true };
+    const base: ResolvedProviderOptions = .{ .fast = true, .prompt_caching = true };
+
+    const agent_preferred = preferred.apply(base, .agent);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &order), agent_preferred.provider_order);
+    try std.testing.expect(!agent_preferred.provider_strict);
+    const side_preferred = preferred.apply(base, .side);
+    try std.testing.expectEqual(@as(usize, 0), side_preferred.provider_order.len);
+    try std.testing.expect(!side_preferred.provider_strict);
+
+    for ([_]GatewayRouting.Purpose{ .agent, .side }) |purpose| {
+        const routed = strict.apply(base, purpose);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &order), routed.provider_order);
+        try std.testing.expect(routed.provider_strict);
+        try std.testing.expect(routed.fast and routed.prompt_caching);
+    }
+
+    const elsewhere = GatewayRouting.on(.codex, &order, true);
+    const routed = elsewhere.apply(base, .side);
+    try std.testing.expectEqual(@as(usize, 0), routed.provider_order.len);
+    try std.testing.expect(!routed.provider_strict);
+    try std.testing.expectEqualDeep(strict, GatewayRouting.on(.gateway, &order, true));
+}
 
 pub const EffortUpdates = struct {
     listed: ReasoningEffortOptions,
@@ -193,8 +244,8 @@ test "a cut reply raises only a limit fx chose itself" {
 
 pub fn lengthResendEffort(capabilities: Capabilities, current: types.ReasoningEffort) ?types.ReasoningEffort {
     const low = types.ReasoningEffort.literal("low");
+    if (!listsEffort(capabilities.reasoning_efforts.slice(), low)) return null;
     const low_index = reasoningEffortIndex(capabilities, low);
-    if (low_index == 0) return null;
     const current_index = reasoningEffortIndex(capabilities, current);
     return if (current_index == 0 or low_index < current_index) low else null;
 }
@@ -266,10 +317,122 @@ pub fn reasoningEffortSupported(capabilities: Capabilities, effort: types.Reason
     return false;
 }
 
+const effort_ladder = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+
+fn ladderRank(effort: types.ReasoningEffort) ?usize {
+    for (effort_ladder, 0..) |name, rank| {
+        if (std.mem.eql(u8, name, effort.label())) return rank;
+    }
+    return null;
+}
+
+pub fn effectiveEffortIn(listed: []const types.ReasoningEffort, wish: types.ReasoningEffort) types.ReasoningEffort {
+    if (wish.isDefault() or listsEffort(listed, wish)) return wish;
+    const wish_rank = ladderRank(wish) orelse return .auto;
+    var below: ?types.ReasoningEffort = null;
+    var below_rank: usize = 0;
+    var lowest: ?types.ReasoningEffort = null;
+    var lowest_rank: usize = 0;
+    for (listed) |option| {
+        const rank = ladderRank(option) orelse continue;
+        if (rank <= wish_rank and (below == null or rank > below_rank)) {
+            below = option;
+            below_rank = rank;
+        }
+        if (lowest == null or rank < lowest_rank) {
+            lowest = option;
+            lowest_rank = rank;
+        }
+    }
+    return below orelse lowest orelse .auto;
+}
+
+fn chosenEffortRejection(
+    alloc: std.mem.Allocator,
+    capabilities: Capabilities,
+    effort: types.ReasoningEffort,
+    model: []const u8,
+) std.mem.Allocator.Error!?[]u8 {
+    if (reasoningEffortSupported(capabilities, effort)) return null;
+    if (capabilities.reasoning_efforts.len == 0) {
+        return try alloc.dupe(u8, "Reasoning effort is unavailable for the active model");
+    }
+    var set: std.ArrayList(u8) = .empty;
+    defer set.deinit(alloc);
+    for (capabilities.reasoning_efforts.slice(), 0..) |option, index| {
+        if (index > 0) try set.appendSlice(alloc, ", ");
+        try set.appendSlice(alloc, option.label());
+    }
+    return try alloc.print(
+        "Reasoning effort \"{s}\" is not available for model \"{f}\" (available: {s})",
+        .{ effort.label(), text_utils.terminalSafe(model), set.items },
+    );
+}
+
+pub const EffortVerdict = union(enum) {
+    listed,
+    catalog_unread,
+    unlisted: []u8,
+
+    pub fn deinit(self: EffortVerdict, alloc: std.mem.Allocator) void {
+        switch (self) {
+            .unlisted => |reason| alloc.free(reason),
+            .listed, .catalog_unread => {},
+        }
+    }
+};
+
+pub const CatalogRead = struct {
+    capabilities: Capabilities,
+    catalog_read: bool,
+};
+
+pub fn effortVerdict(
+    alloc: std.mem.Allocator,
+    capabilities: Capabilities,
+    catalog_read: bool,
+    effort: types.ReasoningEffort,
+    model: []const u8,
+) std.mem.Allocator.Error!EffortVerdict {
+    if (reasoningEffortSupported(capabilities, effort)) return .listed;
+    if (!catalog_read) return .catalog_unread;
+    return .{ .unlisted = (try chosenEffortRejection(alloc, capabilities, effort, model)).? };
+}
+
+test "effortVerdict lists, refuses with a terminal-safe reason, or lets the effort stand when the catalog was not read" {
+    const alloc = std.testing.allocator;
+    const capabilities = Capabilities{ .reasoning_efforts = .fromSlice(&.{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") }) };
+    try std.testing.expectEqual(EffortVerdict.listed, try effortVerdict(alloc, capabilities, true, .literal("high"), "m"));
+    try std.testing.expectEqual(EffortVerdict.listed, try effortVerdict(alloc, capabilities, false, .auto, "m"));
+    try std.testing.expectEqual(EffortVerdict.catalog_unread, try effortVerdict(alloc, capabilities, false, .literal("xhigh"), "m"));
+    const refused = try effortVerdict(alloc, capabilities, true, .literal("xhigh"), "openai/\x1b[31mred");
+    defer refused.deinit(alloc);
+    try std.testing.expect(std.mem.findScalar(u8, refused.unlisted, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, refused.unlisted, "(available: low, high)") != null);
+}
+
+pub fn unlistedEffortNotice(alloc: std.mem.Allocator, reason: []const u8, used: types.ReasoningEffort) std.mem.Allocator.Error![]u8 {
+    if (used.isDefault()) return alloc.print("{s}. fx uses the model's default effort instead.", .{reason});
+    return alloc.print("{s}. fx uses {s} instead.", .{ reason, used.displayLabel() });
+}
+
+pub fn effectiveEffort(capabilities: Capabilities, wish: types.ReasoningEffort) types.ReasoningEffort {
+    return effectiveEffortIn(capabilities.reasoning_efforts.slice(), wish);
+}
+
+pub fn effectiveEffortLabel(capabilities: Capabilities, wish: *const types.ReasoningEffort) []const u8 {
+    const runs_at = effectiveEffort(capabilities, wish.*);
+    if (runs_at.isDefault()) return "";
+    if (runs_at.eql(wish.*)) return wish.displayLabel();
+    const rank = ladderRank(runs_at) orelse return "";
+    return effort_ladder[rank];
+}
+
 pub fn reasoningEffortIndex(capabilities: Capabilities, effort: types.ReasoningEffort) usize {
-    if (effort.isDefault()) return 0;
+    const runs_at = effectiveEffort(capabilities, effort);
+    if (runs_at.isDefault()) return 0;
     for (capabilities.reasoning_efforts.slice(), 0..) |option, i| {
-        if (option.eql(effort)) return i + 1;
+        if (option.eql(runs_at)) return i + 1;
     }
     return 0;
 }
@@ -291,7 +454,6 @@ pub fn reasoningEffortOptionCount(capabilities: Capabilities) usize {
 pub fn nextReasoningEffort(capabilities: Capabilities, current: types.ReasoningEffort) ?types.ReasoningEffort {
     const count = reasoningEffortOptionCount(capabilities);
     if (count == 0) return null;
-    if (!reasoningEffortSupported(capabilities, current)) return .auto;
     return reasoningEffortAtIndex(capabilities, (reasoningEffortIndex(capabilities, current) + 1) % count);
 }
 
@@ -303,11 +465,47 @@ pub fn resolveProviderOptionsForCapabilities(
     var resolved: ResolvedProviderOptions = .{
         .parallel_tool_calls = capabilities.parallel_tool_calls,
     };
-    if (!effort.isDefault() and reasoningEffortSupported(capabilities, effort)) {
-        resolved.reasoning = effort;
-    }
+    const runs_at = effectiveEffort(capabilities, effort);
+    if (!runs_at.isDefault()) resolved.reasoning = runs_at;
     resolved.fast = fast_mode and capabilities.supports_fast_mode;
     return resolved;
+}
+
+test "a saved effort the model does not list runs at the highest listed level at or below it, else the lowest" {
+    const effort = types.ReasoningEffort.literal;
+    const neon = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high"), effort("xhigh") };
+    const carbon = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high") };
+    const gap = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const custom = [_]types.ReasoningEffort{ effort("fast"), effort("deep") };
+    const Case = struct { listed: []const types.ReasoningEffort, wish: types.ReasoningEffort, sent: ?types.ReasoningEffort };
+    const cases = [_]Case{
+        .{ .listed = &neon, .wish = effort("max"), .sent = effort("xhigh") },
+        .{ .listed = &neon, .wish = effort("high"), .sent = effort("high") },
+        .{ .listed = &carbon, .wish = effort("xhigh"), .sent = effort("high") },
+        .{ .listed = &carbon, .wish = effort("minimal"), .sent = effort("low") },
+        .{ .listed = &carbon, .wish = effort("none"), .sent = effort("low") },
+        .{ .listed = &gap, .wish = effort("medium"), .sent = effort("low") },
+        .{ .listed = &gap, .wish = effort("think-hard"), .sent = null },
+        .{ .listed = &custom, .wish = effort("high"), .sent = null },
+        .{ .listed = &custom, .wish = effort("deep"), .sent = effort("deep") },
+        .{ .listed = &.{}, .wish = effort("high"), .sent = null },
+        .{ .listed = &neon, .wish = .auto, .sent = null },
+    };
+    for (cases) |case| {
+        const caps = Capabilities{ .reasoning_efforts = .fromSlice(case.listed) };
+        const sent = resolveProviderOptionsForCapabilities(caps, case.wish, false).reasoning;
+        if (case.sent) |want| {
+            try std.testing.expect(sent != null and sent.?.eql(want));
+        } else {
+            try std.testing.expectEqual(@as(?types.ReasoningEffort, null), sent);
+        }
+    }
+
+    const neon_caps = Capabilities{ .reasoning_efforts = .fromSlice(&neon) };
+    try std.testing.expectEqual(@as(usize, 4), reasoningEffortIndex(neon_caps, effort("max")));
+    try std.testing.expect(nextReasoningEffort(neon_caps, effort("max")).?.eql(.auto));
+    const carbon_caps = Capabilities{ .reasoning_efforts = .fromSlice(&carbon) };
+    try std.testing.expect(nextReasoningEffort(carbon_caps, effort("minimal")).?.eql(effort("medium")));
 }
 
 test "effort updates send the session's first effort through the same check as the current one" {
@@ -321,7 +519,7 @@ test "effort updates send the session's first effort through the same check as t
     try std.testing.expect(anchored.reasoning.?.eql(effort("high")));
     try std.testing.expectEqual(@as(usize, 2), anchored.effort_updates.?.listed.len);
     try std.testing.expect(withEffortUpdates(caps, current, .auto).reasoning == null);
-    try std.testing.expect(withEffortUpdates(caps, current, effort("max")).reasoning == null);
+    try std.testing.expect(withEffortUpdates(caps, current, effort("max")).reasoning.?.eql(effort("high")));
 }
 
 const default_update_effort = types.ReasoningEffort.literal("medium");
@@ -378,13 +576,14 @@ test "a request counts the effort updates its writer prints, and names them" {
 }
 
 pub fn requestEffort(listed: []const types.ReasoningEffort, named: types.ReasoningEffort) types.ReasoningEffort {
-    if (!named.isDefault() and listsEffort(listed, named)) return named;
+    const runs_at = effectiveEffortIn(listed, named);
+    if (!runs_at.isDefault()) return runs_at;
     return default_update_effort;
 }
 
 pub fn effortUpdate(listed: []const types.ReasoningEffort, runs_at: types.ReasoningEffort, asked: types.ReasoningEffort) ?types.ReasoningEffort {
-    const sent = if (asked.isDefault()) default_update_effort else asked;
-    if (sent.eql(runs_at) or !listsEffort(listed, sent)) return null;
+    const sent = if (asked.isDefault()) default_update_effort else effectiveEffortIn(listed, asked);
+    if (sent.isDefault() or sent.eql(runs_at) or !listsEffort(listed, sent)) return null;
     return sent;
 }
 
@@ -396,8 +595,11 @@ test "a turn's update is the effort it asks for, unless the model runs there or 
     try std.testing.expect(effortUpdate(&listed, effort("high"), .auto).?.eql(effort("medium")));
     try std.testing.expect(effortUpdate(&listed, effort("medium"), .auto) == null);
     try std.testing.expect(effortUpdate(&listed, effort("high"), effort("max")) == null);
+    try std.testing.expect(effortUpdate(&listed, effort("low"), effort("max")).?.eql(effort("high")));
+    try std.testing.expect(effortUpdate(&listed, effort("low"), effort("think-hard")) == null);
     try std.testing.expect(requestEffort(&listed, .auto).eql(effort("medium")));
-    try std.testing.expect(requestEffort(&listed, effort("max")).eql(effort("medium")));
+    try std.testing.expect(requestEffort(&listed, effort("max")).eql(effort("high")));
+    try std.testing.expect(requestEffort(&listed, effort("think-hard")).eql(effort("medium")));
     try std.testing.expect(requestEffort(&listed, effort("high")).eql(effort("high")));
 }
 
@@ -645,7 +847,8 @@ test "next reasoning effort steps from default through the declared levels and b
     try std.testing.expect(nextReasoningEffort(capabilities, low).?.eql(medium));
     try std.testing.expect(nextReasoningEffort(capabilities, medium).?.eql(high));
     try std.testing.expect(nextReasoningEffort(capabilities, high).?.isDefault());
-    try std.testing.expect(nextReasoningEffort(capabilities, types.ReasoningEffort.literal("stale")).?.isDefault());
+    try std.testing.expect(nextReasoningEffort(capabilities, types.ReasoningEffort.literal("max")).?.isDefault());
+    try std.testing.expect(nextReasoningEffort(capabilities, types.ReasoningEffort.literal("stale")).?.eql(low));
 
     const single = Capabilities{ .reasoning_efforts = .fromSlice(&.{high}) };
     try std.testing.expect(nextReasoningEffort(single, .auto).?.eql(high));
@@ -718,4 +921,53 @@ test "request controls remain safe across repeated state transitions" {
 test "generic fallback capabilities contain no vendor policy" {
     const fallback = capabilitiesForModel("anthropic/claude-any");
     try std.testing.expect(fallback.context_window == null);
+}
+
+test "chosenEffortRejection accepts default and advertised efforts" {
+    const alloc = std.testing.allocator;
+    const capabilities = Capabilities{
+        .reasoning_efforts = .fromSlice(&.{
+            types.ReasoningEffort.literal("low"),
+            types.ReasoningEffort.literal("high"),
+        }),
+    };
+    try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(alloc, capabilities, .auto, "provider/model"));
+    try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(alloc, capabilities, .literal("high"), "provider/model"));
+}
+
+test "chosenEffortRejection names the advertised set" {
+    const alloc = std.testing.allocator;
+    const capabilities = Capabilities{
+        .reasoning_efforts = .fromSlice(&.{
+            types.ReasoningEffort.literal("low"),
+            types.ReasoningEffort.literal("high"),
+        }),
+    };
+    const rejection = (try chosenEffortRejection(alloc, capabilities, .literal("max"), "provider/model")).?;
+    defer alloc.free(rejection);
+    try std.testing.expect(std.mem.find(u8, rejection, "\"max\"") != null);
+    try std.testing.expect(std.mem.find(u8, rejection, "provider/model") != null);
+    try std.testing.expect(std.mem.find(u8, rejection, "low, high") != null);
+}
+
+test "chosenEffortRejection keeps the escape bytes of a model id off the terminal" {
+    const alloc = std.testing.allocator;
+    const capabilities = Capabilities{
+        .reasoning_efforts = .fromSlice(&.{
+            types.ReasoningEffort.literal("low"),
+            types.ReasoningEffort.literal("high"),
+        }),
+    };
+    const rejection = (try chosenEffortRejection(alloc, capabilities, .literal("xhigh"), "openai/evil\x1b[31mRED\x1b]0;t\x07")).?;
+    defer alloc.free(rejection);
+    try std.testing.expect(std.mem.findScalar(u8, rejection, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, rejection, 0x07) == null);
+    try std.testing.expect(std.mem.find(u8, rejection, "RED") != null);
+}
+
+test "chosenEffortRejection reports models without advertised efforts" {
+    const alloc = std.testing.allocator;
+    const rejection = (try chosenEffortRejection(alloc, .{}, .literal("high"), "provider/plain")).?;
+    defer alloc.free(rejection);
+    try std.testing.expectEqualStrings("Reasoning effort is unavailable for the active model", rejection);
 }

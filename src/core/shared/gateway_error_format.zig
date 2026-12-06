@@ -1,5 +1,5 @@
 const std = @import("std");
-const display_width = @import("display_width.zig");
+const fmt_rt = @import("fmt_rt.zig");
 const text_utils = @import("text_utils.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 
@@ -99,7 +99,7 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
     if (status_code == 403) {
         if (message) |text| {
             if (token_pass.deniedCause(text)) |cause| {
-                const with_rows = try alloc.print("{s}\n{s}", .{ body, token_pass.deniedActionRows(cause) });
+                const with_rows = try fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ body, token_pass.deniedActionRows(cause) });
                 alloc.free(body);
                 body = with_rows;
             }
@@ -108,9 +108,9 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
 
     var codes_out: std.Io.Writer.Allocating = .init(alloc);
     errdefer codes_out.deinit();
-    try codes_out.writer.print("HTTP {d}", .{status_code});
-    if (code) |text| try codes_out.writer.print(" · {s}", .{text});
-    if (provider) |text| try codes_out.writer.print(" · Provider: {s}", .{text});
+    try fmt_rt.print(&codes_out.writer, "HTTP {d}", .{status_code});
+    if (code) |text| try fmt_rt.print(&codes_out.writer, " · {s}", .{text});
+    if (provider) |text| try fmt_rt.print(&codes_out.writer, " · Provider: {s}", .{text});
     const codes_raw = try codes_out.toOwnedSlice();
     defer alloc.free(codes_raw);
     const codes = try sanitizeExternalText(alloc, codes_raw, max_published_error_bytes);
@@ -291,6 +291,20 @@ test "every saved input of the schema_diagnostic fuzz target starts with the len
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").schema_diagnostic);
 }
 
+const http_error_seed_statuses = [_]u10{ 400, 401, 402, 429, 500, 503 };
+
+fn httpErrorSeeds(comptime bodies: anytype, comptime statuses: []const u10) [bodies.len * statuses.len][]const u8 {
+    return comptime seeds: {
+        var out: [bodies.len * statuses.len][]const u8 = undefined;
+        for (0..bodies.len) |b| {
+            for (statuses, 0..) |status, i| {
+                out[b * statuses.len + i] = @import("fuzz_seed").encode(&.{ .{ .bytes = bodies[b] }, .{ .int = status } });
+            }
+        }
+        break :seeds out;
+    };
+}
+
 fn fuzzFormatHttpErrorNotice(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
     var buffer: [4096]u8 = undefined;
@@ -311,7 +325,7 @@ fn fuzzFormatHttpErrorNotice(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodies" {
     try std.testing.fuzz({}, fuzzFormatHttpErrorNotice, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &(httpErrorSeeds(.{
             \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
             ,
             \\{"error":{"message":"","param":{"message":"Restricted.","name":"AccessError"},"provider":"bedrock"}}
@@ -325,7 +339,7 @@ test "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodie
             "plain text \x1b[2J from a proxy",
             "",
             "\xff\x00{",
-        }) ++ @import("fuzz_corpus").http_error_notice.*),
+        }, &http_error_seed_statuses) ++ @import("fuzz_corpus").http_error_notice.*),
     });
 }
 
@@ -393,7 +407,7 @@ fn fuzzFormatHttpDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "an HTTP diagnostic stays bounded and terminal-safe on fuzzed error bodies" {
     try std.testing.fuzz({}, fuzzFormatHttpDiagnostic, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &(httpErrorSeeds(.{
             \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
             ,
             \\{"error":{"code":"invalid_request_error","message":"invalid_request_error","provider":"anthropic"}}
@@ -407,7 +421,7 @@ test "an HTTP diagnostic stays bounded and terminal-safe on fuzzed error bodies"
             "<html>\x1b[2J 502 Bad Gateway</html>",
             "",
             "\xff\x00{",
-        }) ++ @import("fuzz_corpus").http_diagnostic.*),
+        }, &http_error_seed_statuses) ++ @import("fuzz_corpus").http_diagnostic.*),
     });
 }
 
@@ -519,43 +533,6 @@ test "formatHttpErrorNotice falls back to the param when the message is empty" {
     );
     defer notice.deinit(alloc);
     try std.testing.expectEqualStrings("Restricted.", notice.body);
-}
-
-pub fn formatMarkedLine(alloc: Allocator, marker_prefix: []const u8, message: []const u8, cols: u16) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-
-    const safe_cols = @max(@as(usize, cols), 1);
-    const prefix_width = display_width.visibleWidth(marker_prefix);
-    const continuation_width = @max(prefix_width, 1);
-    const continuation_indent = try alloc.alloc(u8, continuation_width);
-    defer alloc.free(continuation_indent);
-    @memset(continuation_indent, ' ');
-
-    var remaining = message;
-    var first = true;
-    while (remaining.len > 0) {
-        const prefix = if (first) marker_prefix else continuation_indent;
-        const available = if (safe_cols > display_width.visibleWidth(prefix))
-            safe_cols - display_width.visibleWidth(prefix)
-        else
-            1;
-        var chunk = wrapCut(remaining, available);
-        if (chunk.len == 0) {
-            const rune = display_width.decodeNextRune(remaining, 0);
-            chunk = remaining[0..@max(rune.len, 1)];
-        }
-
-        if (!first) try out.append(alloc, '\n');
-        try out.appendSlice(alloc, prefix);
-        try out.appendSlice(alloc, chunk);
-
-        remaining = trimBreakWhitespace(remaining[chunk.len..]);
-        first = false;
-    }
-
-    if (message.len == 0) try out.appendSlice(alloc, marker_prefix);
-    return try out.toOwnedSlice(alloc);
 }
 
 fn formatFallbackBounded(
@@ -707,23 +684,6 @@ fn providerFromGatewayMessage(message: ?[]const u8) ?[]const u8 {
     }
     if (end == 0) return null;
     return provider_text[0..end];
-}
-
-fn wrapCut(text: []const u8, max_width: usize) []const u8 {
-    const prefix = display_width.prefixByWidth(text, max_width);
-    if (prefix.len == text.len) return prefix;
-
-    var last_space: ?usize = null;
-    var index: usize = 0;
-    while (index < prefix.len) {
-        const rune = display_width.decodeNextRune(prefix, index);
-        if (prefix[index] == ' ' or prefix[index] == '\t') last_space = index;
-        index += @max(rune.len, 1);
-    }
-    if (last_space) |space_index| {
-        if (space_index > 0) return text[0..space_index];
-    }
-    return prefix;
 }
 
 fn trimBreakWhitespace(text: []const u8) []const u8 {
@@ -968,15 +928,4 @@ test "formatSchemaDiagnostic ignores restricted provider body without schema pat
     ;
     const diagnostic = try formatSchemaDiagnostic(std.testing.allocator, detail);
     try std.testing.expect(diagnostic == null);
-}
-
-test "formatMarkedLine indents wrapped continuation under message text" {
-    const message = "API access denied · HTTP 403 · Provider: wafer · demo account is restricted from provider wafer";
-    const line = try formatMarkedLine(std.testing.allocator, "▲ ", message, 72);
-    defer std.testing.allocator.free(line);
-
-    try std.testing.expectEqualStrings(
-        "▲ API access denied · HTTP 403 · Provider: wafer · demo account is\n  restricted from provider wafer",
-        line,
-    );
 }

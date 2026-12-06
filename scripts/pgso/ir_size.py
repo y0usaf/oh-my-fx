@@ -8,6 +8,7 @@ import json
 import pathlib
 import re
 import sys
+import zlib
 
 OUT_OF_LINE_HELPERS = (
     r"mem\.Allocator\.free(?:__func_\d+)?",
@@ -33,6 +34,8 @@ OVERLAY_MAX_NONZERO_SHARE = 0.25
 OVERLAY_GUARD_BYTES = 64
 OVERLAY_MAX_ALIGN = 16
 OVERLAY_BLOB = b"pgso.overlaid_constants"
+INFLATE_ONCE_SYMBOL = b"__pgso_inflate_once"
+COMPRESS_MIN_SAVINGS_BYTES = 128
 ZERO_FILL_MIN_BYTES = 4096
 ZERO_FILL_MAX_STORED_BYTES = 64
 ZERO_FILL_MAX_STORES = 8
@@ -51,6 +54,8 @@ FUNCTION_INDEX = 0xFFFFFFFF
 GET_ELEMENT_PTR = 29
 PTR_TO_INT, INT_TO_PTR = 39, 40
 GLOBAL_UNNAMED_ADDR = 2
+ATOMIC_ORDERING_ACQUIRE = 4
+INT_EQ = 32
 CASTS = {30: "trunc", 39: "ptrtoint", 40: "inttoptr", 41: "bitcast", 60: "addrspacecast", 69: "ptrtoaddr"}
 OUTLINED_PREFIX = "outlined_ir_func"
 
@@ -213,6 +218,10 @@ class Llvm:
         self.BuildLoad2 = f("LLVMBuildLoad2", P, P, P, P, C.c_char_p)
         self.BuildSub = f("LLVMBuildSub", P, P, P, P, C.c_char_p)
         self.BuildRet = f("LLVMBuildRet", P, P, P)
+        self.BuildBr = f("LLVMBuildBr", P, P, P)
+        self.BuildCondBr = f("LLVMBuildCondBr", P, P, P, P, P)
+        self.SetOrdering = f("LLVMSetOrdering", None, P, C.c_int)
+        self.VoidTy = f("LLVMVoidTypeInContext", P, P)
         self.PositionAtEnd = f("LLVMPositionBuilderAtEnd", None, P, P)
         self.AppendBlock = f("LLVMAppendBasicBlockInContext", P, P, P, C.c_char_p)
         self.AddFunction = f("LLVMAddFunction", P, P, C.c_char_p, P)
@@ -232,6 +241,8 @@ class Llvm:
         self.IsAAllocaInst = f("LLVMIsAAllocaInst", P, P)
         self.GetNamedAlias = f("LLVMGetNamedGlobalAlias", P, P, C.c_char_p, C.c_size_t)
         self.AliasTarget = f("LLVMAliasGetAliasee", P, P)
+        self.IsAGlobalAlias = f("LLVMIsAGlobalAlias", P, P)
+        self.PointerAddressSpace = f("LLVMGetPointerAddressSpace", C.c_uint, P)
         self.IsAFunction = f("LLVMIsAFunction", P, P)
         self.IsAInlineAsm = f("LLVMIsAInlineAsm", P, P)
         self.IsATerminator = f("LLVMIsATerminatorInst", P, P)
@@ -632,6 +643,104 @@ def _pack(members: list) -> tuple[bytearray, list[int]]:
     return blob, offsets
 
 
+def _resolve_inflate_once(llvm: Llvm, mod):
+    fn = llvm.GetNamedFunction(mod, INFLATE_ONCE_SYMBOL)
+    if fn and not llvm.IsDeclaration(fn):
+        return fn, None
+    alias = llvm.GetNamedAlias(mod, INFLATE_ONCE_SYMBOL, len(INFLATE_ONCE_SYMBOL))
+    if alias:
+        target = llvm.AliasTarget(alias)
+        if target and llvm.IsAFunction(target) and not llvm.IsDeclaration(target):
+            return target, alias
+    return None, None
+
+
+def _find_inflate_once(llvm: Llvm, ctx, mod):
+    fn, _ = _resolve_inflate_once(llvm, mod)
+    if not fn or llvm.CountParams(fn) != 5:
+        return None
+    ptr, i64 = llvm.PointerType(ctx, 0), llvm.Int64Ty(ctx)
+    fn_type = llvm.FunctionType(llvm.VoidTy(ctx), (P * 5)(ptr, ptr, i64, ptr, i64), 5, 0)
+    return fn, fn_type
+
+
+def _mark_inflate_once_cold(llvm: Llvm, ctx, mod) -> None:
+    fn, _ = _resolve_inflate_once(llvm, mod)
+    if not fn:
+        return
+    for attribute in ("minsize", "optsize", "cold"):
+        llvm.AddAttr(fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attribute), 0))
+
+
+def _emit_compressed_blob(
+    llvm: Llvm,
+    ctx,
+    mod,
+    raw: bytes,
+    compressed: bytes,
+    buf_name: bytes,
+    z_name: bytes,
+    state_name: bytes,
+    align: int,
+    unnamed_buf: bool = False,
+):
+    i8 = llvm.Int8Ty(ctx)
+    buf_ty = llvm.ArrayType2(i8, len(raw))
+    buf = llvm.AddGlobal(mod, buf_ty, buf_name)
+    llvm.SetInitializer(buf, llvm.ConstNull(buf_ty))
+    llvm.SetLinkage(buf, INTERNAL_LINKAGE)
+    llvm.SetAlignment(buf, align)
+    if unnamed_buf:
+        llvm.SetUnnamedAddress(buf, GLOBAL_UNNAMED_ADDR)
+
+    z_glob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(compressed)), z_name)
+    llvm.SetInitializer(z_glob, llvm.ConstString(ctx, compressed, len(compressed), 1))
+    llvm.SetGlobalConstant(z_glob, 1)
+    llvm.SetLinkage(z_glob, INTERNAL_LINKAGE)
+    llvm.SetUnnamedAddress(z_glob, GLOBAL_UNNAMED_ADDR)
+    llvm.SetAlignment(z_glob, 1)
+
+    state = llvm.AddGlobal(mod, i8, state_name)
+    llvm.SetInitializer(state, llvm.ConstInt(i8, 0, 0))
+    llvm.SetLinkage(state, INTERNAL_LINKAGE)
+    llvm.SetAlignment(state, 1)
+    return buf, z_glob, state
+
+
+def _emit_inflate_guard(
+    llvm: Llvm,
+    ctx,
+    builder,
+    fn,
+    inflate_fn,
+    inflate_fn_type,
+    state_glob,
+    buf_glob,
+    raw_len: int,
+    z_glob,
+    z_len: int,
+    ready_block,
+) -> None:
+    i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
+    inflate_block = llvm.AppendBlock(ctx, fn, b"inflate")
+    state_val = llvm.BuildLoad2(builder, i8, state_glob, b"")
+    llvm.SetAlignment(state_val, 1)
+    llvm.SetOrdering(state_val, ATOMIC_ORDERING_ACQUIRE)
+    ready = llvm.BuildICmp(builder, INT_EQ, state_val, llvm.ConstInt(i8, 2, 0), b"")
+    llvm.BuildCondBr(builder, ready, ready_block, inflate_block)
+
+    llvm.PositionAtEnd(builder, inflate_block)
+    args = (P * 5)(
+        state_glob,
+        buf_glob,
+        llvm.ConstInt(i64, raw_len, 0),
+        z_glob,
+        llvm.ConstInt(i64, z_len, 0),
+    )
+    llvm.BuildCall2(builder, inflate_fn_type, inflate_fn, args, 5, b"")
+    llvm.BuildBr(builder, ready_block)
+
+
 def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     ctx, mod = llvm.load(source)
     td = llvm.CreateTD(llvm.GetDL(mod))
@@ -645,10 +754,10 @@ def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
         "blob_bytes": 0,
     }
     if members:
-        blob_bytes, offsets = _pack(members)
-        summary["blob_bytes"] = len(blob_bytes)
-        blob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(blob_bytes)), OVERLAY_BLOB)
-        llvm.SetInitializer(blob, llvm.ConstString(ctx, bytes(blob_bytes), len(blob_bytes), 1))
+        packed, offsets = _pack(members)
+        summary["blob_bytes"] = len(packed)
+        blob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(packed)), OVERLAY_BLOB)
+        llvm.SetInitializer(blob, llvm.ConstString(ctx, bytes(packed), len(packed), 1))
         llvm.SetGlobalConstant(blob, 1)
         llvm.SetLinkage(blob, INTERNAL_LINKAGE)
         llvm.SetUnnamedAddress(blob, GLOBAL_UNNAMED_ADDR)
@@ -1032,12 +1141,44 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     values = (P * len(offsets))(*[llvm.ConstInt(width, offset, 0) for offset in offsets])
     offset_table = llvm.AddGlobal(mod, llvm.ArrayType2(width, len(offsets)), b"pgso.error_name_offsets")
     llvm.SetInitializer(offset_table, llvm.ConstArray2(width, values, len(offsets)))
-    blob_global = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(blob)), b"pgso.error_names")
-    llvm.SetInitializer(blob_global, llvm.ConstString(ctx, blob, len(blob), 1))
-    for glob in (offset_table, blob_global):
-        llvm.SetGlobalConstant(glob, 1)
-        llvm.SetLinkage(glob, INTERNAL_LINKAGE)
-        llvm.SetUnnamedAddress(glob, GLOBAL_UNNAMED_ADDR)
+    llvm.SetGlobalConstant(offset_table, 1)
+    llvm.SetLinkage(offset_table, INTERNAL_LINKAGE)
+    llvm.SetUnnamedAddress(offset_table, GLOBAL_UNNAMED_ADDR)
+
+    inflate = _find_inflate_once(llvm, ctx, mod)
+    compressed = zlib.compress(blob, level=9, wbits=-15) if inflate is not None else None
+    use_compressed = (
+        inflate is not None
+        and compressed is not None
+        and len(compressed) + COMPRESS_MIN_SAVINGS_BYTES <= len(blob)
+    )
+    if use_compressed:
+        blob_global, z_global, state_global = _emit_compressed_blob(
+            llvm,
+            ctx,
+            mod,
+            blob,
+            compressed,
+            b"pgso.error_names",
+            b"pgso.error_names.z",
+            b"pgso.error_names.state",
+            1,
+            unnamed_buf=False,
+        )
+        blob_info = {
+            "compressed": True,
+            "raw_blob_bytes": len(blob),
+            "compressed_blob_bytes": len(compressed),
+            "saved_blob_bytes": len(blob) - len(compressed),
+        }
+    else:
+        blob_global = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(blob)), b"pgso.error_names")
+        llvm.SetInitializer(blob_global, llvm.ConstString(ctx, blob, len(blob), 1))
+        llvm.SetGlobalConstant(blob_global, 1)
+        llvm.SetLinkage(blob_global, INTERNAL_LINKAGE)
+        llvm.SetUnnamedAddress(blob_global, GLOBAL_UNNAMED_ADDR)
+        z_global = state_global = None
+        blob_info = {}
 
     pointer = llvm.PointerType(ctx, 0)
     pair = llvm.StructType(ctx, (P * 2)(pointer, i64), 2, 0)
@@ -1047,7 +1188,25 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     for attribute in ("noinline", "minsize", "optsize", "nounwind"):
         llvm.AddAttr(fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attribute), 0))
     builder = llvm.CreateBuilder(ctx)
-    llvm.PositionAtEnd(builder, llvm.AppendBlock(ctx, fn, b"entry"))
+    entry_bb = llvm.AppendBlock(ctx, fn, b"entry")
+    llvm.PositionAtEnd(builder, entry_bb)
+    if use_compressed:
+        lookup_bb = llvm.AppendBlock(ctx, fn, b"lookup")
+        _emit_inflate_guard(
+            llvm,
+            ctx,
+            builder,
+            fn,
+            inflate[0],
+            inflate[1],
+            state_global,
+            blob_global,
+            len(blob),
+            z_global,
+            len(compressed),
+            lookup_bb,
+        )
+        llvm.PositionAtEnd(builder, lookup_bb)
     index = llvm.GetParam(fn, 0)
     start_at = llvm.BuildGEP2(builder, width, offset_table, (P * 1)(index), 1, b"")
     end_at = llvm.BuildGEP2(builder, width, start_at, (P * 1)(llvm.ConstInt(i64, 1, 0)), 1, b"")
@@ -1058,7 +1217,7 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     result = llvm.BuildInsertValue(builder, llvm.GetPoison(pair), name, 0, b"")
     result = llvm.BuildInsertValue(builder, result, length, 1, b"")
     llvm.BuildRet(builder, result)
-    return fn, fn_type
+    return fn, fn_type, blob_info
 
 
 def _enclosing_function_name(llvm: Llvm, value, depth: int = 0) -> str | None:
@@ -1379,7 +1538,9 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         summary["skipped"] = str(reason)
         return summary
 
-    fn, fn_type = _error_name_function(llvm, ctx, mod, names)
+    fn, fn_type, blob_info = _error_name_function(llvm, ctx, mod, names)
+    summary.update(blob_info)
+    _mark_inflate_once_cold(llvm, ctx, mod)
     builder = llvm.CreateBuilder(ctx)
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     pair = llvm.StructType(ctx, (P * 2)(llvm.PointerType(ctx, 0), i64), 2, 0)
@@ -1801,6 +1962,23 @@ def no_outline(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions
     return {"pass": "no-outline", "listed_functions": len(names), "marked_functions": marked}
 
 
+def opt_size(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions: pathlib.Path) -> dict:
+    names = {line.strip() for line in functions.read_text(encoding="utf-8").splitlines() if line.strip()}
+    ctx, mod = llvm.load(source)
+    optsize = llvm.kind("optsize")
+    marked = 0
+    fn = llvm.FirstFunction(mod)
+    while fn:
+        if not llvm.IsDeclaration(fn) and llvm.name(fn) in names:
+            llvm.AddAttr(fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, optsize, 0))
+            marked += 1
+        fn = llvm.NextFunction(fn)
+    if marked == 0:
+        raise PassError(f"no function listed in {functions} is defined")
+    llvm.save(mod, output)
+    return {"pass": "opt-size", "listed_functions": len(names), "marked_functions": marked}
+
+
 def name_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     ctx, mod = llvm.load(source)
     named = 0
@@ -1941,6 +2119,162 @@ def cold_memops(
     return summary
 
 
+def _has_alias_user(llvm: Llvm, value, depth: int = 0) -> bool:
+    use = llvm.FirstUse(value)
+    while use:
+        user = llvm.GetUser(use)
+        if llvm.IsAGlobalAlias(user):
+            return True
+        if not llvm.IsAInstruction(user) and not llvm.IsAGlobalValue(user) and (depth >= 4 or _has_alias_user(llvm, user, depth + 1)):
+            return True
+        use = llvm.NextUse(use)
+    return False
+
+
+def _string_address_used(llvm: Llvm, value) -> bool:
+    stack = [(value, 0)]
+    seen: set[int] = set()
+    while stack:
+        current, depth = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        use = llvm.FirstUse(current)
+        while use:
+            user = llvm.GetUser(use)
+            if llvm.IsAInstruction(user):
+                opcode = llvm.InstOpcode(user)
+                if llvm.IsAICmpInst(user) or opcode == PTR_TO_INT:
+                    return True
+                if (
+                    llvm.IsAGEPInst(user)
+                    or llvm.IsASelectInst(user)
+                    or llvm.IsAPHINode(user)
+                    or opcode in CASTS
+                ):
+                    if depth >= 8:
+                        return True
+                    stack.append((user, depth + 1))
+            elif llvm.IsAConstantExpr(user):
+                if llvm.ConstOpcode(user) == PTR_TO_INT:
+                    return True
+                if depth >= 8:
+                    return True
+                stack.append((user, depth + 1))
+            elif not llvm.IsAGlobalValue(user):
+                if depth >= 8:
+                    return True
+                stack.append((user, depth + 1))
+            use = llvm.NextUse(use)
+    return False
+
+
+def tail_merge_strings(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
+    ctx, mod = llvm.load(source)
+    i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
+    listed = _listed_as_used(llvm, mod)
+
+    cstrings: list[tuple[bytes, int, str, object]] = []
+    byte_arrays: list[tuple[bytes, int, str, object]] = []
+    glob = llvm.FirstGlobal(mod)
+    while glob:
+        nxt = llvm.NextGlobal(glob)
+        if (
+            glob not in listed
+            and llvm.GetLinkage(glob) in (INTERNAL_LINKAGE, PRIVATE_LINKAGE)
+            and llvm.IsGlobalConstant(glob)
+            and llvm.GetUnnamedAddress(glob) == GLOBAL_UNNAMED_ADDR
+            and llvm.PointerAddressSpace(llvm.TypeOf(glob)) == 0
+            and not llvm.GetSection(glob)
+            and not llvm.IsThreadLocal(glob)
+            and not llvm.GetComdat(glob)
+            and not llvm.IsExternallyInitialized(glob)
+            and llvm.GetAlignment(glob) == 1
+            and llvm.FirstUse(glob)
+            and not _string_address_used(llvm, glob)
+            and not _has_alias_user(llvm, glob)
+        ):
+            init = llvm.GetInitializer(glob)
+            if init and llvm.IsAConstantDataSequential(init):
+                ty = llvm.GlobalValueType(glob)
+                if (
+                    llvm.TypeKind(ty) == ARRAY
+                    and llvm.TypeKind(llvm.ElementType(ty)) == INTEGER
+                    and llvm.IntWidth(llvm.ElementType(ty)) == 8
+                ):
+                    n = C.c_size_t()
+                    ptr = llvm.GetAsString(init, C.byref(n))
+                    raw = C.string_at(ptr, n.value)
+                    if len(raw) >= 2:
+                        name = llvm.name(glob)
+                        if raw.endswith(b"\x00") and b"\x00" not in raw[:-1]:
+                            cstrings.append((raw, len(raw), name, glob))
+                        elif not raw.endswith(b"\x00"):
+                            byte_arrays.append((raw, len(raw), name, glob))
+        glob = nxt
+
+    def replace_suffix(sub_glob, super_glob, offset: int) -> None:
+        if offset == 0:
+            replacement = super_glob
+        else:
+            replacement = llvm.ConstGEP2(i8, super_glob, (P * 1)(llvm.ConstInt(i64, offset, 0)), 1)
+        llvm.ReplaceAllUses(sub_glob, replacement)
+        llvm.DeleteGlobal(sub_glob)
+
+    cstrings_sorted = sorted(
+        [(raw[::-1], length, name, g) for raw, length, name, g in cstrings],
+        key=lambda item: (item[0], item[2]),
+    )
+    surviving_cstrings: list[tuple[bytes, int, str, object]] = []
+    merged_cstrings = 0
+    saved_cstring_bytes = 0
+    super_rev: bytes | None = None
+    super_len = 0
+    super_glob = None
+    for rev, length, name, g in reversed(cstrings_sorted):
+        if super_rev is not None and super_rev.startswith(rev):
+            replace_suffix(g, super_glob, super_len - length)
+            merged_cstrings += 1
+            saved_cstring_bytes += length
+        else:
+            super_rev, super_len, super_glob = rev, length, g
+            surviving_cstrings.append((rev[1:], length - 1, name, g))
+
+    pool2 = [
+        (raw[::-1], length, 0, name, g)
+        for raw, length, name, g in byte_arrays
+    ] + [
+        (body_rev, body_len, 1, name, g)
+        for body_rev, body_len, name, g in surviving_cstrings
+        if body_len >= 2
+    ]
+    pool2.sort(key=lambda item: (item[0], item[2], item[3]))
+    merged_byte_arrays = 0
+    saved_byte_array_bytes = 0
+    super_rev = None
+    super_len = 0
+    super_glob = None
+    for rev, length, is_cstr, _name, g in reversed(pool2):
+        if not is_cstr and super_rev is not None and super_rev.startswith(rev):
+            replace_suffix(g, super_glob, super_len - length)
+            merged_byte_arrays += 1
+            saved_byte_array_bytes += length
+        else:
+            super_rev, super_len, super_glob = rev, length, g
+
+    llvm.save(mod, output)
+    return {
+        "pass": "tail-merge-strings",
+        "cstrings": len(cstrings),
+        "merged_cstrings": merged_cstrings,
+        "saved_cstring_bytes": saved_cstring_bytes,
+        "byte_arrays": len(byte_arrays),
+        "merged_byte_arrays": merged_byte_arrays,
+        "saved_byte_array_bytes": saved_byte_array_bytes,
+        "saved_bytes": saved_cstring_bytes + saved_byte_array_bytes,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--libllvm", required=True, type=pathlib.Path)
@@ -1959,7 +2293,9 @@ def main(argv: list[str] | None = None) -> int:
             "dropped-outputs",
             "minsize-functions",
             "no-outline",
+            "opt-size",
             "name-functions",
+            "tail-merge-strings",
             "cold-memops",
         ),
     )
@@ -1970,8 +2306,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if (args.output is None) != (args.command in ("check-outlined", "dropped-outputs")):
         parser.error("check-outlined and dropped-outputs take only an input; the other commands need an output")
-    if (args.functions is None) == (args.command == "no-outline"):
-        parser.error("--functions goes with no-outline, and only with it")
+    if (args.functions is None) == (args.command in ("no-outline", "opt-size")):
+        parser.error("--functions goes with no-outline and opt-size, and only with them")
     if args.min_bytes is not None and args.command != "cold-memops":
         parser.error("--min-bytes goes only with cold-memops")
     try:
@@ -1982,6 +2318,8 @@ def main(argv: list[str] | None = None) -> int:
             summary = dropped_outputs(llvm, args.source)
         elif args.command == "no-outline":
             summary = no_outline(llvm, args.source, args.output, args.functions)
+        elif args.command == "opt-size":
+            summary = opt_size(llvm, args.source, args.output, args.functions)
         elif args.command == "cold-memops":
             min_bytes = COLD_MEMOP_MIN_BYTES if args.min_bytes is None else args.min_bytes
             summary = cold_memops(llvm, args.source, args.output, min_bytes=min_bytes)
@@ -1997,6 +2335,7 @@ def main(argv: list[str] | None = None) -> int:
                 "widen-constants": widen_constants,
                 "minsize-functions": minsize_functions,
                 "name-functions": name_functions,
+                "tail-merge-strings": tail_merge_strings,
             }[args.command]
             summary = run(llvm, args.source, args.output)
     except (OSError, PassError) as error:

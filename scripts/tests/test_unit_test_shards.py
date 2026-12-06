@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import pathlib
 import re
 import subprocess
@@ -12,6 +13,7 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 from scripts import unit_test_shards as shards
+from scripts import zig_facts, zig_text
 from scripts.tests.workflow_text import workflow_files
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -167,11 +169,85 @@ class UnitTestShardTests(unittest.TestCase):
             (src / "b.zig").write_text("test {}\nconst t = \"test\";\n", encoding="utf-8")
             self.assertEqual({"a": 3}, shards.test_files(src))
 
+    def test_only_the_white_space_zig_reads_separates_test_from_its_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "a.zig"
+            path.write_text('test\x0c"ff" {}\ntest\x0b"vt" {}\ntest\u00a0"nbsp" {}\ntest\t"tab" {}\ntest\r\n"crlf" {}\n', encoding="utf-8")
+            self.assertEqual(["tab", "crlf"], shards._named_tests(path))
+
     def test_an_unclosed_test_name_ends_at_its_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "a.zig"
             path.write_text('test "abc\nconst x = 1;\ntest "real" {}\ntest "a\\\ntest "b" {}\n', encoding="utf-8")
             self.assertEqual(["real", "b"], shards._named_tests(path))
+
+    def test_a_named_test_counts_only_at_a_line_start(self) -> None:
+        cases = {
+            'test "a" {}\n': ["a"],
+            '  test b {}\n\ttest "c" {}\n': ["b", "c"],
+            'test "a"\ntest "b"\n': ["a", "b"],
+            'test\n"c" {}\n': ["c"],
+            'test\ntest "y"': ["test"],
+            '// test "no"\nx; test "no" {}\nattest "no"\ntesting "no"\ntest {}\n': [],
+            "": [],
+        }
+        for text, names in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(names, shards._named_tests_in(text))
+
+    def test_an_empty_name_on_the_first_line_is_a_name_as_on_any_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "a.zig").write_text('test "" {}\n', encoding="utf-8")
+            names = shards.test_names(src)
+            self.assertEqual({"a": [""]}, names)
+            self.assertEqual([], shards.problems({"a": 1}, 1, names))
+        self.assertEqual(["", "", "x"], shards._named_tests_in('test "" {}\ntest "" {}\ntest x {}\n'))
+
+    def test_a_description_is_checked_as_zig_names_it_with_its_escapes_decoded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "core" / "one").mkdir(parents=True)
+            (src / "core" / "two").mkdir()
+            (src / "core" / "one" / "a.zig").write_text('test "x core\\x2etwo\\x2e y" {}\n', encoding="utf-8")
+            (src / "core" / "two" / "b.zig").write_text('test "b" {}\n', encoding="utf-8")
+            names = shards.test_names(src)
+        self.assertEqual(["x core.two. y"], names["core/one/a"])
+        found = shards.problems({namespace: len(tests) for namespace, tests in names.items()}, 2, names)
+        self.assertEqual(1, len(found), found)
+        self.assertIn("test 'core.one.a.test.x core.two. y' is selected by shards [0, 1]", found[0])
+        self.assertEqual(['a"b', "c\\", "\u00e9\t"], shards._named_tests_in('test "a\\"b" {}\ntest "c\\\\" {}\ntest "\\u{e9}\\t" {}\n'))
+
+    def test_the_planner_names_the_tests_zig_parses(self) -> None:
+        corpus = {
+            "empty_first.zig": 'test "" {}\n',
+            "empty_later.zig": 'const a = 1;\ntest "" {}\ntest "" {}\n',
+            "identifier.zig": 'fn f() void {}\ntest f {}\ntest "x" {}\n',
+            "decl.zig": "const Foo = struct {};\ntest Foo {}\n",
+            "escapes.zig": 'test "a\\"b" {}\ntest "c\\\\" {}\ntest "core\\x2eone\\x2e\\u{e9}\\t\\n" {}\n',
+            "crlf.zig": 'test "a" {}\r\ntest "b" {}\r\n',
+            "crlf_before_name.zig": 'test\r\n"a" {}\n',
+            "cr_before_name.zig": 'test\r"a" {}\n',
+            "name_on_next_line.zig": 'test\n"a" {}\n',
+            "unnamed.zig": 'test {}\ntest "a" {}\n',
+            "indented.zig": '  test "a" {}\n\ttest b {}\n',
+            "tab_first.zig": '\ttest "a" {}\n',
+            "comment_first.zig": '//! a file\ntest "a" {}\n',
+            "in_comment_and_string.zig": '// test "no" {}\nconst s =\n    \\\\test "no" {}\n;\ntest "yes" {}\n',
+            "no_last_line_feed.zig": 'test "end" {}',
+            "not_ascii.zig": 'test "caf\u00e9 \u2192" {}\n',
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for name, source in corpus.items():
+                (root / name).write_bytes(source.encode())
+            facts = zig_facts.read(root, list(corpus))
+        for name, source in corpus.items():
+            with self.subTest(file=name):
+                self.assertIsNone(facts[name].error)
+                parsed = [token for _, _, token in facts[name].tests if token is not None]
+                self.assertTrue(parsed, f"Zig found no named test in {name}")
+                self.assertEqual(parsed, shards._named_tests_in(source))
 
     def test_finding_named_tests_is_linear_on_blank_lines(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -245,7 +321,7 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertIn("core/one/file.zig", found[0])
         self.assertEqual([], shards.problems(files, 2, {"core/one/file": ["plain"], "core/two/file": ["plain"]}))
 
-    def test_the_imports_file_may_lag_new_files_but_not_name_gone_ones(self) -> None:
+    def test_the_imports_file_lists_every_test_file_and_no_gone_one(self) -> None:
         files = {"core/one/file": 5, "tools/two/run": 3}
         with tempfile.TemporaryDirectory() as tmp:
             src = fake_src(pathlib.Path(tmp), files)
@@ -255,12 +331,32 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertEqual([], shards.imports_problems(src))
             (src / "core/three").mkdir()
             (src / "core/three/new.zig").write_text('test "new" {}\n', encoding="utf-8")
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("leaves out 1 file(s) with named tests, such as src/core/three/new.zig", found[0])
+            (src / shards.IMPORTS_FILE).write_text(shards.imports_text(shards.test_files(src)), encoding="utf-8")
             self.assertEqual([], shards.imports_problems(src))
             (src / "tools/two/run.zig").unlink()
             found = shards.imports_problems(src)
             self.assertEqual(1, len(found), found)
             self.assertIn("tools/two/run.zig", found[0])
         self.assertIn('    _ = @import("core/one/file.zig");\n', shards.imports_text({"core/one/file": 1}))
+
+    def test_a_complete_imports_file_in_another_order_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), {"core/one/file": 5, "tools/two/run": 3})
+            written = shards.imports_text(shards.test_files(src))
+            first, second = '    _ = @import("core/one/file.zig");\n', '    _ = @import("tools/two/run.zig");\n'
+            (src / shards.IMPORTS_FILE).write_text(written.replace(first + second, second + first), encoding="utf-8")
+            self.assertEqual([], shards.imports_problems(src))
+
+    def test_a_list_that_leaves_out_several_files_counts_them_and_names_the_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), {"core/one/file": 1, "zeta/last": 1, "beta/middle": 1})
+            (src / shards.IMPORTS_FILE).write_text(shards.imports_text({"core/one/file": 1}), encoding="utf-8")
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("leaves out 2 file(s) with named tests, such as src/beta/middle.zig", found[0])
 
     def test_the_imports_file_may_only_import_test_files(self) -> None:
         files = {"core/one/file": 5, "core/two/inner": 0}
@@ -292,6 +388,14 @@ class UnitTestShardTests(unittest.TestCase):
                     self.assertEqual(1, len(found), found)
                     self.assertIn(f"outside its list{where}: ", found[0])
 
+    def test_a_line_outside_the_imports_list_is_named_by_its_line_as_zig_counts_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / shards.IMPORTS_FILE).write_text("//! a\u2028b\ntest {\nconst x = 1;\n}\n", encoding="utf-8")
+            found = shards.imports_problems(src, {})
+        self.assertEqual(1, len(found), found)
+        self.assertIn("outside its list (line 3): ", found[0])
+
     def test_each_unit_shard_writes_the_imports_file_before_it_builds(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         write, build = write_and_build_offsets(ci)
@@ -322,14 +426,14 @@ class UnitTestShardTests(unittest.TestCase):
 
     def test_the_real_imports_file_names_no_gone_file_and_skips_other_builds(self) -> None:
         self.assertEqual([], shards.imports_problems())
-        text = (REPO_ROOT / "src" / shards.IMPORTS_FILE).read_text(encoding="utf-8")
+        text = zig_text.read(REPO_ROOT / "src" / shards.IMPORTS_FILE)
         for namespace in shards.OUTSIDE_FX_TESTS:
             with self.subTest(namespace):
                 path = REPO_ROOT / "src" / f"{namespace}.zig"
                 self.assertTrue(path.is_file())
                 self.assertTrue(shards._named_tests(path))
                 self.assertNotIn(f'@import("{namespace}.zig")', text)
-        main = (REPO_ROOT / "src" / "main.zig").read_text(encoding="utf-8")
+        main = zig_text.read(REPO_ROOT / "src" / "main.zig")
         self.assertRegex(main, r'(?m)^test \{\n(?:    .*\n)*?    _ = @import\("unit_test_files\.zig"\);')
 
     def test_the_command_prints_build_options_and_checks_the_tree(self) -> None:
@@ -465,7 +569,7 @@ class UnitTestShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             src = fake_src(root, {"core/mcp/mcp_json": 3})
-            build_zig = (REPO_ROOT / "build.zig").read_text(encoding="utf-8")
+            build_zig = zig_text.read(REPO_ROOT / "build.zig")
             ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
             found = shards.outside_problems(
                 {"core/mcp/mcp_json": "nothing: no file imports it"},
@@ -501,6 +605,97 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertEqual(1, status)
         self.assertNotIn("\udcff", stderr.getvalue())
         self.assertIn("imports src/missing\\xff.zig, which is gone", stderr.getvalue())
+
+    def test_each_character_python_takes_as_a_line_break_and_zig_does_not_is_refused_on_its_line(self) -> None:
+        names = {
+            "\u0085": "a next line character (U+0085)",
+            "\u2028": "a line separator (U+2028)",
+            "\u2029": "a paragraph separator (U+2029)",
+            "\r": "a carriage return that no line feed follows",
+        }
+        for odd, name in names.items():
+            with self.subTest(odd=repr(odd)), tempfile.TemporaryDirectory() as tmp:
+                src = pathlib.Path(tmp)
+                (src / "core").mkdir()
+                (src / "core" / "a.zig").write_bytes(f'const a = 1;\n// a note{odd}here\ntest "x" {{}}\nconst s = "\u00e9{odd}";\n'.encode())
+                (src / "b.zig").write_bytes('// caf\u00e9\r\ntest "y" {}\r\n'.encode())
+                found: list[str] = []
+                names_found = shards.test_names(src, found)
+                self.assertEqual({"core/a": ["x"], "b": ["y"]}, names_found)
+                tail = "which Python takes as a line break and Zig does not, so a reader of src/ that used str.splitlines() or read_text() would misnumber the lines after it; remove it"
+                self.assertEqual([f"src/core/a.zig:2: holds {name}, {tail}", f"src/core/a.zig:4: holds {name}, {tail}"], found)
+
+    def test_a_carriage_return_between_tokens_is_refused_where_zig_reads_white_space(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "a.zig").write_bytes(b'const a = 1;\rtest "x" {}\n')
+            found: list[str] = []
+            shards.test_names(src, found)
+        self.assertEqual(1, len(found), found)
+        self.assertTrue(found[0].startswith("src/a.zig:1: holds a carriage return that no line feed follows, "), found[0])
+
+    def test_a_carriage_return_at_the_end_or_before_a_crlf_is_refused_on_its_line(self) -> None:
+        cases = {
+            b'test "x" {}\r': [1],
+            b'test "x" {}\r\r\ntest "y" {}\n': [1],
+            b'const a = 1;\n\r\r\n': [2],
+            b'test "x" {}\r\n': [],
+        }
+        for data, lines in cases.items():
+            with self.subTest(data=data), tempfile.TemporaryDirectory() as tmp:
+                src = pathlib.Path(tmp)
+                (src / "a.zig").write_bytes(data)
+                found: list[str] = []
+                shards.test_names(src, found)
+                self.assertEqual(lines, [int(place.split(":")[1]) for place in found], found)
+
+    def test_a_file_whose_tests_run_in_another_build_is_checked_for_line_breaks_too(self) -> None:
+        self.assertIn("fuzz_seed", shards.OUTSIDE_FX_TESTS)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "fuzz_seed.zig").write_text('// a\u2028b\ntest "x" {}\n', encoding="utf-8")
+            found: list[str] = []
+            names = shards.test_names(src, found)
+        self.assertEqual({}, names)
+        self.assertEqual(1, len(found), found)
+        self.assertTrue(found[0].startswith("src/fuzz_seed.zig:1: holds a line separator (U+2028), "), found[0])
+
+    def test_many_places_in_one_file_are_named_in_one_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "a.zig").write_bytes(("// a\u2028b\n" * 100_000).encode())
+            found: list[str] = []
+            start = time.perf_counter()
+            shards.test_names(src, found)
+            elapsed = time.perf_counter() - start
+        self.assertEqual(100_000, len(found))
+        self.assertTrue(found[-1].startswith("src/a.zig:100000: holds a line separator (U+2028), "), found[-1])
+        self.assertLess(elapsed, 5.0, f"took {elapsed:.2f} s")
+
+    def test_zig_itself_refuses_the_other_characters_python_takes_as_a_line_break(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = pathlib.Path(tmp) / "a.zig"
+            for odd in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\r"):
+                for text in (f"// a{odd}b\nconst x = 1;\n", f'const s = "a{odd}b";\n', f"const s =\n    \\\\a{odd}b\n;\n"):
+                    with self.subTest(odd=repr(odd), text=text):
+                        source.write_bytes(text.encode())
+                        self.assertNotEqual(0, subprocess.run(["zig", "ast-check", str(source)], capture_output=True).returncode)
+            for odd in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e"):
+                with self.subTest(odd=repr(odd), between_tokens=True):
+                    source.write_bytes(f"const x ={odd}1;\n".encode())
+                    self.assertNotEqual(0, subprocess.run(["zig", "ast-check", str(source)], capture_output=True).returncode)
+
+    def test_check_fails_on_a_byte_python_takes_as_a_line_break(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "a.zig").write_text('// one\u2028line\ntest "x" {}\n', encoding="utf-8")
+            (src / shards.IMPORTS_FILE).write_text(shards.imports_text({"a": 1}), encoding="utf-8")
+            stderr = io.StringIO()
+            with mock.patch.object(shards, "SRC", src), mock.patch.object(shards, "outside_problems", return_value=[]), \
+                    redirect_stderr(stderr):
+                status = shards.run(["unit_test_shards", "check", "1"])
+        self.assertEqual(1, status, stderr.getvalue())
+        self.assertIn("src/a.zig:1: holds a line separator (U+2028), which Python takes as a line break and Zig does not", stderr.getvalue())
 
     def test_a_usage_error_prints_its_arguments_safely(self) -> None:
         stderr = io.StringIO()
@@ -590,7 +785,7 @@ class UnitTestShardTests(unittest.TestCase):
     def test_a_commented_out_build_zig_snippet_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = session_manager_src(pathlib.Path(tmp))
-            for line in SESSION_BUILD_ZIG.splitlines():
+            for line in zig_text.lines(SESSION_BUILD_ZIG):
                 with self.subTest(line=line):
                     build_zig = SESSION_BUILD_ZIG.replace(line, "// " + line)
                     found = shards.outside_problems(
@@ -681,7 +876,7 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertIn("does not wire 'zig build test-session-manager (hooks)' into test_step", found[0])
 
     def test_removing_the_real_hook_test_step_line_fails_for_hook_only_files(self) -> None:
-        build_zig = (REPO_ROOT / "build.zig").read_text(encoding="utf-8")
+        build_zig = zig_text.read(REPO_ROOT / "build.zig")
         hook_step = "    test_step.dependOn(&run_session_manager_hook_tests.step);\n"
         self.assertEqual(1, build_zig.count(hook_step))
         changed = {
@@ -752,10 +947,22 @@ class UnitTestShardTests(unittest.TestCase):
     def test_an_import_path_that_names_no_file_is_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp) / "src"
-            write_zig(src, "core/a.zig", 'const n = @import("b\\x00.zig");\nconst s = @import("\\u{D800}.zig");\nconst b = @import("b.zig");\ntest "a" {}\n')
+            write_zig(src, "core/a.zig", 'const n = @import("b\\x00.zig");\nconst b = @import("b.zig");\ntest "a" {}\n')
             write_zig(src, "core/b.zig", 'test "b" {}\n')
             reachable = shards._reachable_zig_files(src, "core/a.zig")
         self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+
+    def test_a_file_zig_rejects_leads_to_no_file(self) -> None:
+        for text in (
+            'const s = @import("\\u{D800}.zig");\nconst b = @import("b.zig");\ntest "a" {}\n',
+            'const u = @import("\\u{110000}.zig");\nconst b = @import("b.zig");\ntest "a" {}\n',
+            '"\\\nconst b = @import("b.zig");\n',
+        ):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                src = pathlib.Path(tmp) / "src"
+                write_zig(src, "core/a.zig", text)
+                write_zig(src, "core/b.zig", 'test "b" {}\n')
+                self.assertEqual({"core/a.zig"}, shards._reachable_zig_files(src, "core/a.zig"))
 
     def test_a_double_slash_inside_a_string_does_not_hide_an_import(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -773,14 +980,6 @@ class UnitTestShardTests(unittest.TestCase):
             reachable = shards._reachable_zig_files(src, "core/a.zig")
         self.assertEqual({"core/a.zig"}, reachable)
 
-    def test_an_import_with_an_escape_out_of_unicode_range_is_skipped(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            src = pathlib.Path(tmp) / "src"
-            write_zig(src, "core/a.zig", 'const u = @import("\\u{110000}.zig");\nconst n = @import("\\u{110000}");\nconst b = @import("b.zig");\ntest "a" {}\n')
-            write_zig(src, "core/b.zig", 'test "b" {}\n')
-            reachable = shards._reachable_zig_files(src, "core/a.zig")
-        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
-
     def test_following_imports_is_linear_on_unclosed_quotes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp) / "src"
@@ -790,7 +989,7 @@ class UnitTestShardTests(unittest.TestCase):
             reachable = shards._reachable_zig_files(src, "core/a.zig")
             elapsed = time.perf_counter() - start
         self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
-        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+        self.assertEqual({"core/a.zig"}, reachable)
 
     def test_comment_stripping_is_linear_on_unclosed_quotes(self) -> None:
         cases = {
@@ -804,6 +1003,42 @@ class UnitTestShardTests(unittest.TestCase):
                     shards._without_comments(text, pattern)
                     elapsed = time.perf_counter() - start
                     self.assertLess(elapsed, 2.0, f"{name} on {label} took {elapsed:.2f} s")
+
+    def test_cli_rejects_oversized_and_long_arguments_without_traceback(self) -> None:
+        cases = [
+            (["check", "9" * 5000], {}),
+            (["check", "9" * 5000], {"PYTHONINTMAXSTRDIGITS": "0"}),
+            (["filters", "0", "9" * 5000], {}),
+            (["filters", "-" + "9" * 5000, "3"], {}),
+            (["check", "10000"], {}),
+            (["check", "9" * 4300 + "a"], {}),
+        ]
+        for args, extra_env in cases:
+            with self.subTest(args=(args[0], len(args[-1]), extra_env)):
+                env = dict(os.environ, **extra_env)
+                cli = subprocess.run(
+                    [sys.executable, "-m", "scripts.unit_test_shards", *args],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=5,
+                    check=False,
+                )
+                self.assertEqual(2, cli.returncode, cli.stdout + cli.stderr)
+                self.assertNotIn("Traceback", cli.stderr)
+                self.assertIn("error:", cli.stderr)
+                self.assertLess(len(cli.stderr), 2048)
+
+    def test_problems_fails_fast_when_shard_count_far_exceeds_groups(self) -> None:
+        names = {f"core/g{i}/mod": [f"case {j}" for j in range(120)] for i in range(150)}
+        files = {ns: len(tests) for ns, tests in names.items()}
+        start = time.perf_counter()
+        found = shards.problems(files, 9999, names)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 5.0, f"problems(count=9999) took {elapsed:.2f} s")
+        self.assertEqual(9999 - 150, len(found))
+        self.assertEqual("shard 150 has no tests", found[0])
 
 
 if __name__ == "__main__":

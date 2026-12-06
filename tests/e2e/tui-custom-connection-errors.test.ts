@@ -126,7 +126,7 @@ describe("TUI custom connection errors", () => {
 
   test.skipIf(!tmuxAvailable()).each([
     ["changed its protocol", (f: ReturnType<typeof fixture>) => { f.settings.providers.local.protocol = "anthropic-messages"; },
-      "fx: This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session."],
+      "fx: This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session."],
     ["was removed", (f: ReturnType<typeof fixture>) => {
       delete (f.settings.providers as Record<string, unknown>).local;
       (f.settings as Record<string, unknown>).provider = "remote";
@@ -162,7 +162,7 @@ describe("TUI custom connection errors", () => {
       await tui.waitForComposer(15000);
       await tui.sendText("/resume");
       await tui.sendKeys("Enter");
-      await tui.waitForText("This session's custom connection changed in ~/.fx/settings.json after the session was saved", 15000);
+      await tui.waitForText("This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved", 15000);
       expect(f.requests).toHaveLength(1);
     } finally {
       await tui?.kill();
@@ -180,9 +180,9 @@ describe("TUI custom connection errors", () => {
       await tui.waitForComposer(15000);
       await tui.sendText("hello");
       await tui.sendKeys("Enter");
-      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt \d+/, 20000);
+      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/, 20000);
       await tui.resizeWindow(60, 30);
-      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · next try in \d+s · attempt \d+/, 20000);
+      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/, 20000);
       expect(f.requests.length).toBeGreaterThan(0);
     } finally {
       await tui?.kill();
@@ -203,7 +203,7 @@ describe("TUI custom connection errors", () => {
       f.save();
       await tui.sendText("second turn");
       await tui.sendKeys("Enter");
-      const screen = await tui.waitForText("This session's custom connection changed in ~/.fx/settings.json after the session was saved", 15000);
+      const screen = await tui.waitForText("This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved", 15000);
       expect(screen).not.toContain("press enter to retry");
       expect(f.requests).toHaveLength(1);
     } finally {

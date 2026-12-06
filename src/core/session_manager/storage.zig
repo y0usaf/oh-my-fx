@@ -6,7 +6,7 @@ const Io = std.Io;
 pub const hooks = build_options.hooks;
 pub const Fault = if (hooks) @import("storage_fault.zig").Fault else void;
 
-pub const folder_mode: std.posix.mode_t = 0o700;
+const folder_mode: std.posix.mode_t = 0o700;
 pub const file_mode: std.posix.mode_t = 0o600;
 pub const blob_mode: std.posix.mode_t = 0o400;
 
@@ -40,7 +40,7 @@ pub const Access = enum { read_only, read_write };
 
 pub const Kind = enum { file, directory, other };
 
-pub const Stat = struct {
+const Stat = struct {
     size: u64,
     kind: Kind,
     mode: std.posix.mode_t,
@@ -368,7 +368,7 @@ pub const Storage = struct {
 
 const lock_pid_max_bytes: usize = 32;
 
-pub fn parseLockPid(bytes: []const u8) ?i64 {
+fn parseLockPid(bytes: []const u8) ?i64 {
     const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
     if (trimmed.len == 0) return null;
     for (trimmed) |byte| if (!std.ascii.isDigit(byte)) return null;
@@ -377,7 +377,7 @@ pub fn parseLockPid(bytes: []const u8) ?i64 {
     return pid;
 }
 
-pub const Listing = struct {
+const Listing = struct {
     io: Io,
     iterator: Io.Dir.Iterator,
 
@@ -776,12 +776,14 @@ test "lock pid parsing never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzLockPid, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_lock_pid.*) });
 }
 
-test "every saved input of the session_lock_pid fuzz target starts with the length of the bytes it holds" {
-    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_lock_pid);
+test "every saved input of the session_lock_pid fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_lock_pid, lock_pid_buffer_bytes);
 }
 
+const lock_pid_buffer_bytes = 64;
+
 fn fuzzLockPid(_: void, smith: *testing.Smith) anyerror!void {
-    var buffer: [64]u8 = undefined;
+    var buffer: [lock_pid_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     if (parseLockPid(buffer[0..len])) |pid| {
         try testing.expect(pid > 0);

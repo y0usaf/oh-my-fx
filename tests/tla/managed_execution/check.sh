@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -16,5 +16,4 @@ QuietWait quiet-wait-mutation-never-cross CrossingReported
 QuietWait quiet-wait-mutation-steer-never-cross CrossingReported
 QuietWait quiet-wait-mutation-no-rearm CrossingReported
 QuietWait quiet-wait-mutation-ceiling-late WaitBounded
-QuietWait quiet-wait-mutation-hold-ignored HeldWaitStaysOpen
 VERDICTS

@@ -478,6 +478,7 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         .{ "NoSpaceLeft", "the disk is full" },
         .{ "FileTooBig", "a file-size limit was reached" },
         .{ "InputOutput", "a disk read or write failed" },
+        .{ "SessionPersistenceUncertain", "compaction could not confirm saved context; reopen the session before retrying" },
         .{ "OutputWriteFailed", "couldn't write the output" },
         .{ "CompactionBlockedByHook", "a PreCompact hook stopped the summary this session needs" },
     };
@@ -780,8 +781,8 @@ test "recovery reports write the shape fx ask and ACP share" {
 
     const cases = [_]struct { status: RouteRecoveryStatus, json: []const u8 }{
         .{
-            .status = .{ .kind = .waiting, .text = testRecoveryText("Gateway error · next try in 2s · attempt 1 · 0s"), .attempt = 1 },
-            .json = "{\"state\":\"waiting\",\"attempt\":1,\"message\":\"Gateway error · next try in 2s · attempt 1 · 0s\"}",
+            .status = .{ .kind = .waiting, .text = testRecoveryText("Gateway error · retrying in 2s (try 2) · 0s"), .attempt = 1 },
+            .json = "{\"state\":\"waiting\",\"attempt\":1,\"message\":\"Gateway error · retrying in 2s (try 2) · 0s\"}",
         },
         .{
             .status = .{ .kind = .need_user, .need = .content_filter, .text = testRecoveryText("Blocked by the content filter · press Esc and rephrase"), .attempt = 2 },
@@ -815,6 +816,7 @@ test "model failure diagnostics read as plain words" {
         .{ .raw = "ReadFailed", .plain = "connection dropped" },
         .{ .raw = "TlsInitializationFailed", .plain = "couldn't make a secure connection" },
         .{ .raw = "NoSpaceLeft", .plain = "the disk is full" },
+        .{ .raw = "SessionPersistenceUncertain", .plain = "compaction could not confirm saved context; reopen the session before retrying" },
         .{ .raw = "WriteFailed", .plain = "connection dropped" },
         .{ .raw = "OutputWriteFailed", .plain = "couldn't write the output" },
         .{ .raw = "InvalidGatewaySseEvent", .plain = "unreadable reply" },
@@ -1479,8 +1481,10 @@ pub const ModelCallRecord = struct {
     failure: ?[]const u8 = null,
     retry_after_s: ?u32 = null,
     next_try: ?u32 = null,
+    retry_cause: ?[]const u8 = null,
     recovered_on_try: ?u32 = null,
     resent_as_try: ?u32 = null,
+    resent_cause: ?[]const u8 = null,
     showed_text: bool = false,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
@@ -1493,6 +1497,17 @@ pub const model_call_text_max_bytes = 256;
 
 pub fn validModelCallText(text: []const u8) bool {
     return validCallRecordText(text, model_call_text_max_bytes);
+}
+
+pub fn withShowableRetryCauses(record: ModelCallRecord) ModelCallRecord {
+    var kept = record;
+    if (kept.retry_cause) |text| if (!validModelCallText(text)) {
+        kept.retry_cause = null;
+    };
+    if (kept.resent_cause) |text| if (!validModelCallText(text)) {
+        kept.resent_cause = null;
+    };
+    return kept;
 }
 
 pub fn validModelCallModel(text: []const u8) bool {
@@ -1535,6 +1550,10 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     copy.finish = try dupeOptionalText(alloc, record.finish);
     errdefer if (copy.finish) |text| alloc.free(text);
     copy.failure = try dupeOptionalText(alloc, record.failure);
+    errdefer if (copy.failure) |text| alloc.free(text);
+    copy.retry_cause = try dupeOptionalText(alloc, record.retry_cause);
+    errdefer if (copy.retry_cause) |text| alloc.free(text);
+    copy.resent_cause = try dupeOptionalText(alloc, record.resent_cause);
     return copy;
 }
 
@@ -1545,7 +1564,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| alloc.free(value);
     }
 }
@@ -1931,7 +1950,7 @@ pub const ChatMessage = struct {
 pub const user_question_tool_name = "ask_user_question";
 
 pub fn answeredQuestions(arena: std.mem.Allocator, output: []const u8) std.mem.Allocator.Error!?[]const QuestionAnswer {
-    return json_decode.parseFromSliceLeaky([]const QuestionAnswer, arena, output, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    return json_decode.text_only.parseFromSliceLeaky([]const QuestionAnswer, arena, output, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -1973,6 +1992,37 @@ test "only a question's listed answers are the user's answer" {
     }) |note| try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .success, note));
 }
 
+fn fuzzAnsweredQuestions(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [2048]u8 = undefined;
+    const output = buffer[0..@intCast(smith.slice(&buffer))];
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const pairs = try answeredQuestions(arena_state.allocator(), output);
+    try std.testing.expectEqual(pairs != null, try isUserAnswer(std.testing.allocator, user_question_tool_name, .success, output));
+    for (pairs orelse &.{}) |pair| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(pair.question));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(pair.answer));
+    }
+}
+
+test "a question's saved result lists answers that are text, or none, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzAnsweredQuestions, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]",
+            "[{\"answer\":\"Run tests\"}]",
+            "[]",
+            "(user cancelled the question)",
+            "[{\"question\":\"Ship?\",\"answer\":[121,101,115]}]",
+            "[{\"answer\":[255]}]",
+            "[{\"answer\":\"\\ud800\"}]",
+        }) ++ @import("fuzz_corpus").question_answers_saved.*),
+    });
+}
+
+test "every saved input of the question_answers_saved fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").question_answers_saved);
+}
+
 test "a question's result gives each question with its answer, in order" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1987,6 +2037,15 @@ test "a question's result gives each question with its answer, in order" {
     try std.testing.expectEqualStrings("", unasked[0].question);
     try std.testing.expect(try answeredQuestions(arena, "(user cancelled the question)") == null);
     try std.testing.expect(try answeredQuestions(arena, "[{\"question\":5,\"answer\":\"Run tests\"}]") == null);
+    for ([_][]const u8{
+        "[{\"question\":\"Ship?\",\"answer\":[121,101,115]}]",
+        "[{\"answer\":[255]}]",
+        "[{\"question\":[83,104,105,112,63],\"answer\":\"yes\"}]",
+    }) |text| {
+        try std.testing.expect(try answeredQuestions(arena, text) == null);
+        try std.testing.expect(try questionAnswers(arena, text) == null);
+        try std.testing.expect(!try isUserAnswer(std.testing.allocator, "ask_user_question", .success, text));
+    }
     try std.testing.expectEqual(@as(usize, 0), (try answeredQuestions(arena, "[]")).?.len);
     var full: std.Io.Writer.Allocating = .init(arena);
     try full.writer.writeByte('[');
@@ -2331,14 +2390,16 @@ fn fuzzDisplayGatewayTeam(_: void, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "fuzzed team slugs and ids show only a valid team name" {
-    try std.testing.fuzz({}, fuzzDisplayGatewayTeam, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "vercel-labs",
-            "",
-            "\x1b]2;title\x07\x1b[2J",
-            "\xe2\x80\xaeslug",
-        }) ++ @import("fuzz_corpus").gateway_team_display.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "team_123" }}, &.{.{ .bytes = "\x1b[2Jteam" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "vercel-labs",
+        "",
+        "\x1b]2;title\x07\x1b[2J",
+        "\xe2\x80\xaeslug",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzDisplayGatewayTeam, &seeds);
+    try std.testing.fuzz({}, fuzzDisplayGatewayTeam, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gateway_team_display.*) });
 }
 
 test "every saved input of the gateway_team_display fuzz target starts with the length of the bytes it holds" {
@@ -2784,7 +2845,26 @@ pub const RecoveryRecordWrite = union(enum) {
 
 pub const SavedRecoveryRecord = struct {
     record: [32]u8,
-    own_resend_try: ?u16 = null,
+    own_resend: ?OwnResend = null,
+};
+
+pub const OwnResend = struct {
+    try_number: u16,
+    cause: recovery.Text = .{},
+
+    pub fn of(state: *const recovery.State) ?OwnResend {
+        var resend: OwnResend = .{ .try_number = recovery.nextAutomaticTry(state) orelse return null };
+        const words = recovery.automaticRetryCause(state) orelse return resend;
+        const len = @min(words.len, recovery.Text.capacity);
+        @memcpy(resend.cause.bytes[0..len], words[0..len]);
+        resend.cause.len = @intCast(len);
+        return resend;
+    }
+
+    pub fn recordCause(self: *const OwnResend) ?[]const u8 {
+        const words = self.cause.slice();
+        return if (validModelCallText(words)) words else null;
+    }
 };
 
 pub const InterruptedTerminalReason = enum {

@@ -13,11 +13,12 @@ import {
   watch,
   writeFileSync,
 } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -87,22 +88,22 @@ afterEach(async () => {
 });
 
 function createRoot() {
-  const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-presentation-"));
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-e2e-ask-presentation-")));
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
   mkdirSync(workspace);
-  roots.push(root);
   return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
 }
 
 function createShortRoot() {
   const root = realpathSync(mkdtempSync("/tmp/fx-ask-terminal-"));
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
   mkdirSync(workspace);
-  roots.push(root);
   return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
 }
 
@@ -290,6 +291,36 @@ describe("fx ask presentation", () => {
     const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
     expect(warnings).toEqual([
       "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+    ]);
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  test("an ignored proxy variable warns on stderr as a warning and the ask still answers", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: {
+          ...envWithBaseUrl(root.home, gateway, undefined),
+          HTTPS_PROXY: "socks5://127.0.0.1:1080",
+          https_proxy: undefined,
+          HTTP_PROXY: undefined,
+          http_proxy: undefined,
+          ALL_PROXY: undefined,
+          all_proxy: undefined,
+        },
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("names a socks5 proxy"));
+    expect(warnings).toEqual([
+      "fx ask: warning: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.",
     ]);
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
@@ -576,6 +607,32 @@ describe("fx ask presentation", () => {
         }))
         : [],
     ).toEqual([]);
+  }, TIMEOUT);
+
+  test("a shell tty run under FX_HOME whose parent is a symlink runs and answers", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("shell-tty-linked-home", "shell", {
+        request: { action: "run", command: "printf 'TTY_%s_HOME' LINKED", tty: true, yield_time_ms: 30_000 },
+      }),
+      fakeGatewayFinalText("TTY_LINKED_HOME_DONE"),
+    ]);
+    gateways.push(gateway);
+    mkdirSync(join(root.root, "real"));
+    symlinkSync(join(root.root, "real"), join(root.root, "link"));
+    const result = await runFx(["ask", "--json", "--yolo", "Run a tty command under a linked FX_HOME."], {
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root.home, gateway), FX_HOME: join(root.root, "link", "home") },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code).toBe(0);
+    const output = JSON.parse(result.stdout) as {
+      output: string;
+      tool_calls: Array<{ name: string; status: string }>;
+    };
+    expect(output.output).toBe("TTY_LINKED_HOME_DONE");
+    expect(output.tool_calls.map(({ name, status }) => ({ name, status }))).toEqual([{ name: "shell", status: "success" }]);
+    expect(gateway.requests.some((request) => request.body.includes("TTY_LINKED_HOME"))).toBe(true);
   }, TIMEOUT);
 
   test("a shell run returns a 35-second command as completed when it waits 45 seconds", async () => {
@@ -1067,7 +1124,7 @@ describe("fx ask presentation", () => {
       const prompt = "Stream the formatted reply.";
       const calibration = "Calibration **bold** line.\n\n";
       const openRun = "Streaming **bold";
-      const closedRun = " words** and";
+      const closedRun = " words** and then more";
       const streamedRest = " `code` here.\n\n| a | b |";
       const ending = "\n|---|---|\n| 1 | 2 |\n\nDone.\n";
       const fullReply = `${calibration}${openRun}${closedRun}${streamedRest}${ending}`;
@@ -1290,6 +1347,52 @@ describe("fx ask presentation", () => {
     },
     TIMEOUT,
   );
+
+  for (const scenario of [
+    {
+      name: "a theme fx ask cannot load is named in a notice, and the reply shows in fx's own colors",
+      theme: "nope",
+      notice: "theme: FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
+    },
+    { name: "theme off draws fx ask in the terminal's own colors", theme: "off", notice: "" },
+  ]) {
+    test.skipIf(!tmuxAvailable())(
+      scenario.name,
+      async () => {
+        const root = createRoot();
+        const gateway = startFakeGateway([fakeGatewayFinalText(MARKDOWN)]);
+        gateways.push(gateway);
+        const stderrPath = join(root.root, "stderr.log");
+        writeFileSync(stderrPath, "");
+
+        const session = await TmuxSession.create({
+          isolated: true,
+          cmd: terminalCommand(["ask", "--no-save", "Render the theme fixture."]),
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root.home, gateway), FX_THEME: scenario.theme, NO_COLOR: undefined },
+          width: 120,
+          height: 40,
+          remainOnExit: true,
+          stderrPath,
+        });
+        sessions.push(session);
+
+        await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+        const escaped = await session.captureFullScrollbackEscapes();
+        expect(escaped).toContain("answer");
+        const flat = escaped.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, "");
+        if (scenario.theme === "off") {
+          expect(escaped).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+          expect(flat).not.toContain("theme:");
+        } else {
+          expect(escaped).toMatch(/\x1b\[38;5;(252|238)mconst\x1b\[39m/);
+          expect(flat.split(scenario.notice.replace(/\s+/g, "")).length - 1).toBe(1);
+        }
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      },
+      TIMEOUT,
+    );
+  }
 
   test.skipIf(!tmuxAvailable())(
     "TTY tables wider than the pane wrap cells inside the grid",
@@ -1856,7 +1959,7 @@ describe("fx ask presentation", () => {
       expect(scrollback).not.toContain("Run /help for commands");
       expect(scrollback).not.toContain("Secret prompt text that must not echo.");
       expect(escaped).toMatch(
-        /\x1b\[1m\x1b\[38;5;255m𝒇x\x1b\[0m \x1b\[38;5;255mv[^\x1b]+\x1b\[38;5;245m · anthropic\/claude-sonnet-5\.5 · high · fast · fx ask --help/,
+        /\x1b\[1m𝒇x\x1b\[0m \x1b\[38;5;255mv[^\x1b]+\x1b\[38;5;245m · anthropic\/claude-sonnet-5\.5 · high · fast · fx ask --help/,
       );
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
@@ -2397,6 +2500,61 @@ describe("fx ask presentation", () => {
       expect(scrollback).toContain("Reading approval-fixture.txt");
       expect(scrollback).toContain("Approval flow complete.");
       expect(existsSync(marker)).toBe(true);
+    },
+    MCP_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a theme's text color is reset at exit after an approval prompt, with no frame after the prompt",
+    async () => {
+      const root = createAskPermissionRoot();
+      const themesDir = join(root.home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      writeFileSync(join(themesDir, "fgtest.json"), JSON.stringify({ type: "dark", colors: { foreground: "#c80df5" } }));
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission_mode: "ask", sandbox: "none", theme: "fgtest" }),
+      );
+      const gateway = startFakeGateway([
+        fakeShellRun("deny_shell", "echo hi"),
+        new Response(JSON.stringify({ error: { message: "stop after the prompt" } }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      ]);
+      gateways.push(gateway);
+
+      const rawPath = join(root.root, "pane-output.raw");
+      const ready = join(root.root, "capture-ready");
+      const fx = [FX_BIN, "ask", "--no-save", "Run echo hi."].map(shellQuote).join(" ");
+      const script = `while [ ! -e ${shellQuote(ready)} ]; do sleep 0.05; done; ${fx}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: `/bin/sh -c ${shellQuote(script)}`,
+        cwd: root.workspace,
+        env: { ...permissionAskEnv(root.home, gateway), COLORTERM: "truecolor", COLORFGBG: "15;0" },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      session.startPaneOutputCapture(rawPath);
+      writeFileSync(ready, "");
+
+      await session.waitForText("Approve? [y/N]", MCP_TIMEOUT);
+      await session.sendText("n");
+      await session.waitForText("__FX_EXIT_", MCP_TIMEOUT);
+      const raw = () => (existsSync(rawPath) ? readFileSync(rawPath, "latin1") : "");
+      expect(await waitForCondition(() => raw().includes("__FX_EXIT_"), 5_000)).toBe(true);
+
+      const output = raw();
+      const setColor = output.indexOf("\x1b]10;#c80df5\x1b\\");
+      const prompt = output.indexOf("Approve?");
+      const resetColor = output.lastIndexOf("\x1b]110\x1b\\");
+      expect(setColor).toBeGreaterThanOrEqual(0);
+      expect(prompt).toBeGreaterThan(setColor);
+      expect(resetColor).toBeGreaterThan(prompt);
+      expect(resetColor).toBeGreaterThan(output.lastIndexOf("\x1b]10;"));
     },
     MCP_TIMEOUT,
   );

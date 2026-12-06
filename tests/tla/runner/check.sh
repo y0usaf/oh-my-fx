@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -32,6 +32,10 @@ RunnerSetup runner-setup-witness-reuse NoConsentReuse
 RunnerSetup runner-setup-witness-new-turn NoQuestionAfterEarlierDecline
 RunnerSetup runner-setup-witness-hangup NoHangUpOutcome
 RunnerSetup runner-setup-mutation-hangup-prompts-again NoPromptAfterHangUp
+RunnerSetup runner-setup-mutation-unbounded-get-retry SetupGetCapped
+RunnerSetup runner-setup-mutation-resend-rejected NoResendAfterSignInFailure
+RunnerSetup runner-setup-mutation-resend-create NoSetupPostResent
+RunnerSetup runner-setup-witness-get-resend NoRunAfterGetResend
 RemoteRun remote-run -
 RemoteRun remote-run-mutation-resend-unknown NoDoubleSend
 RemoteRun remote-run-mutation-unknown-as-125 ExitTruth

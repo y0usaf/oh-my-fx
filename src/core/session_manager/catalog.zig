@@ -14,7 +14,7 @@ const index_lock_retry_ms: u64 = 5;
 
 const sweep_after_ms: i64 = 60 * 60 * 1000;
 
-pub const host_count = @typeInfo(schema.Host).@"enum".field_names.len;
+const host_count = @typeInfo(schema.Host).@"enum".field_names.len;
 
 pub const Summary = struct {
     id: []const u8,
@@ -31,13 +31,13 @@ pub const Summary = struct {
     log: session_mod.LogStamp = .{},
 };
 
-pub const Record = union(enum) {
+const Record = union(enum) {
     put: Summary,
     opened: struct { id: []const u8, host: schema.Host, ts_ms: u64 },
     del: struct { id: []const u8, ts_ms: u64 },
 };
 
-pub fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record) log_mod.FrameError!void {
+fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record) log_mod.FrameError!void {
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(gpa);
     switch (record) {
@@ -64,7 +64,7 @@ pub fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Rec
                 try payload.print(gpa, "{d}", .{ts});
             }
             try payload.append(gpa, ']');
-            try payload.print(gpa, ",\"log\":{d},\"log_mtime\":{d}", .{ p.log.len, p.log.mtime_ms });
+            try payload.print(gpa, ",\"log\":{d},\"log_mtime\":{d},\"updated_key\":\"{s}\"", .{ p.log.len, p.log.mtime_ms, updated_key });
         },
         .opened => |o| {
             try payload.appendSlice(gpa, "{\"op\":\"opened\",\"id\":");
@@ -79,6 +79,8 @@ pub fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Rec
     }
     try log_mod.appendFramed(gpa, out, payload.items);
 }
+
+const updated_key = "message";
 
 pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!?Record {
     const payload = log_mod.checkFrame(line) catch return null;
@@ -103,7 +105,11 @@ pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemor
         const log_len: ?u64 = f.opt(u64, "log") catch |err| return unreadable(err);
         const log_mtime: ?u64 = f.opt(u64, "log_mtime") catch |err| return unreadable(err);
         if ((log_len == null) != (log_mtime == null)) return null;
-        if (log_len) |len| summary.log = .{ .len = len, .mtime_ms = log_mtime.? };
+        const key = f.opt([]const u8, "updated_key") catch |err| return unreadable(err);
+        const current_key = if (key) |name| std.mem.eql(u8, name, updated_key) else false;
+        if (log_len) |len| {
+            if (current_key) summary.log = .{ .len = len, .mtime_ms = log_mtime.? };
+        }
         const opened = f.raw("opened") orelse return null;
         summary.opened_ms = plainTimes(opened) orelse blk: {
             const times = f.req([]const u64, "opened") catch |err| return unreadable(err);
@@ -145,27 +151,27 @@ fn plainTimes(raw: []const u8) ?[host_count]u64 {
     return if (it.next() == null) times else null;
 }
 
-pub const Entry = struct {
+const Entry = struct {
     summary: Summary,
     deleted: bool,
 };
 
-pub const Index = struct {
+const Index = struct {
     arena: std.heap.ArenaAllocator,
     entries: std.array_hash_map.String(Entry) = .empty,
     damaged_lines: u64 = 0,
     lines: u64 = 0,
 
-    pub fn deinit(index: *Index) void {
+    fn deinit(index: *Index) void {
         index.arena.deinit();
     }
 
-    pub fn liveBytes(index: *const Index, folded_bytes: usize) usize {
+    fn liveBytes(index: *const Index, folded_bytes: usize) usize {
         if (index.lines == 0) return 0;
         return @intCast(@as(u128, folded_bytes) * @min(index.entries.count(), index.lines) / index.lines);
     }
 
-    pub fn fold(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Index {
+    fn fold(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Index {
         var index: Index = .{ .arena = .init(gpa) };
         errdefer index.deinit();
         const arena = index.arena.allocator();
@@ -181,7 +187,7 @@ pub const Index = struct {
         return index;
     }
 
-    pub fn apply(index: *Index, record: Record) error{OutOfMemory}!void {
+    fn apply(index: *Index, record: Record) error{OutOfMemory}!void {
         const arena = index.arena.allocator();
         switch (record) {
             .put => |summary| {
@@ -209,13 +215,13 @@ pub const Index = struct {
         }
     }
 
-    pub fn isDeleted(index: *const Index, id: []const u8) bool {
+    fn isDeleted(index: *const Index, id: []const u8) bool {
         const entry = index.entries.get(id) orelse return false;
         return entry.deleted;
     }
 };
 
-pub const Error = error{ Busy, OutOfMemory } || storage.IoFault;
+const Error = error{ Busy, OutOfMemory } || storage.IoFault;
 
 pub const Filter = union(enum) { all, workspace: []const u8 };
 
@@ -224,7 +230,7 @@ pub const Cursor = struct {
     id_buffer: [255]u8 = undefined,
     id_len: usize = 0,
 
-    pub fn id(c: *const Cursor) []const u8 {
+    fn id(c: *const Cursor) []const u8 {
         return c.id_buffer[0..c.id_len];
     }
 };
@@ -685,7 +691,7 @@ fn copySummary(arena: std.mem.Allocator, s: Summary) error{OutOfMemory}!Summary 
     return copy;
 }
 
-pub fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary) error{OutOfMemory}!Summary {
+fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary) error{OutOfMemory}!Summary {
     const identity = &summary.identity;
     const state = &summary.state;
     const workspace = if (state.workspace) |raw|
@@ -733,6 +739,29 @@ test "records round trip" {
     try testing.expectEqual(schema.Host.acp, opened.host);
     const del = (try decodeRecord(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ lines.next().?, "\n" }))).?.del;
     try testing.expectEqual(@as(u64, 11), del.ts_ms);
+}
+
+test "a put names the rule of its time, and one that names no rule or another is re-read (D110)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var summary = sample("abc", 7);
+    summary.log = .{ .len = 40, .mtime_ms = 9 };
+    var out: std.ArrayList(u8) = .empty;
+    try encodeRecord(a, &out, .{ .put = summary });
+    try testing.expect(std.mem.find(u8, out.items, "\"updated_key\":\"message\"") != null);
+    const written = (try decodeRecord(a, out.items)).?.put;
+    try testing.expectEqual(@as(u64, 40), written.log.len);
+    try testing.expectEqual(@as(u64, 9), written.log.mtime_ms);
+
+    const prefix = "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":7,\"turns\":2,\"opened\":[0,0,0,0,0],\"log\":40,\"log_mtime\":9";
+    for ([_][]const u8{ "", ",\"updated_key\":\"activity\"" }) |rule| {
+        var older: std.ArrayList(u8) = .empty;
+        try log_mod.appendFramed(a, &older, try std.mem.concat(a, u8, &.{ prefix, rule }));
+        const put = (try decodeRecord(a, older.items)).?.put;
+        try testing.expectEqual(@as(u64, 7), put.updated_ms);
+        try testing.expect(!put.log.same(.{ .len = 40, .mtime_ms = 9 }));
+    }
 }
 
 test "the fold keeps the newest put, merges open times, and a tombstone is final" {
@@ -843,8 +872,10 @@ test "the live size is the share of folded lines still the newest of their id" {
     try testing.expectEqual(@as(usize, 0), empty.liveBytes(0));
 }
 
+const index_record_buffer_bytes = 512;
+
 fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [index_record_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -911,7 +942,7 @@ test "an index line with a malformed stamp is dropped, not read as unstamped (D1
     }
     var good: std.ArrayList(u8) = .empty;
     defer good.deinit(a);
-    try log_mod.appendFramed(a, &good, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0],\"log\":7,\"log_mtime\":9");
+    try log_mod.appendFramed(a, &good, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0],\"log\":7,\"log_mtime\":9,\"updated_key\":\"message\"");
     const parsed = (try decodeRecord(a, good.items)).?;
     try testing.expectEqual(@as(u64, 7), parsed.put.log.len);
     try testing.expectEqual(@as(u64, 9), parsed.put.log.mtime_ms);
@@ -921,8 +952,8 @@ test "an index record decodes or is refused on fuzzed bytes" {
     try testing.fuzz({}, fuzzRecord, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_index_record.*) });
 }
 
-test "every saved input of the index_record fuzz target starts with the length of the bytes it holds" {
-    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_index_record);
+test "every saved input of the index_record fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_index_record, index_record_buffer_bytes);
 }
 
 const catalog_model_tests = struct {

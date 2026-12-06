@@ -14,6 +14,7 @@ const wire = mcp.wire;
 
 pub const Tokens = pending_revocation.Tokens;
 pub const RetryOutcome = pending_revocation.RetryOutcome;
+pub const Lease = pending_revocation.Lease;
 
 const authorization_scratch_bytes: usize = 160 * 1024;
 
@@ -50,7 +51,7 @@ fn placeOf(store: credentials.Store) pending_revocation.Place {
     return pending_revocation.mcpPlace(store.home, store.backend == .keychain);
 }
 
-pub fn keep(alloc: Allocator, store: credentials.Store, tokens: Tokens) bool {
+pub fn keep(alloc: Allocator, store: credentials.Store, tokens: Tokens) ?Lease {
     return pending_revocation.keepIn(alloc, placeOf(store), tokens);
 }
 
@@ -58,10 +59,37 @@ pub fn forget(alloc: Allocator, store: credentials.Store, token: []const u8) voi
     pending_revocation.forgetIn(alloc, placeOf(store), token);
 }
 
+pub const SentEnd = enum {
+    confirmed,
+    refused,
+    unanswered,
+};
+
+pub const FailedLease = enum {
+    release,
+    hold,
+};
+
+pub fn endSent(alloc: Allocator, store: credentials.Store, token: []const u8, lease: Lease, end: SentEnd, failed_lease: FailedLease) void {
+    switch (end) {
+        .confirmed => forget(alloc, store, token),
+        .refused => switch (failed_lease) {
+            .release => pending_revocation.releaseIn(alloc, placeOf(store), token, lease),
+            .hold => {},
+        },
+        .unanswered => {},
+    }
+}
+
 pub fn retry(alloc: Allocator, home: []const u8, transport: oauth_transport.Provider, before: ?auth_oauth.BeforeRevocation) RetryOutcome {
     if (!pending_revocation.mcpMayHaveKept(home)) return .{};
     const store = credentials.Store.detect(alloc, home);
     return pending_revocation.retryIn(alloc, placeOf(store), .{ .context = &transport, .run = revokeKept }, before);
+}
+
+pub fn restoreDropped(alloc: Allocator, home: []const u8, count: u32) void {
+    const store = credentials.Store.detect(alloc, home);
+    pending_revocation.restoreDroppedIn(alloc, placeOf(store), count);
 }
 
 fn revokeKept(context: *const anyopaque, alloc: Allocator, tokens: Tokens) anyerror!void {
@@ -249,4 +277,74 @@ test "a refused revocation is retried later, and an unusable record is never sen
     try testing.expectError(error.KeptSignOutUnusable, revoke(testing.allocator, unused.provider(), no_method));
     try testing.expect(unused.url == null);
     try testing.expect(!pending_revocation.retryable(error.KeptSignOutUnusable));
+}
+
+const logout_tokens: Tokens = .{
+    .refresh_token = "logout-rt",
+    .token_type_hint = "refresh_token",
+    .revocation_endpoint = "https://auth.example.com/revoke",
+    .client_id = "cid",
+    .client_auth = "none",
+    .server_url = "https://mcp.example.com/mcp",
+};
+
+fn retryStore(store: credentials.Store, transport: oauth_transport.Provider) RetryOutcome {
+    return pending_revocation.retryIn(testing.allocator, placeOf(store), .{ .context = &transport, .run = revokeKept }, null);
+}
+
+fn endLogoutIn(tmp: *testing.TmpDir, home: *[]u8, end: SentEnd, failed_lease: FailedLease) !credentials.Store {
+    const io_mod = @import("../shared/io.zig");
+    home.* = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, "");
+    const store: credentials.Store = .{ .home = home.*, .backend = .file };
+    const lease = keep(testing.allocator, store, logout_tokens) orelse return error.TestNotKept;
+    endSent(testing.allocator, store, logout_tokens.refresh_token, lease, end, failed_lease);
+    return store;
+}
+
+test "a refused revocation of a shell's logout gives its lease back, so the next retry in any fx sends it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home: []u8 = &.{};
+    defer testing.allocator.free(home);
+    const store = try endLogoutIn(&tmp, &home, .refused, .release);
+    try pending_revocation.expectKept(placeOf(store), &.{logout_tokens.refresh_token});
+
+    var server: FakeTransport = .{};
+    defer server.deinit();
+    const outcome = retryStore(store, server.provider());
+    try testing.expectEqual(@as(usize, 1), outcome.revoked);
+    try testing.expectEqualStrings("https://auth.example.com/revoke", server.url.?);
+    try pending_revocation.expectKept(placeOf(store), &.{});
+}
+
+test "fx mcp logout holds a refused revocation's lease, so its own retry right after leaves it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home: []u8 = &.{};
+    defer testing.allocator.free(home);
+    const store = try endLogoutIn(&tmp, &home, .refused, .hold);
+
+    var server: FakeTransport = .{};
+    defer server.deinit();
+    const outcome = retryStore(store, server.provider());
+    try testing.expectEqual(@as(usize, 0), outcome.revoked);
+    try testing.expect(server.url == null);
+    try pending_revocation.expectKept(placeOf(store), &.{logout_tokens.refresh_token});
+}
+
+test "a revocation still on its way keeps its lease, and a confirmed one is forgotten" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home: []u8 = &.{};
+    defer testing.allocator.free(home);
+    const store = try endLogoutIn(&tmp, &home, .unanswered, .release);
+    var server: FakeTransport = .{};
+    defer server.deinit();
+    try testing.expectEqual(@as(usize, 0), retryStore(store, server.provider()).revoked);
+    try testing.expect(server.url == null);
+    try pending_revocation.expectKept(placeOf(store), &.{logout_tokens.refresh_token});
+
+    const lease = keep(testing.allocator, store, logout_tokens).?;
+    endSent(testing.allocator, store, logout_tokens.refresh_token, lease, .confirmed, .hold);
+    try pending_revocation.expectKept(placeOf(store), &.{});
 }

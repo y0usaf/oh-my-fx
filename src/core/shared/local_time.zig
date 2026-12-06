@@ -1,5 +1,6 @@
 const builtin = @import("builtin");
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 pub const max_timestamp_ms: i64 = 253_402_300_799_999;
 
@@ -30,7 +31,7 @@ pub const Reading = struct {
     }
 
     pub fn format(self: Reading, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3} {s}", .{
+        try fmt_rt.print(writer, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3} {s}", .{
             self.year,
             self.month.numeric(),
             self.day,

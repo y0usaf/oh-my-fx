@@ -189,19 +189,10 @@ fn fuzzRuntime(_: void, smith: *std.testing.Smith) !void {
     try driveRuntime(std.testing.allocator, FuzzDraws{ .smith = smith });
 }
 
-fn corpusOf(comptime values: []const u64) []const u8 {
-    comptime {
-        var bytes: [values.len * 8]u8 = undefined;
-        for (values, 0..) |value, index| std.mem.writeInt(u64, bytes[index * 8 ..][0..8], value, .little);
-        const final = bytes;
-        return &final;
-    }
-}
-
 test "a runtime resuming after its frozen prefix matches a full render on arbitrary edits" {
     try std.testing.fuzz({}, fuzzRuntime, .{
         .corpus = &(.{
-            comptime corpusOf(&.{ 16, 0, 1, 3, 3, 5, 0, 1, 6, 0, 5, 8, 40, 4, 5, 9, 1, 5, 7, 0 }),
+            comptime @import("fuzz_seed").sequence(.{ 16, 0, 1, 3, 3, 5, 0, 1, 6, 0, 5, 8, 40, 4, 5, 9, 1, 5, 7, 0 }),
         } ++ @import("fuzz_corpus").frozen_prefix.*),
     });
 }

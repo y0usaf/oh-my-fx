@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const durable_model = @import("../shared/durable_model.zig");
 
 pub const default_model = "deepseek/deepseek-v4.1-flash";
@@ -147,7 +148,7 @@ pub fn formatTeamNotice(
             if (remaining) |raw| {
                 var amount_buf: [32]u8 = undefined;
                 if (formatCreditAmount(&amount_buf, raw)) |formatted| {
-                    break :blk try alloc.print("Vercel Token Pass is active ({s} remaining).", .{formatted});
+                    break :blk try fmt_rt.allocPrint(alloc, "Vercel Token Pass is active ({s} remaining).", .{formatted});
                 }
             }
             break :blk try alloc.dupe(u8, active_line);

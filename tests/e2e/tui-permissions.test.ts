@@ -2302,3 +2302,203 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
     TIMEOUT,
   );
 });
+
+const NONBLOCKING_TTY = "use Fcntl; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
+
+function cpuSeconds(pid: number): number {
+  try {
+    const fields = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ");
+    return (Number(fields[11]) + Number(fields[12])) / 100;
+  } catch {
+    const time = execFileSync("ps", ["-o", "time=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    return time.split(":").reduce((total, part) => total * 60 + Number(part), 0);
+  }
+}
+
+async function waitForTrace(path: string, done: (trace: string) => boolean, what: string, timeoutMs = TIMEOUT) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (done(readFileSync(path, "utf8"))) return;
+    await Bun.sleep(25);
+  }
+  throw new Error(`Timed out waiting for ${what}.`);
+}
+
+const LARGE_APPROVAL_FILE = Array.from({ length: 100 }, (_, i) =>
+  `export const msg_${String(i + 1).padStart(3, "0")} = "${"café naïve résumé 日本語テスト ".repeat(8)}"; // line ${i + 1}`
+).join("\n") + "\n";
+
+async function launchOwnServer(
+  root: IsolatedRoot,
+  gateway: ReturnType<typeof startFakeGateway>,
+  size: { width: number; height: number },
+  env: Record<string, string>,
+  nonblocking: boolean,
+) {
+  const stderrPath = join(root.root, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const socketName = `fx-permissions-busy-${process.pid}-${Date.now()}`;
+  const fxEnv: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    TERM: "xterm-256color",
+    TMPDIR: root.root,
+    FX_SOUND: "0",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_E2E_DISABLE_DOTENV: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    ...Object.fromEntries(Object.entries(gatewayEnv(root, gateway)).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+    ...env,
+  };
+  const launcher = nonblocking ? `/usr/bin/perl -e ${shellQuote(NONBLOCKING_TTY)} ` : "";
+  activeSession = await TmuxSession.create({
+    cmd: `/usr/bin/env -i ${Object.entries(fxEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${launcher}${shellQuote(FX_BIN)}`,
+    cwd: root.workspace,
+    env: { HOME: root.home, FX_SOUND: "0" },
+    stderrPath,
+    isolated: true,
+    socketName,
+    width: size.width,
+    height: size.height,
+  });
+  await activeSession.waitForComposer(TIMEOUT);
+  const tmux = (args: string[]) => execFileSync("tmux", ["-L", socketName, ...args], { encoding: "utf8" }).trim();
+  return {
+    session: activeSession,
+    stderrPath,
+    serverPid: Number(tmux(["display-message", "-p", "#{pid}"])),
+    fxPid: Number(tmux(["display-message", "-p", "-t", activeSession.name, "#{pane_pid}"])),
+    paneTty: tmux(["display-message", "-p", "-t", activeSession.name, "#{pane_tty}"]),
+  };
+}
+
+describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal", () => {
+  test("an approval screen over 16 KiB opens on an idle terminal, and approving it writes the file", async () => {
+    const cases = [
+      { width: 260, height: 85, content: Array.from({ length: 120 }, (_, i) => `export const row_${i} = "${"abcdefghij".repeat(20)}";`).join("\n") + "\n" },
+      { width: 240, height: 72, content: LARGE_APPROVAL_FILE },
+    ];
+    for (const size of cases) {
+      const root = createIsolatedRoot();
+      const tracePath = join(root.root, "trace.log");
+      writeFileSync(tracePath, "");
+      const gateway = startFakeGateway([
+        toolCall("write_big", "write_file", { path: "big.ts", content: size.content }),
+        finalText("BIG_WRITE_DONE"),
+      ]);
+      const { session, stderrPath } = await launch(root, gateway, size, {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "permission,terminal",
+      });
+      try {
+        await session.sendText("Create big.ts");
+        await waitForFileApproval(session);
+        expect(readFileSync(tracePath, "utf8")).not.toContain("approval_screen_failed");
+        await session.sendKeys("1");
+        await session.waitForText("BIG_WRITE_DONE", TIMEOUT);
+        expect(readFileSync(join(root.workspace, "big.ts"), "utf8")).toBe(size.content);
+        expectCleanStderr(stderrPath);
+      } finally {
+        await session.kill();
+        activeSession = null;
+      }
+    }
+  }, TIMEOUT * 4);
+
+  test("an approval that arrives while the terminal is stopped stays open, paints once it reads, and fx sleeps meanwhile", async () => {
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(tracePath, "");
+    let filled!: () => void;
+    const terminalFilled = new Promise<void>((resolve) => { filled = resolve; });
+    let served = 0;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"write_file"')) return finalText("Big file");
+      served++;
+      if (served === 1) {
+        await terminalFilled;
+        return toolCall("write_big", "write_file", { path: "big.ts", content: LARGE_APPROVAL_FILE });
+      }
+      return finalText("BUSY_WRITE_DONE");
+    });
+    gateways.push(gateway);
+    const { session, stderrPath, serverPid, fxPid, paneTty } = await launchOwnServer(root, gateway, { width: 240, height: 72 }, {
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "permission,terminal,frame_commit",
+    }, true);
+    let filler: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await session.sendText("Create big.ts");
+      await session.waitForPane(() => served >= 1, TIMEOUT);
+      process.kill(serverPid, "SIGSTOP");
+      let cpu = 0;
+      try {
+        filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });
+        await Bun.sleep(500);
+        filled();
+        await waitForTrace(tracePath, (trace) => trace.includes("WouldBlock"), "a write the stopped terminal refused");
+        const before = cpuSeconds(fxPid);
+        await Bun.sleep(3000);
+        cpu = cpuSeconds(fxPid) - before;
+        filler.kill();
+        await filler.exited;
+      } finally {
+        filled();
+        process.kill(serverPid, "SIGCONT");
+      }
+      expect(cpu).toBeLessThan(0.5);
+      await waitForFileApproval(session, { timeoutMs: TIMEOUT * 2 });
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).not.toContain("approval_screen_failed");
+      expect(trace).toContain("screen paint cut");
+      expect(existsSync(join(root.workspace, "big.ts"))).toBe(false);
+      await session.sendKeys("1");
+      await session.waitForText("BUSY_WRITE_DONE", TIMEOUT);
+      expect(readFileSync(join(root.workspace, "big.ts"), "utf8")).toBe(LARGE_APPROVAL_FILE);
+      expectCleanStderr(stderrPath);
+    } finally {
+      filled();
+      filler?.kill();
+      await session.kill();
+      activeSession = null;
+    }
+  }, TIMEOUT * 6);
+
+  test("bytes a stopped terminal could not take go out once it reads again, with nothing on screen changing", async () => {
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(tracePath, "");
+    const gateway = startFakeGateway([
+      toolCall("write_small", "write_file", { path: "small.txt", content: "small\n" }),
+      finalText("SMALL_WRITE_DONE"),
+    ]);
+    const { session, stderrPath, serverPid, paneTty } = await launchOwnServer(root, gateway, { width: 100, height: 40 }, {
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "permission,terminal",
+      WT_SESSION: "fx-permissions-busy",
+    }, true);
+    let filler: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await session.sendText("Create small.txt");
+      await waitForFileApproval(session);
+      const owedBefore = readFileSync(tracePath, "utf8").split("progress owed bytes=").length;
+      process.kill(serverPid, "SIGSTOP");
+      try {
+        filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });
+        await waitForTrace(tracePath, (trace) => trace.split("progress owed bytes=").length > owedBefore, "a progress report the stopped terminal could not take", TIMEOUT);
+        filler.kill();
+        await filler.exited;
+      } finally {
+        process.kill(serverPid, "SIGCONT");
+      }
+      const resumedAt = readFileSync(tracePath, "utf8").length;
+      await waitForTrace(tracePath, (trace) => trace.slice(resumedAt).includes("owed bytes drained"), "the owed bytes to go out with no frame", 5_000);
+      await session.sendKeys("1");
+      await session.waitForText("SMALL_WRITE_DONE", TIMEOUT);
+      expectCleanStderr(stderrPath);
+    } finally {
+      filler?.kill();
+      await session.kill();
+      activeSession = null;
+    }
+  }, TIMEOUT * 4);
+});

@@ -1,9 +1,9 @@
 const std = @import("std");
 
-pub fn expectSavedSlices(inputs: []const []const u8) !void {
+pub fn expectSavedSlicesWithin(inputs: []const []const u8, max_len: usize) !void {
     for (inputs) |input| {
-        if (startsWithLength(input)) continue;
-        std.debug.print("a saved input has no length in front: \"{f}\"\n", .{preview(input)});
+        if (startsWithLength(input) and std.mem.readInt(u32, input[0..4], .little) <= max_len) continue;
+        std.debug.print("a saved input has no length in front, or one past {d} bytes: \"{f}\"\n", .{ max_len, preview(input) });
         return error.TestUnexpectedResult;
     }
 }
@@ -32,8 +32,15 @@ const Preview = struct {
 
 test "every saved input is checked, not only the first" {
     const saved = [_][]const u8{ "\x03\x00\x00\x00one", "\x11\x00\x00\x00split every field" };
-    try expectSavedSlices(&saved);
-    try std.testing.expectError(error.TestUnexpectedResult, expectSavedSlices(&.{ saved[0], saved[1], "\x1b[31mred\x1b[0m" }));
+    try expectSavedSlicesWithin(&saved, 64);
+    try std.testing.expectError(error.TestUnexpectedResult, expectSavedSlicesWithin(&.{ saved[0], saved[1], "\x1b[31mred\x1b[0m" }, 64));
+}
+
+test "a saved input whose length is past the buffer it is read into is refused" {
+    const saved = [_][]const u8{ "\x00\x00\x00\x00", "\x04\x00\x00\x00four" };
+    try expectSavedSlicesWithin(&saved, 4);
+    try std.testing.expectError(error.TestUnexpectedResult, expectSavedSlicesWithin(&.{ saved[0], "\x05\x00\x00\x00five!" }, 4));
+    try std.testing.expectError(error.TestUnexpectedResult, expectSavedSlicesWithin(&.{"plain text"}, 64));
 }
 
 test "a saved input is shown escaped and cut to its preview limit" {

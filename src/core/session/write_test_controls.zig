@@ -41,6 +41,24 @@ pub fn holdDueRecords(count: usize) void {
     }
 }
 
+pub fn noteCancelMarkSynced() void {
+    if (comptime build_options.libfx or builtin.is_test) return;
+    const path = io_mod.getenvAbsolutePath("FX_TEST_CANCEL_MARK_SYNCED") orelse return;
+    hold_marker.write(path, "cancel_mark_synced") catch {};
+}
+
+pub fn cancelMarkDeferred() bool {
+    if (comptime build_options.libfx or builtin.is_test) return false;
+    const value = io_mod.getenv("FX_TEST_CANCEL_MARK_DEFERRED") orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
+
+pub fn toolCallsWriteFails() bool {
+    if (comptime build_options.libfx or builtin.is_test) return false;
+    const value = io_mod.getenv("FX_TEST_SESSION_TOOL_CALLS_FAIL") orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
+
 fn pathExists(path: []const u8) bool {
     std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
     return true;

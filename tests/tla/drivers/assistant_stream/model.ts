@@ -147,6 +147,19 @@ function decided(line: readonly Token[]): readonly Token[] {
   return settle(line.slice(0, wordOf(line, line.length - 1)));
 }
 
+function wrapShown(line: readonly Token[], cells: Row): Row {
+  const posOf = (n: number) => line.findIndex((t) => t.n === n);
+  const starts = [...new Set(cells.map((cell) => wordOf(line, posOf(cell.n))))].sort((a, b) => a - b);
+  const k = starts.length;
+  const cut = k >= 3 ? starts[k - 2]! : k === 2 ? starts[1]! : line.length;
+  return cells.filter((cell) => posOf(cell.n) < cut);
+}
+
+function openCells(line: readonly Token[], heading: boolean): Row {
+  const kept = decided(line);
+  return marksOnly(kept) ? [] : wrapShown(kept, cellsOf(kept, heading));
+}
+
 type LineState = { final: boolean; ended: boolean; skip: boolean; shown: Row; pending: Row };
 
 function linesState(seq: Sequence, end: boolean): LineState[] {
@@ -157,7 +170,7 @@ function linesState(seq: Sequence, end: boolean): LineState[] {
     ended: i < last,
     skip: isUnderline(line) || (i === last && line.length === 0),
     shown: cellsOf(line, headingAt(i, lines)),
-    pending: i === last && marksOnly(decided(line)) ? [] : cellsOf(decided(line), headingAt(i, lines)),
+    pending: openCells(line, headingAt(i, lines)),
   }));
 }
 

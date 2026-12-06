@@ -41,9 +41,11 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts import child_process
 from scripts.zig_imports import WHITESPACE, display, string_value
 
 ROOT_DIR = "src"
+GIT_SECONDS = 60
 
 
 def _string_pattern(close: str) -> str:
@@ -194,12 +196,15 @@ def unused_in(path: str, source: str) -> list[UnusedImport]:
 
 
 def tracked_zig_files(root: Path) -> list[str]:
-    listed = subprocess.run(
-        ["git", "ls-files", "-z", "--", f"{ROOT_DIR}/*.zig"],
-        cwd=root,
-        check=True,
-        capture_output=True,
-    ).stdout.decode("utf-8", errors="surrogateescape")
+    try:
+        listed = child_process.run(
+            ["git", "ls-files", "-z", "--", f"{ROOT_DIR}/*.zig"],
+            timeout_s=GIT_SECONDS,
+            cwd=root,
+            check=True,
+        ).stdout.decode("utf-8", errors="surrogateescape")
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"git ls-files did not finish in {GIT_SECONDS} s") from None
     return sorted(path for path in listed.split("\0") if path)
 
 

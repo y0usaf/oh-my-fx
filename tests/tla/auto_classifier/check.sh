@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -14,9 +14,11 @@ ReviewPacket review-packet-mutation-placeholder NoReasoningToReviewer
 ReviewPacket review-packet-mutation-replay NoReasoningToReviewer
 ReviewPacket review-packet-mutation-core-text-only SharedPacketsUnchanged
 ReviewWait review-wait -
-ReviewWait review-wait-today AsksPerson
+ReviewWait review-wait-hold-child NoSilentHold
+ReviewWait review-wait-today NoSilentHold
 ReviewWait review-wait-mutation-retry-permanent NoRetryAfterPermanent
-ReviewWait review-wait-mutation-asks-model OnlyPersonAsked
+ReviewWait review-wait-mutation-asks-model OnlyPersonOrParentAsked
+ReviewWait review-wait-mutation-parent-word RunsOnlyApproved
 ReviewWait review-wait-mutation-unbounded RetriesBounded
 ReviewWait review-wait-mutation-runs-unavailable RunsOnlyApproved
 ReviewWait review-wait-mutation-no-review-again ReviewsAgain

@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, fxChildEnv } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import {
   FAKE_GATEWAY_MODEL,
   TITLE_GENERATION_MARKER,
@@ -207,10 +208,11 @@ export function startSharedLoginWorld(opts: {
     });
   }
 
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       const base = `http://127.0.0.1:${server.port}`;
       if (url.pathname === "/.well-known/openid-configuration") {
@@ -240,23 +242,34 @@ export function startSharedLoginWorld(opts: {
         return model(body, request.headers.get("authorization") ?? "");
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fake issuer stopped"),
   });
   const issuerUrl = `http://127.0.0.1:${server.port}`;
 
   let gateway: ReturnType<typeof startDynamicFakeGateway>;
-  gateway = startDynamicFakeGateway(async (body) => {
-    if (provider !== "fx") return new Response("unexpected gateway request", { status: 500 });
-    const headers = gateway.requests[gateway.requests.length - 1]!.headers;
-    return model(body, headers.get("authorization") ?? "");
-  });
-
-  writeSharedLogin(home, issuerUrl, 0, undefined, provider);
+  let startedGateway: { stop(): void } | undefined;
+  try {
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (provider !== "fx") return new Response("unexpected gateway request", { status: 500 });
+      const headers = gateway.requests[gateway.requests.length - 1]!.headers;
+      return model(body, headers.get("authorization") ?? "");
+    });
+    startedGateway = gateway;
+    writeSharedLogin(home, issuerUrl, 0, undefined, provider);
+  } catch (error) {
+    startedGateway?.stop();
+    server.stop(true);
+    endPending(pending);
+    throw error;
+  }
 
   return {
     home,
     provider,
     issuerUrl,
+    heldReplyCount() {
+      return pending.size + gateway.heldReplyCount();
+    },
     gateway,
     events,
     tokenRequests,
@@ -320,6 +333,7 @@ export function startSharedLoginWorld(opts: {
     stop() {
       gateway.stop();
       server.stop(true);
+      endPending(pending);
     },
   };
 }

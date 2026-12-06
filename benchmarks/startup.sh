@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 FX_BIN="${REPO_ROOT}/zig-out/bin/fx"
 RESULTS_DIR="${REPO_ROOT}/benchmarks/results"
 SESSION_FIXTURE_ROOT="${TMPDIR:-/tmp}/fx-session-list-benchmark-$$"
@@ -34,7 +34,7 @@ esac
 
 if [ "$SKIP_BUILD" = false ]; then
   echo "Building fx (ReleaseSafe)..."
-  (cd "$REPO_ROOT" && zig build -Doptimize=ReleaseSafe)
+  (CDPATH='' cd -- "$REPO_ROOT" && zig build -Doptimize=ReleaseSafe)
 fi
 
 if [ ! -x "$FX_BIN" ]; then

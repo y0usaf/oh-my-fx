@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
@@ -12,6 +13,7 @@ const server_json_depth = @import("server_json_depth.zig");
 const tools_feature = @import("features/tools.zig");
 
 const tool_content = @import("../tooling/tool_content.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const image_data = @import("../images/image_data.zig");
 const types = @import("../shared/types.zig");
 const Allocator = std.mem.Allocator;
@@ -78,9 +80,9 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
 
 fn protocolFailure(alloc: Allocator, tool_name: []const u8, err: anyerror, max_tool_result_bytes: usize) !tool_mcp_runtime.CallResult {
     const raw = if (err == error.NestingTooDeep)
-        try alloc.print("MCP protocol failure: the server's reply is nested deeper than fx accepts ({d} levels)", .{server_json_depth.max_server_json_depth})
+        try fmt_rt.allocPrint(alloc, "MCP protocol failure: the server's reply is nested deeper than fx accepts ({d} levels)", .{server_json_depth.max_server_json_depth})
     else
-        try alloc.print("MCP protocol failure: {s}", .{@errorName(err)});
+        try fmt_rt.allocPrint(alloc, "MCP protocol failure: {s}", .{@errorName(err)});
     defer alloc.free(raw);
     return .{
         .model_output = try tool_result_limits.prepareModelOutput(alloc, tool_name, raw, max_tool_result_bytes),
@@ -444,18 +446,26 @@ const max_cause_fields = 3;
 const max_cause_bytes = 240;
 
 pub fn invalidParamsCause(arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
+    return invalidParamsCauseIn(tool_dispatch.presentation_scratch_allocator, arena, text);
+}
+
+fn invalidParamsCauseIn(scratch: Allocator, arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
     if (!std.mem.startsWith(u8, text, invalid_params_prefix)) return null;
-    const message = (try protocolErrorWithoutData(arena, text))[invalid_params_prefix.len..];
+    const message = (try protocolErrorWithoutDataIn(scratch, text))[invalid_params_prefix.len..];
     var line: std.Io.Writer.Allocating = .init(arena);
     const named = (writeGoRejections(&line.writer, message) catch return error.OutOfMemory) or
-        try writeZodRejections(arena, &line.writer, message);
+        try writeZodRejectionsIn(scratch, &line.writer, message);
     if (!named) line.writer.writeAll("the server rejected the call's parameters (-32602)") catch return error.OutOfMemory;
     const masked = text_utils.maskSecrets(arena, line.written()) catch return error.OutOfMemory;
     const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, max_cause_bytes);
     return encoded.bytes;
 }
 
-pub fn protocolErrorWithoutData(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+pub fn protocolErrorWithoutData(text: []const u8) Allocator.Error![]const u8 {
+    return protocolErrorWithoutDataIn(tool_dispatch.presentation_scratch_allocator, text);
+}
+
+fn protocolErrorWithoutDataIn(scratch: Allocator, text: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.startsWith(u8, text, protocol_error_words)) return text;
     const code_start = protocol_error_words.len;
     var at = code_start;
@@ -464,16 +474,16 @@ pub fn protocolErrorWithoutData(arena: Allocator, text: []const u8) Allocator.Er
     while (at < text.len and std.ascii.isDigit(text[at])) at += 1;
     if (at == digits_start or !std.mem.startsWith(u8, text[at..], ": ")) return text;
     const message_start = at + ": ".len;
-    const message = try withoutData(arena, text[message_start..]);
+    const message = try withoutDataIn(scratch, text[message_start..]);
     return text[0 .. message_start + message.len];
 }
 
-fn withoutData(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+fn withoutDataIn(scratch: Allocator, text: []const u8) Allocator.Error![]const u8 {
     const body = withoutCutMarker(text);
     var from: usize = 0;
     while (std.mem.find(u8, body[from..], data_label)) |found| {
         const at = from + found;
-        if (try isJsonOrPrefix(arena, body[at + data_label.len ..])) return text[0..at];
+        if (try isJsonOrPrefixIn(scratch, body[at + data_label.len ..])) return text[0..at];
         from = at + 1;
     }
     return text;
@@ -487,8 +497,8 @@ fn withoutCutMarker(text: []const u8) []const u8 {
     return text[0..start];
 }
 
-fn isJsonOrPrefix(arena: Allocator, rest: []const u8) Allocator.Error!bool {
-    var scanner: std.json.Scanner = .initCompleteInput(arena, rest);
+fn isJsonOrPrefixIn(scratch: Allocator, rest: []const u8) Allocator.Error!bool {
+    var scanner: std.json.Scanner = .initCompleteInput(scratch, rest);
     defer scanner.deinit();
     while (true) {
         const token = scanner.next() catch |err| switch (err) {
@@ -534,16 +544,18 @@ fn wantedType(after_want: []const u8) ?[]const u8 {
     return if (want.len == 0) null else want;
 }
 
-fn writeZodRejections(arena: Allocator, writer: *std.Io.Writer, message: []const u8) Allocator.Error!bool {
+fn writeZodRejectionsIn(scratch: Allocator, writer: *std.Io.Writer, message: []const u8) Allocator.Error!bool {
     const open = std.mem.findScalar(u8, message, '[') orelse return false;
     const close = std.mem.findScalarLast(u8, message, ']') orelse return false;
     if (close <= open) return false;
     const issues_json = message[open .. close + 1];
     if (json_depth.exceedsDepth(issues_json, server_json_depth.max_server_json_depth)) return false;
-    const issues = std.json.parseFromSliceLeaky(std.json.Value, arena, issues_json, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch, issues_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
+    defer parsed.deinit();
+    const issues = parsed.value;
     if (issues != .array) return false;
     var count: usize = 0;
     for (issues.array.items) |issue| {
@@ -1546,7 +1558,7 @@ fn invalid_params_cause_peak_bytes(text: []const u8, expected: []const u8) !usiz
     var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
     var arena_state: std.heap.ArenaAllocator = .init(live.allocator());
     defer arena_state.deinit();
-    const cause = try invalidParamsCause(arena_state.allocator(), text) orelse return error.TestExpectedCause;
+    const cause = try invalidParamsCauseIn(live.allocator(), arena_state.allocator(), text) orelse return error.TestExpectedCause;
     try std.testing.expectEqualStrings(expected, cause);
     return live.peak;
 }
@@ -1562,6 +1574,12 @@ test "a zod list nested past a server's depth limit costs the cause less memory 
 
     const general = "the server rejected the call's parameters (-32602)";
     try expect_peak_at_most("the cause of a deep zod list", try invalid_params_cause_peak_bytes(deep, general), 2 * levels);
+}
+
+test "a zod issue list's parse is counted in the peak bytes of its cause" {
+    const message = protocol_error_words ++ "-32602: Invalid arguments: [{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}]";
+    const peak = try invalid_params_cause_peak_bytes(message, "arguments rejected: limit is a string, the schema wants a number");
+    try std.testing.expect(peak > 16 * 1024);
 }
 
 test "only a -32602 gets a cause, so other failures keep their text" {
@@ -1647,13 +1665,13 @@ test "a protocol error without its data keeps the code and the message, for any 
         const message = try arena.print(protocol_error_words ++ "{d}: Internal error", .{code});
         const text = try arena.print("{s}" ++ data_label ++ "{s}", .{ message, data });
         const first = message.len + data_label.len;
-        for (first..text.len + 1) |end| try std.testing.expectEqualStrings(message, try protocolErrorWithoutData(arena, text[0..end]));
+        for (first..text.len + 1) |end| try std.testing.expectEqualStrings(message, try protocolErrorWithoutData(text[0..end]));
         for (message.len..first) |end| {
-            const head = try protocolErrorWithoutData(arena, text[0..end]);
+            const head = try protocolErrorWithoutData(text[0..end]);
             try std.testing.expectEqualStrings(text[0..end], head);
         }
         const cut = try arena.print("{s}{s}mcp_srv_tool: original 3299 bytes; cap is 2000{s}", .{ text[0 .. first + 20], tool_result_cut_marker.cut_marker_start, tool_result_cut_marker.cut_marker_end });
-        try std.testing.expectEqualStrings(message, try protocolErrorWithoutData(arena, cut));
+        try std.testing.expectEqualStrings(message, try protocolErrorWithoutData(cut));
     }
     for ([_][]const u8{
         protocol_error_words ++ "-32603: Internal error",
@@ -1665,13 +1683,13 @@ test "a protocol error without its data keeps the code and the message, for any 
         protocol_error_words,
         "",
     }) |text| {
-        const same = try protocolErrorWithoutData(arena, text);
+        const same = try protocolErrorWithoutData(text);
         try std.testing.expectEqual(text.ptr, same.ptr);
         try std.testing.expectEqual(text.len, same.len);
     }
     try std.testing.expectEqualStrings(
         protocol_error_words ++ "-32603: tried" ++ data_label ++ "none",
-        try protocolErrorWithoutData(arena, protocol_error_words ++ "-32603: tried" ++ data_label ++ "none" ++ data_label ++ "{\"a\":1}"),
+        try protocolErrorWithoutData(protocol_error_words ++ "-32603: tried" ++ data_label ++ "none" ++ data_label ++ "{\"a\":1}"),
     );
 }
 
@@ -1754,17 +1772,38 @@ test "an invalid-params cause reads the same from a text the result cap cut, mar
     }
 }
 
+test "a zod issue list padded past its fields parses in the scratch allocator and leaves only the cause in the turn" {
+    const message = protocol_error_words ++ "-32602: Invalid arguments: [{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}]";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const cause = (try invalidParamsCause(turn.allocator(), message)).?;
+    try std.testing.expectEqualStrings("arguments rejected: limit is a string, the schema wants a number", cause);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
 fn invalidParamsCauseAllocationFailures(alloc: Allocator) !void {
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
     defer arena_state.deinit();
-    _ = try invalidParamsCause(
+    _ = try invalidParamsCauseIn(
+        alloc,
         arena_state.allocator(),
-        protocol_error_words ++ "-32602: Invalid arguments: [{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"]},{\"expected\":\"array\",\"path\":[\"queries\",0]}]",
+        protocol_error_words ++ "-32602: Invalid arguments: [{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"]},{\"expected\":\"array\",\"path\":[\"queries\",0]}]" ++ data_label ++ "{\"hint\":1}",
     );
 }
 
 test "an invalid-params cause reports running out of memory" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, invalidParamsCauseAllocationFailures, .{});
+}
+
+test "an invalid-params cause parses its zod issues and data label in the scratch allocator it is given" {
+    const text = protocol_error_words ++ "-32602: Invalid arguments: [{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"]}]" ++ data_label ++ "{\"hint\":1}";
+    var scratch: testing_allocator.Counting = .{};
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const cause = (try invalidParamsCauseIn(scratch.allocator(), turn.allocator(), text)).?;
+    try std.testing.expectEqualStrings("arguments rejected: limit is a string, the schema wants a number", cause);
+    try std.testing.expect(scratch.requested_bytes > 0);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 const FailOnceAllocator = struct {
@@ -1822,7 +1861,7 @@ test "the readers of a protocol error's words follow what write_protocol_diagnos
             const text = out.written();
             try std.testing.expectEqualStrings(
                 try arena.print(protocol_error_words ++ "{d}: Invalid params", .{code}),
-                try protocolErrorWithoutData(arena, text),
+                try protocolErrorWithoutData(text),
             );
             try std.testing.expectEqual(code == -32602, (try invalidParamsCause(arena, text)) != null);
         }
@@ -1961,24 +2000,26 @@ fn fuzz_extract(arena: Allocator, response: []const u8, view: tool_mcp_runtime.R
 }
 
 test "the model's view of a tool result stays within its cap and drops only text copies, and equal values have equal structure marks, on fuzzed text" {
-    try std.testing.fuzz({}, fuzzModelView, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "{\"a\":1}",
-            "null",
-            "1.0",
-            "\" [{,:\\\" \"",
-            "{\"a\":1,\"a\":2}",
-            "[[0],[0],[0]]",
-            "[[],[],[]]",
-            "[{\"\":0},{\"\":0}]",
-            "{ \"b\" : [ 1 , { } ] ,\n \"a\" : \"say \\\"hi, [x]: {y} \\\\\" , \"\\u0063\": [] }",
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":1}\"}],\"structuredContent\":{\"a\":1}}}",
-            text_utils.repeat("[", 127) ++ text_utils.repeat("]", 127),
-            text_utils.repeat("[", 128) ++ text_utils.repeat("]", 128),
-            text_utils.repeat("{\"a\":", 126) ++ "{}" ++ text_utils.repeat("}", 126),
-        }) ++ @import("fuzz_corpus").mcp_model_view.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "\x00\x00\x01" }}, &.{.{ .bytes = "\x10\x00\x06" }}, &.{.{ .bytes = "\xff\xff\x07" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "",
+        "{\"a\":1}",
+        "null",
+        "1.0",
+        "\" [{,:\\\" \"",
+        "{\"a\":1,\"a\":2}",
+        "[[0],[0],[0]]",
+        "[[],[],[]]",
+        "[{\"\":0},{\"\":0}]",
+        "{ \"b\" : [ 1 , { } ] ,\n \"a\" : \"say \\\"hi, [x]: {y} \\\\\" , \"\\u0063\": [] }",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":1}\"}],\"structuredContent\":{\"a\":1}}}",
+        text_utils.repeat("[", 127) ++ text_utils.repeat("]", 127),
+        text_utils.repeat("[", 128) ++ text_utils.repeat("]", 128),
+        text_utils.repeat("{\"a\":", 126) ++ "{}" ++ text_utils.repeat("}", 126),
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzModelView, &seeds);
+    try std.testing.fuzz({}, fuzzModelView, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_model_view.*) });
 }
 
 test "every saved input of the mcp_model_view fuzz target starts with the length of the bytes it holds" {
@@ -2078,23 +2119,25 @@ test "the cut of an answer over the cap writes one trace line, not one per try" 
 }
 
 test "a command's data is the data of the envelope that holds every content item, within its cap, on fuzzed answers" {
-    try std.testing.fuzz({}, fuzzCommandData, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "{\"a\":1}",
-            "null",
-            "1.10",
-            "{\"n\":1.10,\"neg\":-0.0,\"big\":12345678901234567890}",
-            "{\"result\":\"plain\"}",
-            "{\"a\":1,\"a\":2}",
-            "a\x00b",
-            "x\xffy",
-            "{ \"b\" : [ 1 , { } ] ,\n \"a\" : \"say \\\"hi\\\"\" }",
-            text_utils.repeat("[", 127) ++ text_utils.repeat("]", 127),
-            text_utils.repeat("[", 128) ++ text_utils.repeat("]", 128),
-            text_utils.repeat("q", 2000),
-        }) ++ @import("fuzz_corpus").mcp_command_data.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "\x00\x00\x03" }}, &.{.{ .bytes = "\x40\x00\x0c" }}, &.{.{ .bytes = "\x00\x04\x0b" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "",
+        "{\"a\":1}",
+        "null",
+        "1.10",
+        "{\"n\":1.10,\"neg\":-0.0,\"big\":12345678901234567890}",
+        "{\"result\":\"plain\"}",
+        "{\"a\":1,\"a\":2}",
+        "a\x00b",
+        "x\xffy",
+        "{ \"b\" : [ 1 , { } ] ,\n \"a\" : \"say \\\"hi\\\"\" }",
+        text_utils.repeat("[", 127) ++ text_utils.repeat("]", 127),
+        text_utils.repeat("[", 128) ++ text_utils.repeat("]", 128),
+        text_utils.repeat("q", 2000),
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzCommandData, &seeds);
+    try std.testing.fuzz({}, fuzzCommandData, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_command_data.*) });
 }
 
 test "every saved input of the mcp_command_data fuzz target starts with the length of the bytes it holds" {

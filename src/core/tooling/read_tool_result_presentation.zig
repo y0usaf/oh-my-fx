@@ -1,8 +1,10 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const result_store = @import("../session/result_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
 const compactor = @import("../compactor/compactor.zig");
 const json_depth = @import("../shared/json_depth.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -193,8 +195,8 @@ fn presentedRequest(args: std.json.ObjectMap, handle_buffer: *[max_escaped_handl
     return .{ .kind = view.kind, .handle = view.handle };
 }
 
-fn parseArguments(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?std.json.Parsed(std.json.Value) {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| return switch (err) {
+fn parseArguments(arguments_json: []const u8) Allocator.Error!?std.json.Parsed(std.json.Value) {
+    const parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, arguments_json, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
@@ -237,13 +239,13 @@ fn recordNoun(kind: OpenedRecordId.Kind) []const u8 {
 }
 
 fn recordName(alloc: Allocator, handle: []const u8) Allocator.Error![]u8 {
-    return alloc.print("{s} {c}{s}", .{ recordNoun(recordKind(handle[0])), std.ascii.toUpper(handle[0]), handle[1..] });
+    return fmt_rt.allocPrint(alloc, "{s} {c}{s}", .{ recordNoun(recordKind(handle[0])), std.ascii.toUpper(handle[0]), handle[1..] });
 }
 
 fn quotedQuery(alloc: Allocator, query: []const u8) Allocator.Error![]u8 {
     var encoded = try text_utils.encodeTerminalSafe(alloc, query, max_query_label_bytes);
     defer encoded.deinit(alloc);
-    return alloc.print("\"{s}\"", .{encoded.bytes});
+    return fmt_rt.allocPrint(alloc, "\"{s}\"", .{encoded.bytes});
 }
 
 fn restoredHandle(alloc: Allocator, handle: []const u8) Allocator.Error![]u8 {
@@ -278,7 +280,7 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
 }
 
 pub fn requestedHandle(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?[]u8 {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     switch (view.kind) {
@@ -289,7 +291,7 @@ pub fn requestedHandle(alloc: Allocator, arguments_json: []const u8) Allocator.E
 }
 
 pub fn rangeReadHandle(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?[]u8 {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     if (view.kind != .range) return null;
@@ -307,7 +309,7 @@ pub const OutputSearch = struct {
 };
 
 pub fn outputSearch(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?OutputSearch {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     if (view.kind != .query) return null;
@@ -317,7 +319,7 @@ pub fn outputSearch(alloc: Allocator, arguments_json: []const u8) Allocator.Erro
 }
 
 pub fn openedRecordId(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?OpenedRecordId {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     if (view.kind != .record) return null;
@@ -329,23 +331,23 @@ pub fn displayTarget(
     arguments_json: []const u8,
     source: ?[]const u8,
 ) Allocator.Error!?[]u8 {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     switch (view.kind) {
         .range => {
             const name = source orelse return null;
-            return try alloc.print("more output from {s}", .{name});
+            return try fmt_rt.allocPrint(alloc, "more output from {s}", .{name});
         },
         .query => {
             const query = try quotedQuery(alloc, view.query);
             defer alloc.free(query);
-            return try alloc.print("{s} output for {s}", .{ source orelse savedOutputNoun(view.handle), query });
+            return try fmt_rt.allocPrint(alloc, "{s} output for {s}", .{ source orelse savedOutputNoun(view.handle), query });
         },
         .record => {
             const name = try recordName(alloc, view.handle);
             defer alloc.free(name);
-            return try alloc.print("earlier {s}", .{name});
+            return try fmt_rt.allocPrint(alloc, "earlier {s}", .{name});
         },
         .images, .history_search => return null,
     }
@@ -365,13 +367,11 @@ const naming_arguments = [_]NamingArgument{
 
 pub fn openedRecord(arena: Allocator, head: []const u8) Allocator.Error!?types.OpenedRecord {
     const call = compactor.recordedToolCall(head) orelse return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    if (parsed != .object) return null;
-    const args = (try tool_args.unwrapRequest(arena, parsed.object)) orelse return null;
-    return namedCall(call.tool, args);
+    var parsed = (try parseArguments(call.arguments)) orelse return null;
+    defer parsed.deinit();
+    const args = (try tool_args.unwrapRequest(parsed.arena.allocator(), parsed.value.object)) orelse return null;
+    const record = namedCall(call.tool, args) orelse return null;
+    return .{ .kind = record.kind, .target = try arena.dupe(u8, record.target) };
 }
 
 fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
@@ -817,4 +817,23 @@ test "read_tool_result requested handles match what validate opens" {
     try std.testing.expect(try requestedHandle(alloc, "{\"request\":{\"handle\":\"T5\"}}") == null);
     try std.testing.expect(try requestedHandle(alloc, "{\"request\":{\"search\":[\"x\"]}}") == null);
     try std.testing.expect(try requestedHandle(alloc, "[]") == null);
+}
+
+test "read_tool_result requested handle parses its padded arguments in the scratch allocator and leaves only the handle in the turn" {
+    const arguments = "{\"request\":{\"handle\":\"result-shell-abc\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const restored = (try requestedHandle(turn.allocator(), arguments)).?;
+    try std.testing.expectEqualStrings("result-shell-abc.txt", restored);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "read_tool_result opened record parses its padded head in the scratch allocator and leaves only the target in the turn" {
+    const head = "T4 read_file: src/cli.zig\nCall ID: call-1\n\nArguments:\n{\"path\":\"src/cli.zig\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}\n\nResult:\n";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const record = (try openedRecord(turn.allocator(), head)) orelse return error.TestExpectedRecord;
+    try std.testing.expectEqual(types.OpenedRecord.Kind.read, record.kind);
+    try std.testing.expectEqualStrings("src/cli.zig", record.target);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }

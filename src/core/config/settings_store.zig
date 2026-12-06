@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -18,7 +19,7 @@ const tool_placement = @import("tool_placement.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const durable_model = @import("../shared/durable_model.zig");
 const settings_keys = @import("settings_keys.zig");
-const theme_mod = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 
 const Allocator = std.mem.Allocator;
 const max_settings_bytes: usize = 64 * 1024;
@@ -134,6 +135,8 @@ pub const UserSettingsPatch = struct {
     message_background: ?bool = null,
     experimental_sandbox_execution: ?bool = null,
     experimental_monitor: ?bool = null,
+    experimental_mods: ?bool = null,
+    experimental_google: ?bool = null,
     tool_placement: ?ToolPlacementPatch = null,
     shortcut: ?ShortcutPatch = null,
     remove: ?[]const u8 = null,
@@ -173,6 +176,8 @@ pub const UserSettingsPatch = struct {
             self.message_background == null and
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
+            self.experimental_mods == null and
+            self.experimental_google == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
@@ -864,7 +869,8 @@ pub const Store = struct {
         var random_bytes: [16]u8 = undefined;
         io_mod.getIo().random(&random_bytes);
         const random_hex = std.fmt.bytesToHex(random_bytes, .lower);
-        const name = try alloc.print(
+        const name = try fmt_rt.allocPrint(
+            alloc,
             "settings.json.{s}.{d}-{x:0>16}-{s}",
             .{ kind, io_mod.milliTimestamp(), sequence, random_hex },
         );
@@ -970,7 +976,7 @@ fn validateMutation(mutation: SettingsMutation) !void {
                         return error.InvalidDurableField;
                     }
                 },
-                .approve_all, .reset => {},
+                .approve_all, .revoke_all, .reset => {},
             }
         },
     }
@@ -993,10 +999,8 @@ pub fn validateProviderSlug(slug: []const u8) bool {
 fn validateUserPatch(patch: UserSettingsPatch) !void {
     if (patch.model_preference) |preference| try validateModel(preference.model);
     if (patch.theme) |theme| {
-        if (theme_mod.classifyValue(theme)) |choice| switch (choice) {
-            .pin_light, .pin_dark => {},
-            .custom => |name| if (!theme_mod.validThemeName(name)) return error.InvalidSettingsFormat,
-        } else return error.InvalidSettingsFormat;
+        const value = themes.parseValue(theme) orelse return error.InvalidSettingsFormat;
+        if (value == .named and !themes.validThemeName(value.named)) return error.InvalidSettingsFormat;
     }
     if (patch.sandbox_team) |team| {
         if (!settings_keys.fitsText(.resource_name, team)) return error.InvalidSettingsFormat;
@@ -1393,6 +1397,21 @@ fn applyUserPatchToRoot(
             break :blk root.object.getPtr("experimental").?;
         };
         application.changed = try putBool(arena, &experimental.object, "sandbox_execution", enabled) or application.changed;
+    }
+
+    for ([_]struct { name: []const u8, enabled: ?bool }{
+        .{ .name = "mods", .enabled = patch.experimental_mods },
+        .{ .name = "google", .enabled = patch.experimental_google },
+    }) |secret| {
+        const enabled = secret.enabled orelse continue;
+        var experimental = if (root.object.getPtr("experimental")) |value| blk: {
+            if (value.* != .object) return error.InvalidSettingsFormat;
+            break :blk value;
+        } else blk: {
+            try root.object.put(arena, "experimental", .{ .object = .empty });
+            break :blk root.object.getPtr("experimental").?;
+        };
+        application.changed = try putBool(arena, &experimental.object, secret.name, enabled) or application.changed;
     }
 
     if (comptime !host_target.is_wasm) {
@@ -2247,7 +2266,10 @@ fn validateCandidate(
     };
     const workspace_may_be_absent = switch (mutation) {
         .workspace_directory => |workspace| workspace.patch != .add,
-        .project_mcp => |project_mcp| project_mcp.action == .reset,
+        .project_mcp => |project_mcp| switch (project_mcp.action) {
+            .reset, .revoke_all => true,
+            .approve, .reject, .approve_all => false,
+        },
         else => false,
     };
     const workspaces = parsed.value.object.get("workspaces") orelse {
@@ -2821,6 +2843,44 @@ test "experimental user patch writes the switch and removes it on unset" {
     const after_experimental = after_parsed.value.object.get("experimental").?.object;
     try std.testing.expect(after_experimental.get("hooks") == null);
     try std.testing.expectEqual(@as(i64, 1), after_experimental.get("future").?.integer);
+}
+
+test "the secret experiment switches are written and unset in the experimental group" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"hooks\":true}}\n");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    var outcome = try store.applyUserPatch(alloc, .{ .experimental_mods = true, .experimental_google = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const experimental = parsed.value.object.get("experimental").?.object;
+    try std.testing.expectEqual(true, experimental.get("mods").?.bool);
+    try std.testing.expectEqual(true, experimental.get("google").?.bool);
+    try std.testing.expectEqual(true, experimental.get("hooks").?.bool);
+
+    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.mods" });
+    defer removed.deinit(alloc);
+    try std.testing.expect(removed == .committed);
+
+    const after = try store.readPrimaryForTest(alloc);
+    defer alloc.free(after);
+    const after_parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer after_parsed.deinit();
+    const after_experimental = after_parsed.value.object.get("experimental").?.object;
+    try std.testing.expect(after_experimental.get("mods") == null);
+    try std.testing.expectEqual(true, after_experimental.get("google").?.bool);
 }
 
 test "user patch snapshots and removes legacy workspace copies" {

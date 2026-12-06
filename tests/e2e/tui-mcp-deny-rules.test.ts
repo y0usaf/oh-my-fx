@@ -1,6 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { contentText } from "./conditional-guidance-oracle";
 import { SMALL_RESULT, SMALL_TOOL } from "./mcp-rules-paths";
@@ -49,7 +48,7 @@ function turn(n: number, final: string, got: Record<string, string>): Responder[
 }
 
 async function launch(mode: "full-access" | "auto", settings: Record<string, unknown>, responders: Responder[]): Promise<void> {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-mcp-rules-")));
+  root = realpathSync(mkdtempSync(join("/tmp", "fx-tui-mcp-rules-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });

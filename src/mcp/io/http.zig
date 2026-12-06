@@ -438,10 +438,6 @@ pub const Client = struct {
         while (true) {
             var with = options;
             with.connection = try c.takeKept(uri, fresh);
-            if (with.connection == null) with.connection = c.connectIpv6Loopback(uri) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => return null,
-            };
             var req = c.options.proxy.request(&c.http, switch (method) {
                 .post => .POST,
                 .get => .GET,
@@ -480,13 +476,6 @@ pub const Client = struct {
             pool.release(kept, c.io);
         }
         return null;
-    }
-
-    fn connectIpv6Loopback(c: *Client, uri: std.Uri) std.http.Client.ConnectTcpError!?*std.http.Client.Connection {
-        if (!isIpv6Loopback(uri)) return null;
-        var host: [Io.net.HostName.max_len]u8 = undefined;
-        const to = criteriaOf(uri, &host) orelse return null;
-        return try c.http.connectTcp(to.host, to.port, to.protocol);
     }
 
     pub fn rootsError(c: *Client) ?anyerror {
@@ -675,10 +664,10 @@ fn parseUrl(url: []const u8) error{InvalidUrl}!std.Uri {
     return uri;
 }
 
-const ipv6_loopback: Io.net.HostName = .{ .bytes = "::1" };
+pub const ipv6_loopback: Io.net.HostName = .{ .bytes = "::1" };
 
-fn isIpv6Loopback(uri: std.Uri) bool {
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+pub fn isIpv6Loopback(uri: std.Uri) bool {
+    if (!std.mem.eql(u8, uri.scheme, "http")) return false;
     if (uri.user != null or uri.password != null) return false;
     const written = switch (uri.host orelse return false) {
         .raw, .percent_encoded => |bytes| bytes,
@@ -1685,6 +1674,7 @@ test "a URL that std.Uri reads as [::1] but that names more, or that writes the 
         .{ .before = "http://[::1]:80:", .after = "/mcp" },
         .{ .before = "http://user@[::1]:", .after = "/mcp" },
         .{ .before = "http://%5B::1%5D:", .after = "/mcp" },
+        .{ .before = "HTTP://[::1]:", .after = "/mcp" },
     };
     for (written) |w| {
         var url_buffer: [96]u8 = undefined;

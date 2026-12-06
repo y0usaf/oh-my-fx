@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_decode = @import("json_decode.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -21,7 +22,7 @@ pub const Sender = struct { child_id: []const u8 = "", work_id: []const u8 = "" 
 pub fn reportSender(alloc: Allocator, text: []const u8) error{OutOfMemory}!?std.json.Parsed(Sender) {
     if (!std.mem.startsWith(u8, text, report_header)) return null;
     const json_line = std.mem.trimEnd(u8, text[report_header.len..], "\n");
-    const parsed = std.json.parseFromSlice(Sender, alloc, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = json_decode.text_only.parseFromSlice(Sender, alloc, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };

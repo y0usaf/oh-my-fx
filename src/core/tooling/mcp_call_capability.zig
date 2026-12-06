@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const types = @import("../shared/types.zig");
 const io_mod = @import("../shared/io.zig");
@@ -15,6 +16,7 @@ pub const max_result_bytes: usize = 16 * 1024 * 1024;
 pub const Authorization = union(enum) {
     allow: struct { binding: ?types.McpToolBinding = null },
     deny: []const u8,
+    needs_turn,
 };
 
 pub const CallStatus = enum { ok, tool_error, failed, busy };
@@ -32,9 +34,9 @@ fn parseRoomWaitMs(text: ?[]const u8) u32 {
 }
 
 pub fn formatWait(ms: u32, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    if (ms % 60_000 == 0) return writer.print("{d} minute{s}", .{ ms / 60_000, if (ms == 60_000) "" else "s" });
-    if (ms % 1000 == 0) return writer.print("{d} s", .{ms / 1000});
-    return writer.print("{d} ms", .{ms});
+    if (ms % 60_000 == 0) return fmt_rt.print(writer, "{d} minute{s}", .{ ms / 60_000, if (ms == 60_000) "" else "s" });
+    if (ms % 1000 == 0) return fmt_rt.print(writer, "{d} s", .{ms / 1000});
+    return fmt_rt.print(writer, "{d} ms", .{ms});
 }
 
 pub const CallOutcome = struct {
@@ -48,9 +50,35 @@ pub const Lookup = union(enum) {
     help: []const u8,
 };
 
+pub const RowTarget = struct {
+    shell_call: types.ToolLifecycleId,
+    group: ?types.ToolPresentationGroupId = null,
+};
+
+var next_agent_id: std.atomic.Value(u32) = .init(1);
+
+pub fn nextAgentId() u32 {
+    return next_agent_id.fetchAdd(1, .monotonic);
+}
+
+pub const AgentCapability = struct {
+    context: *anyopaque,
+    id: u32,
+    open_fn: *const fn (context: *anyopaque, arena: Allocator, opening: Opening) anyerror!Capability,
+
+    pub fn open(self: AgentCapability, arena: Allocator, opening: Opening) anyerror!Capability {
+        return self.open_fn(self.context, arena, opening);
+    }
+};
+
+pub const Opening = struct {
+    agent_id: u32,
+    row: ?RowTarget = null,
+    root_user_intent_context: []const u8 = "",
+};
+
 pub const Capability = struct {
     context: *anyopaque,
-    agent: []const u8,
     authorize_fn: *const fn (
         context: *anyopaque,
         arena: Allocator,

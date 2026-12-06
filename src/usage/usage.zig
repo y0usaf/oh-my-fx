@@ -377,6 +377,26 @@ pub const Dashboard = struct {
         self.joinWorker();
     }
 
+    pub fn waitForFetchUnless(self: *Dashboard, stop: *const std.atomic.Value(bool)) void {
+        self.runQueuedFetch();
+        while (self.fetchInFlight()) {
+            if (stop.load(.seq_cst)) {
+                self.cancel.store(true, .release);
+                break;
+            }
+            self.io().sleep(.fromMilliseconds(stop_poll_ms), .awake) catch break;
+        }
+        self.joinWorker();
+    }
+
+    const stop_poll_ms = 10;
+
+    fn fetchInFlight(self: *Dashboard) bool {
+        self.mutex.lockUncancelable(self.io());
+        defer self.mutex.unlock(self.io());
+        return self.fetch_state.in_flight;
+    }
+
     fn runQueuedFetch(self: *Dashboard) void {
         const job = blk: {
             self.mutex.lockUncancelable(self.io());
@@ -969,6 +989,7 @@ const FakeGateway = struct {
     accounts: [16]bool = undefined,
     count: usize = 0,
     held: std.atomic.Value(bool) = .init(false),
+    held_until_cancel: bool = false,
     slow_match: ?[]const u8 = null,
     slow_entered: std.atomic.Value(bool) = .init(false),
     slow_release: std.atomic.Value(bool) = .init(true),
@@ -1023,8 +1044,12 @@ const FakeGateway = struct {
         return testing.io;
     }
 
-    fn fetch(ctx: ?*anyopaque, alloc: Allocator, request: Request, _: *std.atomic.Value(bool)) FetchError!Response {
+    fn fetch(ctx: ?*anyopaque, alloc: Allocator, request: Request, cancel: *std.atomic.Value(bool)) FetchError!Response {
         const self: *FakeGateway = @ptrCast(@alignCast(ctx.?));
+        if (self.held_until_cancel) {
+            while (!cancel.load(.acquire)) std.atomic.spinLoopHint();
+            return error.Cancelled;
+        }
         if (self.reenter) |dashboard| {
             var redraw = try dashboard.snapshot(alloc);
             redraw.deinit();
@@ -1122,6 +1147,52 @@ test "opening shows the cache at once and fills it from AI Gateway in the backgr
     try testing.expectApproxEqAbs(@as(f64, 2.5), instant.of(.today).totals.total_cost, 1e-9);
     other.waitForFetch();
     try testing.expectEqual(@as(usize, 2), other_gateway.count);
+}
+
+test "a wait for the fetch that its caller stops cancels the fetch and stores nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{ .held_until_cancel = true };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    dashboard.open(member);
+    var stop = std.atomic.Value(bool).init(true);
+    dashboard.waitForFetchUnless(&stop);
+    try testing.expectEqual(@as(usize, 0), gateway.count);
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.status != .fetching);
+
+    var other_gateway: FakeGateway = .{ .held_until_cancel = true };
+    var other = Dashboard.init(testing.allocator, other_gateway.host(home));
+    defer other.deinit();
+    other.open(member);
+    var instant = try other.snapshot(testing.allocator);
+    defer instant.deinit();
+    try testing.expectEqual(@as(f64, 0), instant.of(.today).totals.total_cost);
+}
+
+test "a wait for the fetch whose stop stays unset waits for the whole fetch" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{};
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    dashboard.open(member);
+    var stop = std.atomic.Value(bool).init(false);
+    dashboard.waitForFetchUnless(&stop);
+    try testing.expectEqual(@as(usize, 4), gateway.count);
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.status == .ready);
 }
 
 test "without a worker thread, tick runs the fetch open started, outside the lock" {

@@ -1,5 +1,24 @@
 const std = @import("std");
 
+pub fn refuse() std.heap.SafeAllocator {
+    const saved = std.testing.allocator_instance;
+    std.testing.allocator_instance = .init(std.testing.failing_allocator, .{});
+    return saved;
+}
+
+pub fn restore(saved: std.heap.SafeAllocator) void {
+    std.testing.allocator_instance = saved;
+}
+
+test "refuse makes the testing allocator refuse until restore" {
+    const saved = refuse();
+    const refused = std.testing.allocator.alloc(u8, 4);
+    restore(saved);
+    try std.testing.expectError(error.OutOfMemory, refused);
+    const memory = try std.testing.allocator.alloc(u8, 4);
+    std.testing.allocator.free(memory);
+}
+
 pub const no_resize: std.mem.Allocator = .{
     .ptr = undefined,
     .vtable = &.{

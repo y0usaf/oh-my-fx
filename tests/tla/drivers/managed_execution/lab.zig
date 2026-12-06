@@ -12,7 +12,6 @@ const Result = struct {
     running: bool,
     waiting: bool,
     armed: bool,
-    held: bool,
     quiet_ms: u64,
     end: ?[]const u8 = null,
     crossed: ?bool = null,
@@ -26,7 +25,6 @@ const Lab = struct {
     started_ms: i64 = 0,
     last_output_ms: i64 = 0,
     running: bool = true,
-    held: bool = false,
     steer_due: bool = false,
     wait: ?quiet_notice.Wait = null,
 };
@@ -43,12 +41,6 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         lab.last_output_ms = op.now;
     } else if (is(op.op, "finish")) {
         lab.running = false;
-    } else if (is(op.op, "hold")) {
-        if (lab.held) result.@"error" = "already held";
-        lab.held = true;
-    } else if (is(op.op, "release")) {
-        if (!lab.held) result.@"error" = "not held";
-        lab.held = false;
     } else if (is(op.op, "begin")) {
         if (lab.wait != null) result.@"error" = "a wait is already open";
         lab.steer_due = false;
@@ -71,18 +63,16 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         var crossed = false;
         if (!lab.running) {
             end = "done";
-        } else if (lab.steer_due and !lab.held) {
+        } else if (lab.steer_due) {
             end = "steer";
             crossed = quiet_notice.crossedAt(wait, op.now, lab.last_output_ms, lab.limit_ms);
         } else {
             const step = quiet_notice.poll(wait, op.now, lab.last_output_ms, lab.limit_ms);
             armed = step.wait.armed;
             lab.wait = step.wait;
-            if (!lab.held) {
-                if (step.end) |reason| {
-                    end = @tagName(reason);
-                    crossed = step.crossed;
-                }
+            if (step.end) |reason| {
+                end = @tagName(reason);
+                crossed = step.crossed;
             }
         }
         if (end) |reason| {
@@ -118,11 +108,10 @@ pub fn main(init: std.process.Init) !void {
         if (line.len == 0) continue;
         _ = scratch.reset(.retain_capacity);
         const op = try std.json.parseFromSliceLeaky(Op, scratch.allocator(), line, .{ .ignore_unknown_fields = true });
-        var result: Result = .{ .running = true, .waiting = false, .armed = false, .held = false, .quiet_ms = 0 };
+        var result: Result = .{ .running = true, .waiting = false, .armed = false, .quiet_ms = 0 };
         run(&lab, op, &result);
         result.running = lab.running;
         result.waiting = lab.wait != null;
-        result.held = lab.held;
         if (lab.wait) |wait| result.armed = wait.armed;
         result.quiet_ms = quiet_notice.quietMs(op.now, lab.last_output_ms);
         try std.json.Stringify.value(result, .{}, out);

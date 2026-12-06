@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")/." && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/session-manager-selftest.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 

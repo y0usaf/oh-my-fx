@@ -418,6 +418,7 @@ pub noinline fn statusPrefixEnd(label: []const u8) usize {
 pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
     const prefix = prefixByWidthIgnoringAnsi(text, max_width);
     if (prefix.len == text.len) return prefix;
+    if (text[prefix.len] == ' ') return withoutBreakSpacesAtEnd(prefix);
 
     var last_space: ?usize = null;
     var index: usize = 0;
@@ -431,9 +432,14 @@ pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const 
         index += unit.byte_len;
     }
     if (last_space) |space_index| {
-        if (space_index > 0) return text[0..space_index];
+        if (space_index > 0) return withoutBreakSpacesAtEnd(text[0..space_index]);
     }
     return prefix;
+}
+
+fn withoutBreakSpacesAtEnd(line: []const u8) []const u8 {
+    const kept = std.mem.trimEnd(u8, line, " \t");
+    return if (visibleWidthIgnoringAnsi(kept) > 0) kept else line;
 }
 
 pub noinline fn trimBreakWhitespace(text: []const u8) []const u8 {
@@ -477,7 +483,7 @@ pub fn joinsPrevious(text: []const u8, index: usize) bool {
     return isRegionalIndicator(previous) and isRegionalIndicator(next);
 }
 
-fn isRegionalIndicator(codepoint: u21) bool {
+pub fn isRegionalIndicator(codepoint: u21) bool {
     return codepoint >= 0x1f1e6 and codepoint <= 0x1f1ff;
 }
 
@@ -596,6 +602,34 @@ pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool
 
     while (i < bytes.len and isWordPieceWhitespace(bytes[i])) : (i += 1) {}
     return i;
+}
+
+test "joinsPrevious joins only a code point that forms one shown character with the one before it" {
+    const Case = struct { text: []const u8, index: usize, joins: bool };
+    const cases = [_]Case{
+        .{ .text = "\u{1F468}\u{200D}", .index = 4, .joins = true },
+        .{ .text = "\u{1F468}\u{200D}\u{1F469}", .index = 7, .joins = true },
+        .{ .text = "\u{1F44D}\u{1F3FD}", .index = 4, .joins = true },
+        .{ .text = "e\u{0301}", .index = 1, .joins = true },
+        .{ .text = "\u{304B}\u{3099}", .index = 3, .joins = true },
+        .{ .text = "\u{304B}\u{309A}", .index = 3, .joins = true },
+        .{ .text = "\u{1100}\u{1161}", .index = 3, .joins = true },
+        .{ .text = "\u{1100}\u{D7B0}", .index = 3, .joins = true },
+        .{ .text = "\u{1F1FA}\u{1F1F8}", .index = 4, .joins = true },
+        .{ .text = "\u{304B}\u{304D}", .index = 3, .joins = false },
+        .{ .text = "\u{1F468}a", .index = 4, .joins = false },
+        .{ .text = "\u{1F1FA}a", .index = 4, .joins = false },
+        .{ .text = "\u{200D}", .index = 0, .joins = false },
+        .{ .text = "ab", .index = 2, .joins = false },
+        .{ .text = "\xff\xfea", .index = 2, .joins = false },
+        .{ .text = "\xe3\x81\u{3099}", .index = 2, .joins = true },
+    };
+    for (cases) |case| {
+        std.testing.expectEqual(case.joins, joinsPrevious(case.text, case.index)) catch |err| {
+            std.debug.print("text {f} index {d}\n", .{ std.zig.fmtString(case.text), case.index });
+            return err;
+        };
+    }
 }
 
 test "RGI runtime lookup data stays within the measured size budget" {
@@ -825,6 +859,25 @@ test "wrapCutIgnoringAnsi prefers the last space inside the budget" {
     try std.testing.expectEqualStrings("\x1b[31maaaa", wrapCutIgnoringAnsi("\x1b[31maaaa bbbb\x1b[0m", 6));
     try std.testing.expectEqualStrings(
         "see",
+        wrapCutIgnoringAnsi("see \x1b]8;id=1;https://x.io/a b\x1b\\docs more", 7),
+    );
+}
+
+test "wrapCutIgnoringAnsi keeps the whole word when a space or tab comes right after the width" {
+    try std.testing.expectEqualStrings("aaaa bbbb", wrapCutIgnoringAnsi("aaaa bbbb cccc", 9));
+    try std.testing.expectEqualStrings("aaaa bbbb", wrapCutIgnoringAnsi("aaaa bbbb\tcccc", 9));
+    try std.testing.expectEqualStrings("aaaa", wrapCutIgnoringAnsi("aaaa bbbb cccc", 8));
+    try std.testing.expectEqualStrings("aaaa", wrapCutIgnoringAnsi("aaaa  bbbb", 5));
+    try std.testing.expectEqualStrings("aaaa", wrapCutIgnoringAnsi("aaaa \t bbbb", 5));
+    try std.testing.expectEqualStrings("aa", wrapCutIgnoringAnsi("aa  bbbbbb", 7));
+    try std.testing.expectEqualStrings("  ", wrapCutIgnoringAnsi("   abc", 2));
+    try std.testing.expectEqualStrings("\x1b[41m  ", wrapCutIgnoringAnsi("\x1b[41m   abc", 2));
+    try std.testing.expectEqualStrings(
+        "\x1b[31maaaa bbbb\x1b[0m",
+        wrapCutIgnoringAnsi("\x1b[31maaaa bbbb\x1b[0m cccc", 9),
+    );
+    try std.testing.expectEqualStrings(
+        "see \x1b]8;id=1;https://x.io/a b\x1b\\docs",
         wrapCutIgnoringAnsi("see \x1b]8;id=1;https://x.io/a b\x1b\\docs more", 8),
     );
 }

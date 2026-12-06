@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const config = @import("config.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const wildcard = @import("../shared/wildcard.zig");
@@ -22,13 +23,13 @@ pub const Decision = struct {
 pub fn reasonLine(arena: std.mem.Allocator, reason: ?Reason, placement: []const u8) std.mem.Allocator.Error!?[]u8 {
     const value = reason orelse return null;
     return switch (value) {
-        .floor => |folder| try arena.print("fx: ran isolated because of your folder rule for {s}", .{folder}),
-        .rule => |pattern| try arena.print("fx: ran on {s} because of your rule for {s}", .{ placement, pattern }),
+        .floor => |folder| try fmt_rt.allocPrint(arena, "fx: ran isolated because of your folder rule for {s}", .{folder}),
+        .rule => |pattern| try fmt_rt.allocPrint(arena, "fx: ran on {s} because of your rule for {s}", .{ placement, pattern }),
     };
 }
 
 pub fn timeoutLine(arena: std.mem.Allocator, timeout_ms: usize) std.mem.Allocator.Error![]u8 {
-    return arena.print("fx: timed out after {d} ms", .{timeout_ms});
+    return fmt_rt.allocPrint(arena, "fx: timed out after {d} ms", .{timeout_ms});
 }
 
 pub fn forceStopLine(arena: std.mem.Allocator) std.mem.Allocator.Error![]u8 {

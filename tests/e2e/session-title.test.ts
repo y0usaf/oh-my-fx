@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
-import { logLines, rootSessionIds, storeRoot } from "./saved-sessions";
+import { endedLogLines, logLines, rootSessionIds, storeRoot } from "./saved-sessions";
 import {
   bearer,
   rotateFxLogin,
@@ -16,6 +16,7 @@ import {
 } from "./fx-login-fakes";
 import {
   fakeGatewayFinalText,
+  fakeShellRun,
   startDynamicFakeGateway,
   startUpgradeServer,
   TmuxSession,
@@ -81,10 +82,10 @@ function baseEnv(root: FixtureRoot, gateway: { baseUrl: string; chatUrl: string 
   };
 }
 
-function sessionTitles(root: FixtureRoot): string[] {
+function sessionTitles(root: FixtureRoot, read: typeof logLines = logLines): string[] {
   if (!existsSync(storeRoot(root.home))) return [];
   return rootSessionIds(root.home).flatMap((id) => {
-    const title = (logLines(root.home, id) as any[]).filter((line) => line.kind === "set" && line.key === "title").at(-1)?.value;
+    const title = (read(root.home, id) as any[]).filter((line) => line.kind === "set" && line.key === "title").at(-1)?.value;
     return typeof title === "string" ? [title] : [];
   });
 }
@@ -111,7 +112,7 @@ test("fx ask generates a model title for a fresh session", async () => {
     expect(titleCalls[0].headers.get("ai-language-model-id")).toBe(TITLE_MODEL);
     expect(titleCalls[0].body).toContain("refactor the renderer loop");
 
-    expect(sessionTitles(root)).toContain(GENERATED_TITLE);
+    expect(sessionTitles(root, endedLogLines)).toContain(GENERATED_TITLE);
 
     const list = await runFx(["sessions", "--json"], {
       cwd: root.workspace,
@@ -120,6 +121,87 @@ test("fx ask generates a model title for a fresh session", async () => {
     });
     expect(list.code).toBe(0);
     expect(list.stdout).toContain(GENERATED_TITLE);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+function gatewayRouting(body: string): { order?: string[]; only?: string[] } {
+  const options = JSON.parse(body).providerOptions?.gateway ?? {};
+  return { order: options.order, only: options.only };
+}
+
+for (const strict of [false, true]) {
+  test(`fx ask sends provider_order ${strict ? "with provider_strict as only on its title and its safety review too" : "on its own requests only"}`, async () => {
+    const order = ["azure", "anthropic"];
+    const root = createFixtureRoot(`routing-${strict}`, JSON.stringify({ provider_order: order, provider_strict: strict }));
+    const marker = join(root.workspace, "reviewed.txt");
+    let titleSent!: () => void;
+    const titled = new Promise<void>((resolve) => (titleSent = resolve));
+    let calls = 0;
+    const gateway = startDynamicFakeGateway(async () => {
+      calls += 1;
+      if (calls > 1) return fakeGatewayFinalText("MAIN_ANSWER_OK");
+      await titled;
+      return fakeShellRun("strict_review_1", `printf reviewed > ${JSON.stringify(marker)}`);
+    }, {
+      models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
+      titleResponses: [() => {
+        titleSent();
+        return fakeGatewayFinalText(GENERATED_TITLE);
+      }],
+    });
+    try {
+      const result = await runFx(["ask", "write the review marker file"], {
+        cwd: root.workspace,
+        env: { ...baseEnv(root, gateway), FX_PERMISSION_MODE: "auto", FX_MAX_AGENT_STEPS: "4" },
+        timeoutMs: 30_000,
+      });
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("MAIN_ANSWER_OK");
+      expect(readFileSync(marker, "utf8")).toBe("reviewed");
+
+      const agent = strict ? { order: undefined, only: order } : { order, only: undefined };
+      const side = strict ? { order: undefined, only: order } : { order: undefined, only: undefined };
+      expect(gateway.requests.map((request) => gatewayRouting(request.body))).toEqual([agent, agent]);
+      expect(gateway.titleRequests.map((request) => gatewayRouting(request.body))).toEqual([side]);
+      expect(gateway.classifierRequests.map((request) => gatewayRouting(request.body))).toEqual([side]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+}
+
+test("fx ask holds an action whose safety review AI Gateway refuses under provider_strict", async () => {
+  const root = createFixtureRoot("routing-refused", JSON.stringify({ provider_order: ["azure"], provider_strict: true }));
+  const marker = join(root.workspace, "refused.txt");
+  const message = "No provider in the allowed list serves this model.";
+  let calls = 0;
+  const gateway = startDynamicFakeGateway(async () => {
+    calls += 1;
+    if (calls === 1) return fakeShellRun("strict_refused_1", `printf refused > ${JSON.stringify(marker)}`);
+    return fakeGatewayFinalText("HELD_ANSWER_OK");
+  }, {
+    models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
+    classifierResponses: [new Response(
+      JSON.stringify({ error: { message, type: "no_providers_available", param: { name: "RestrictedProvidersError", message } } }),
+      { status: 403, headers: { "content-type": "application/json" } },
+    )],
+  });
+  try {
+    const result = await runFx(["ask", "write the refused marker file"], {
+      cwd: root.workspace,
+      env: { ...baseEnv(root, gateway), FX_PERMISSION_MODE: "auto", FX_MAX_AGENT_STEPS: "4" },
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("HELD_ANSWER_OK");
+    expect(existsSync(marker)).toBe(false);
+    expect(gateway.classifierRequests.map((request) => gatewayRouting(request.body))).toEqual([{ order: undefined, only: ["azure"] }]);
+    expect(gateway.requests).toHaveLength(2);
+    expect(gateway.requests[1]!.body).toContain("Safety reviewer unavailable; action held");
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
@@ -138,7 +220,10 @@ test("fx ask keeps the derived title when session_titles is off", async () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     expect(titleRequests(gateway).length).toBe(0);
-    expect(sessionTitles(root)).not.toContain(GENERATED_TITLE);
+    const titles = sessionTitles(root, endedLogLines);
+    expect(titles).toHaveLength(1);
+    expect(titles[0]).toContain("refactor the renderer loop");
+    expect(titles).not.toContain(GENERATED_TITLE);
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
@@ -172,7 +257,7 @@ test("fx ask keeps the derived title when the title model output is unusable", a
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     expect(traceHas(tracePath, "event=title_generation_done status=unavailable")).toBe(true);
     expect(traceHas(tracePath, "reason=exit_no_wait")).toBe(false);
-    const titles = sessionTitles(root);
+    const titles = sessionTitles(root, endedLogLines);
     expect(titles.length).toBe(1);
     expect(titles[0]).toContain("refactor the renderer loop");
     expect(titles[0]).not.toBe(GENERATED_TITLE);
@@ -219,7 +304,7 @@ test("fx ask exits soon after its answer while the title request never answers",
     expect(elapsedMs).toBeLessThan(1_000);
     expect(readFileSync(tracePath, "utf8")).toContain("event=title_generation_dropped reason=exit_no_wait");
 
-    const titles = sessionTitles(root);
+    const titles = sessionTitles(root, endedLogLines);
     expect(titles).toHaveLength(1);
     expect(titles[0]).toContain("refactor the renderer loop");
     const list = await runFx(["sessions", "--json"], {
@@ -309,7 +394,7 @@ test("fx ask keeps a generated title that finishes before the answer without wai
     });
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
-    expect(sessionTitles(root)).toContain(GENERATED_TITLE);
+    expect(sessionTitles(root, endedLogLines)).toContain(GENERATED_TITLE);
     expect(readFileSync(tracePath, "utf8")).not.toContain("event=title_generation_dropped");
 
     const list = await runFx(["sessions", "--json"], {
@@ -537,8 +622,8 @@ function titleTokens(gateway: ReturnType<typeof startDynamicFakeGateway>): strin
   return gateway.titleRequests.map((request) => bearer(request.headers));
 }
 
-function lastTitle(root: FixtureRoot): string | undefined {
-  return sessionTitles(root).at(-1);
+function lastTitle(root: FixtureRoot, read: typeof logLines = logLines): string | undefined {
+  return sessionTitles(root, read).at(-1);
 }
 
 function startLoginGateway(titles: Array<(body: string, headers: Headers) => Response>, waitForTracePath?: string) {
@@ -568,7 +653,7 @@ async function askWithLogin(label: string, titles: (home: string) => Array<(body
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     expect(issuer.refreshes).toHaveLength(0);
-    return { tokens: titleTokens(gateway), title: lastTitle(root), stored: storedFxLoginToken(root.home) };
+    return { tokens: titleTokens(gateway), title: lastTitle(root, endedLogLines), stored: storedFxLoginToken(root.home) };
   } finally {
     gateway.stop();
     issuer.stop();
@@ -623,6 +708,7 @@ test("fx ask does not send the title again when the gateway refuses it with 403"
     return forbidden();
   }, forbidden]);
   expect(run.tokens).toEqual(["launch-token"]);
+  expect(run.title).toContain("refactor the renderer loop");
 }, 45_000);
 
 test("fx ask sends a static key's rejected title once", async () => {
@@ -638,7 +724,7 @@ test("fx ask sends a static key's rejected title once", async () => {
     });
     expect(result.code, result.stderr).toBe(0);
     expect(titleTokens(gateway)).toEqual(["synthetic-title"]);
-    expect(lastTitle(root)).toContain("refactor the renderer loop");
+    expect(lastTitle(root, endedLogLines)).toContain("refactor the renderer loop");
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });

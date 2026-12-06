@@ -3,6 +3,7 @@ const observation = @import("observation.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const image_attachments = @import("../../images/image_attachments.zig");
 const types = @import("../../shared/types.zig");
+const model_capabilities = @import("../../config/model_capabilities.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const runtime_gateway_step = @import("gateway_step.zig");
 
@@ -20,11 +21,13 @@ pub const Request = struct {
     credential_source: ?types.CredentialSource = null,
     gateway_team: ?[]const u8,
     session_id: ?[]const u8 = null,
+    agent_trace: ?agent_stream_provider.AgentTrace = null,
     retry_count: usize,
     cancel_flag: *std.atomic.Value(bool),
     trace_ctx: debug_trace.TraceContext,
     capture_limit_bytes: usize,
     response_format: agent_stream_provider.StructuredResponseFormat,
+    gateway_routing: model_capabilities.GatewayRouting = .{},
 };
 
 pub const Result = struct {
@@ -70,12 +73,13 @@ pub fn inspect(
                     .tenant_context = request.gateway_team,
                 } },
             .session_id = request.session_id,
+            .agent_trace = request.agent_trace,
             .model = request.model,
             .retry_count = request.retry_count,
             .instructions = &instructions,
             .messages = &messages,
             .tool_choice = .none,
-            .provider_options = .{},
+            .provider_options = request.gateway_routing.apply(.{}, .side),
             .budget = .{ .cancel_flag = request.cancel_flag },
             .verified_images = images,
             .response_format = request.response_format,

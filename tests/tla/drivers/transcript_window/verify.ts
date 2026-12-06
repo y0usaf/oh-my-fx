@@ -111,7 +111,7 @@ try {
 
   if (!ci) {
     at = performance.now();
-    const fx = process.env.FX_BIN ?? join(REPO_ROOT, "zig-out", "bin", "fx");
+    const fx = process.env.FX_TLA_BIN ?? join(REPO_ROOT, "zig-out", "bin", "fx");
     const binary = await binaryToSpec({ bin: fx, dir: join(out, "binary-to-spec") });
     report.binaryToSpec = { ...binary, tlc: binary.tlc ? { verdict: binary.tlc.verdict, property: binary.tlc.property, distinct: binary.tlc.distinct } : null };
     stage("binary to spec", binary.problem === null,

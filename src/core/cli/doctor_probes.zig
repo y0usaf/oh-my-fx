@@ -9,7 +9,10 @@ const output_contracts = @import("../output/output_contracts.zig");
 const process_tree = @import("../execution/process_tree.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
@@ -111,6 +114,7 @@ pub const ProcessProbe = struct {
     name: []const u8,
     argv: []const []const u8 = &.{},
     child: std.process.Child = undefined,
+    slot: process_group.Slot = undefined,
     pid: std.posix.pid_t = 0,
     spawn_error: ?anyerror = null,
     not_started: bool = false,
@@ -134,22 +138,25 @@ pub const ProcessProbe = struct {
         debug_trace.logf("doctor", "starting check {s}", .{self.name});
         const io = io_mod.getIo();
         self.started_at = io_mod.milliTimestamp();
-        self.child = std.process.spawn(io, .{
+        const spawned = process_group.spawn(io, .{
             .argv = self.argv,
             .environ_map = environ_map,
             .stdin = .ignore,
             .stdout = if (self.status != null) .pipe else .ignore,
             .stderr = .ignore,
             .pgid = 0,
-        }) catch |err| {
+        }, .{}) catch |err| {
             self.spawn_error = err;
             self.done.store(true, .release);
             return;
         };
+        self.child = spawned.child;
+        self.slot = spawned.slot;
         self.pid = self.child.id.?;
         waiters.concurrent(io, waitForExit, .{self}) catch |err| {
             debug_trace.logf("doctor", "check {s} has no task to wait for it err={s}; killing it with what it started", .{ self.name, @errorName(err) });
             stopTrees(&.{self});
+            process_group.release(self.slot);
             self.child.kill(io);
             self.spawn_error = err;
             self.done.store(true, .release);
@@ -173,6 +180,7 @@ pub const ProcessProbe = struct {
         const protection = io.swapCancelProtection(.blocked);
         self.term = self.child.wait(io) catch null;
         _ = io.swapCancelProtection(protection);
+        process_group.release(self.slot);
         std.posix.kill(-self.pid, .KILL) catch {};
         self.done.store(true, .release);
     }
@@ -203,16 +211,19 @@ fn stopTrees(probes: []const *ProcessProbe) void {
 
 var test_after_listing: if (builtin.is_test) ?*const fn (root: std.posix.pid_t) void else void = if (builtin.is_test) null else {};
 
+var test_after_stop: if (builtin.is_test) ?*const fn (root: std.posix.pid_t) void else void = if (builtin.is_test) null else {};
+
+var test_after_relisting: if (builtin.is_test) ?*const fn (root: std.posix.pid_t) void else void = if (builtin.is_test) null else {};
+
+const max_stop_rounds: usize = 8;
+
 fn killTree(pid: std.posix.pid_t) void {
     var tree = process_tree.Tracker.init(std.heap.c_allocator) catch return killGroup(pid);
     defer tree.deinit();
     tree.refresh(pid) catch |err| debug_trace.logf("doctor", "check {d}: could not list the processes it started err={s}", .{ pid, @errorName(err) });
     if (builtin.is_test) if (test_after_listing) |hook| hook(pid);
     const outside_group = tree.processes.items.len > 0;
-    if (outside_group) {
-        tree.stopAll();
-        tree.refresh(pid) catch {};
-    }
+    if (outside_group) stopUntilNoneNew(&tree, pid);
     killGroup(pid);
     if (!outside_group) return;
     const outside = tree.signalOutsideProcessGroupChecked(.KILL, pid);
@@ -221,6 +232,31 @@ fn killTree(pid: std.posix.pid_t) void {
 
 fn killGroup(pid: std.posix.pid_t) void {
     std.posix.kill(-pid, .KILL) catch std.posix.kill(pid, .KILL) catch {};
+}
+
+fn stopUntilNoneNew(tree: *process_tree.Tracker, pid: std.posix.pid_t) void {
+    for (0..max_stop_rounds) |_| {
+        tree.stopAll();
+        if (builtin.is_test) if (test_after_stop) |hook| hook(pid);
+        waitForStops(tree);
+        const known = tree.processes.items.len;
+        tree.refresh(pid) catch |err| debug_trace.logf("doctor", "check {d}: could not list the processes it started again err={s}", .{ pid, @errorName(err) });
+        if (builtin.is_test) if (test_after_relisting) |hook| hook(pid);
+        if (tree.processes.items.len == known) return;
+    }
+    debug_trace.logf("doctor", "check {d}: what it started still started more after {d} stops; killing what doctor found", .{ pid, max_stop_rounds });
+}
+
+fn waitForStops(tree: *const process_tree.Tracker) void {
+    const limit = io_mod.milliTimestamp() + stop_land_ms;
+    while (true) {
+        const landed = for (tree.processes.items) |process| {
+            if (process.exited) continue;
+            if (!(process_tree.processIsStopped(std.heap.c_allocator, process.pid) catch false)) break false;
+        } else true;
+        if (landed or io_mod.milliTimestamp() >= limit) return;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
 }
 
 const ending_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
@@ -256,6 +292,12 @@ pub fn stopRequested() bool {
     return stop_signal.load(.seq_cst) != 0;
 }
 
+fn stopping(hung_up: *const std.atomic.Value(bool)) bool {
+    return stopRequested() or hung_up.load(.seq_cst);
+}
+
+const terminal_open: std.atomic.Value(bool) = .init(false);
+
 pub fn endBySignal(sig: std.posix.SIG) void {
     _ = std.c.raise(sig);
 }
@@ -276,18 +318,19 @@ fn checkShareMs(limit_ms: i64) i64 {
     return @min(max_check_share_ms, @divTrunc(limit_ms, check_share_divisor));
 }
 
-const DropReason = enum { cutoff, limit, signal };
+const DropReason = enum { cutoff, limit, signal, hang_up };
 
 pub const ServerChecks = struct {
     probes: []const *ProcessProbe = &.{},
     next: usize = 0,
     cap: usize = 1,
     last_start: i64 = std.math.maxInt(i64),
+    hung_up: *const std.atomic.Value(bool) = &terminal_open,
 
     pub fn startMore(self: *ServerChecks, waiters: *std.Io.Group, deadline: i64) void {
         while (self.next < self.probes.len and self.running() < self.cap) {
             if (io_mod.milliTimestamp() >= self.last_start) return self.dropQueued(.cutoff);
-            if (stopRequested() or io_mod.milliTimestamp() >= deadline) return;
+            if (stopping(self.hung_up) or io_mod.milliTimestamp() >= deadline) return;
             self.probes[self.next].spawn(waiters, null);
             self.next += 1;
         }
@@ -306,6 +349,7 @@ pub const ServerChecks = struct {
             .cutoff => "too little of doctor's limit was left to start it",
             .limit => "doctor's limit came while it waited for a slot",
             .signal => "doctor got a signal first",
+            .hang_up => "doctor's terminal hung up first",
         };
         for (self.probes[self.next..]) |p| {
             debug_trace.logf("doctor", "check {s} was never started, since {s}; dropping it", .{ p.name, why });
@@ -326,6 +370,7 @@ pub fn startServerChildren(
     deadline: i64,
     limit_ms: i64,
     cap: usize,
+    hung_up: *const std.atomic.Value(bool),
 ) !ServerChecks {
     const first = processes.items.len;
     for (statuses) |status| {
@@ -341,14 +386,16 @@ pub fn startServerChildren(
         .probes = try alloc.dupe(*ProcessProbe, processes.items[first..]),
         .cap = @max(1, cap),
         .last_start = deadline - checkShareMs(limit_ms),
+        .hung_up = hung_up,
     };
     servers.startMore(waiters, deadline);
     return servers;
 }
 
-pub fn startGh(alloc: Allocator, waiters: *std.Io.Group, processes: *std.ArrayList(*ProcessProbe)) !?*ProcessProbe {
-    if (stopRequested()) {
-        debug_trace.logf("doctor", "check gh was never started, since doctor got a signal first", .{});
+pub fn startGh(alloc: Allocator, waiters: *std.Io.Group, processes: *std.ArrayList(*ProcessProbe), hung_up: *const std.atomic.Value(bool)) !?*ProcessProbe {
+    if (stopping(hung_up)) {
+        const why = if (stopRequested()) "doctor got a signal first" else "doctor's terminal hung up first";
+        debug_trace.logf("doctor", "check gh was never started, since {s}", .{why});
         return null;
     }
     try processes.ensureUnusedCapacity(alloc, 1);
@@ -375,15 +422,20 @@ fn allDone(catalog: ?*CatalogProbe, processes: []const *ProcessProbe) bool {
     return true;
 }
 
-pub fn wait(deadline: i64, catalog: ?*CatalogProbe, processes: []const *ProcessProbe, waiters: *std.Io.Group, servers: ?*ServerChecks) ?std.posix.SIG {
+pub fn wait(deadline: i64, catalog: ?*CatalogProbe, processes: []const *ProcessProbe, waiters: *std.Io.Group, servers: ?*ServerChecks, hung_up: *const std.atomic.Value(bool)) ?std.posix.SIG {
     const io = io_mod.getIo();
     while (true) {
         if (servers) |queue| queue.startMore(waiters, deadline);
-        if (io_mod.milliTimestamp() >= deadline or allDone(catalog, processes) or stopRequested()) break;
+        if (io_mod.milliTimestamp() >= deadline or allDone(catalog, processes) or stopping(hung_up)) break;
         io_mod.sleep(poll_ms * std.time.ns_per_ms);
     }
-    if (servers) |queue| queue.dropQueued(if (stopRequested()) .signal else .limit);
-    const why = if (stopRequested()) "before doctor got a signal" else "by the deadline";
+    const reason: DropReason = if (stopRequested()) .signal else if (hung_up.load(.seq_cst)) .hang_up else .limit;
+    if (servers) |queue| queue.dropQueued(reason);
+    const why = switch (reason) {
+        .signal => "before doctor got a signal",
+        .hang_up => "before doctor's terminal hung up",
+        .limit, .cutoff => "by the deadline",
+    };
     if (catalog) |c| c.finish(io);
     const stopped_at = io_mod.milliTimestamp();
     for (processes) |p| if (!p.done.load(.acquire) and p.pid != 0) {
@@ -419,7 +471,7 @@ pub fn waitNotice(alloc: Allocator, waiting: Waiting, deadline_ms: i64) Allocato
     defer if (server_text) |text| alloc.free(text);
     if (waiting.provider) |id| try parts.append(alloc, providerLabel(id));
     if (waiting.mcp_servers > 0) {
-        server_text = try alloc.print("{d} MCP server{s}", .{ waiting.mcp_servers, if (waiting.mcp_servers == 1) "" else "s" });
+        server_text = try fmt_rt.allocPrint(alloc, "{d} MCP server{s}", .{ waiting.mcp_servers, if (waiting.mcp_servers == 1) "" else "s" });
         try parts.append(alloc, server_text.?);
     }
     if (waiting.gh == .checking) try parts.append(alloc, "gh");
@@ -427,9 +479,9 @@ pub fn waitNotice(alloc: Allocator, waiting: Waiting, deadline_ms: i64) Allocato
     const p = parts.items;
     return switch (p.len) {
         0 => null,
-        1 => try alloc.print("checking {s} (up to {d} s)...\n", .{ p[0], limit }),
-        2 => try alloc.print("checking {s} and {s} (up to {d} s)...\n", .{ p[0], p[1], limit }),
-        else => try alloc.print("checking {s}, {s}, and {s} (up to {d} s)...\n", .{ p[0], p[1], p[2], limit }),
+        1 => try fmt_rt.allocPrint(alloc, "checking {s} (up to {d} s)...\n", .{ p[0], limit }),
+        2 => try fmt_rt.allocPrint(alloc, "checking {s} and {s} (up to {d} s)...\n", .{ p[0], p[1], limit }),
+        else => try fmt_rt.allocPrint(alloc, "checking {s}, {s}, and {s} (up to {d} s)...\n", .{ p[0], p[1], p[2], limit }),
     };
 }
 
@@ -453,37 +505,37 @@ pub fn catalogChecks(
     const label = providerLabel(provider);
     const login = doctor_runtime.loginCommand(provider);
     if (probe.start_error) |err| {
-        try appendStaticFix(checks, alloc, "provider", .fail, try alloc.print("fx could not start the check of {s} ({s})", .{ label, @errorName(err) }), "run fx doctor again");
+        try appendStaticFix(checks, alloc, "provider", .fail, try fmt_rt.allocPrint(alloc, "fx could not start the check of {s} ({s})", .{ label, @errorName(err) }), "run fx doctor again");
         return;
     }
     if (!probe.in_time) {
-        try appendStaticFix(checks, alloc, "provider", .fail, try alloc.print("could not reach {s} in {d} s", .{ label, seconds(deadline_ms) }), "check the network connection, then run fx doctor again");
+        try appendStaticFix(checks, alloc, "provider", .fail, try fmt_rt.allocPrint(alloc, "could not reach {s} in {d} s", .{ label, seconds(deadline_ms) }), "check the network connection, then run fx doctor again");
         return;
     }
     switch (probe.outcome) {
         .failed => |category| switch (category) {
-            .authentication => try appendStaticFix(checks, alloc, "auth", .fail, try alloc.print("{s} refused the credential", .{label}), login),
-            .rate_limited => try appendStaticFix(checks, alloc, "provider", .warn, try alloc.print("{s} rate-limited the check, so the credential is not confirmed", .{label}), "run fx doctor again in a minute"),
-            .malformed_response => try appendStaticFix(checks, alloc, "provider", .fail, try alloc.print("{s} sent a model list fx cannot read", .{label}), "run fx doctor again later"),
+            .authentication => try appendStaticFix(checks, alloc, "auth", .fail, try fmt_rt.allocPrint(alloc, "{s} refused the credential", .{label}), login),
+            .rate_limited => try appendStaticFix(checks, alloc, "provider", .warn, try fmt_rt.allocPrint(alloc, "{s} rate-limited the check, so the credential is not confirmed", .{label}), "run fx doctor again in a minute"),
+            .malformed_response => try appendStaticFix(checks, alloc, "provider", .fail, try fmt_rt.allocPrint(alloc, "{s} sent a model list fx cannot read", .{label}), "run fx doctor again later"),
             .resource_exhausted => try appendStaticFix(checks, alloc, "provider", .fail, try alloc.dupe(u8, "fx ran out of memory reading the model list"), "close other programs, then run fx doctor again"),
-            .gateway_unavailable, .http_status => try appendStaticFix(checks, alloc, "provider", .fail, try alloc.print("{s} answered the check with an error", .{label}), "run fx doctor again later"),
-            .cancellation, .transport, .runtime => try appendStaticFix(checks, alloc, "provider", .fail, try alloc.print("could not reach {s}", .{label}), "check the network connection, then run fx doctor again"),
+            .gateway_unavailable, .http_status => try appendStaticFix(checks, alloc, "provider", .fail, try fmt_rt.allocPrint(alloc, "{s} answered the check with an error", .{label}), "run fx doctor again later"),
+            .cancellation, .transport, .runtime => try appendStaticFix(checks, alloc, "provider", .fail, try fmt_rt.allocPrint(alloc, "could not reach {s}", .{label}), "check the network connection, then run fx doctor again"),
         },
         .loaded => |loaded| {
             if (loaded.refused_key) {
-                try appendStaticFix(checks, alloc, "auth", .fail, try alloc.print("{s} refused the credential", .{label}), login);
+                try appendStaticFix(checks, alloc, "auth", .fail, try fmt_rt.allocPrint(alloc, "{s} refused the credential", .{label}), login);
             } else if (loaded.public_only) |reason| {
                 const fix = if (reason == .fx_login_team_required) "fx teams" else login;
-                try appendStaticFix(checks, alloc, "auth", .warn, try alloc.print("{s} sent only its public model list, so the credential is not confirmed", .{label}), fix);
+                try appendStaticFix(checks, alloc, "auth", .warn, try fmt_rt.allocPrint(alloc, "{s} sent only its public model list, so the credential is not confirmed", .{label}), fix);
             } else {
-                try appendCheck(checks, alloc, "auth", .ok, try alloc.print("{s} accepted the credential", .{label}), null);
+                try appendCheck(checks, alloc, "auth", .ok, try fmt_rt.allocPrint(alloc, "{s} accepted the credential", .{label}), null);
             }
             if (loaded.has_model) {
-                try appendCheck(checks, alloc, "model", .ok, try alloc.print("{s} is available", .{probe.model}), null);
+                try appendCheck(checks, alloc, "model", .ok, try fmt_rt.allocPrint(alloc, "{s} is available", .{probe.model}), null);
             } else if (loaded.public_only != null) {
-                try appendStaticFix(checks, alloc, "model", .warn, try alloc.print("{s} is not in the models fx can see", .{probe.model}), "fx models");
+                try appendStaticFix(checks, alloc, "model", .warn, try fmt_rt.allocPrint(alloc, "{s} is not in the models fx can see", .{probe.model}), "fx models");
             } else {
-                try appendStaticFix(checks, alloc, "model", .fail, try alloc.print("{s} is not an available model", .{probe.model}), "fx models");
+                try appendStaticFix(checks, alloc, "model", .fail, try fmt_rt.allocPrint(alloc, "{s} is not an available model", .{probe.model}), "fx models");
             }
         },
     }
@@ -515,7 +567,7 @@ const Found = struct {
 fn mcpCommand(alloc: Allocator, verb: []const u8, name: []const u8) Allocator.Error![]u8 {
     const quoted = try command_lex.quoteWord(alloc, name);
     defer alloc.free(quoted);
-    return alloc.print("fx mcp {s} {s}", .{ verb, quoted });
+    return fmt_rt.allocPrint(alloc, "fx mcp {s} {s}", .{ verb, quoted });
 }
 
 fn appendMcpCheck(checks: *std.ArrayList(Check), alloc: Allocator, status: CheckStatus, detail: []u8, verb: []const u8, name: []const u8) !void {
@@ -531,23 +583,23 @@ fn serverChildCheck(checks: *std.ArrayList(Check), alloc: Allocator, c: *const P
     const timed_out: Found = .{ .connection = .timed_out };
     if (c.not_started) {
         const detail = if (c.start_cutoff)
-            try alloc.print("{s} was not checked: too little of doctor's {d} s limit was left to start it", .{ c.name, seconds(deadline_ms) })
+            try fmt_rt.allocPrint(alloc, "{s} was not checked: too little of doctor's {d} s limit was left to start it", .{ c.name, seconds(deadline_ms) })
         else
-            try alloc.print("{s} was not checked: doctor reached its {d} s limit before it could start the check", .{ c.name, seconds(deadline_ms) });
+            try fmt_rt.allocPrint(alloc, "{s} was not checked: doctor reached its {d} s limit before it could start the check", .{ c.name, seconds(deadline_ms) });
         try appendMcpCheck(checks, alloc, .fail, detail, "show", c.name);
         return timed_out;
     }
     if (c.stopped.load(.acquire)) {
         const tenths = @divTrunc(c.stopped_after_ms + 50, 100);
-        try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} did not answer in {d}.{d} s, when doctor's {d} s limit ended", .{ c.name, @divTrunc(tenths, 10), @mod(tenths, 10), seconds(deadline_ms) }), "show", c.name);
+        try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} did not answer in {d}.{d} s, when doctor's {d} s limit ended", .{ c.name, @divTrunc(tenths, 10), @mod(tenths, 10), seconds(deadline_ms) }), "show", c.name);
         return timed_out;
     }
     if (c.spawn_error) |err| {
-        try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} could not be checked: fx could not start a check ({s})", .{ c.name, @errorName(err) }), "show", c.name);
+        try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} could not be checked: fx could not start a check ({s})", .{ c.name, @errorName(err) }), "show", c.name);
         return failed;
     }
     const term = c.term orelse {
-        try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} could not be checked: fx lost its check", .{c.name}), "show", c.name);
+        try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} could not be checked: fx lost its check", .{c.name}), "show", c.name);
         return failed;
     };
     if (term != .exited) {
@@ -555,21 +607,21 @@ fn serverChildCheck(checks: *std.ArrayList(Check), alloc: Allocator, c: *const P
         return failed;
     }
     const parsed = c.status.?.result() catch {
-        try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s}: fx could not read its check", .{c.name}), "show", c.name);
+        try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s}: fx could not read its check", .{c.name}), "show", c.name);
         return failed;
     };
     const word = std.meta.stringToEnum(ChildWord, parsed.status) orelse return wordFailure(checks, alloc, c.name, parsed.status, parsed.err);
     switch (word) {
         .ready => {
-            try appendCheck(checks, alloc, "mcp", .ok, try alloc.print("{s} ready, {d} tool{s}", .{ c.name, parsed.tools, if (parsed.tools == 1) "" else "s" }), null);
+            try appendCheck(checks, alloc, "mcp", .ok, try fmt_rt.allocPrint(alloc, "{s} ready, {d} tool{s}", .{ c.name, parsed.tools, if (parsed.tools == 1) "" else "s" }), null);
             return .{ .connection = .ready, .authentication = .ok };
         },
         .needs_login => {
-            try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} needs sign-in", .{c.name}), "login", c.name);
+            try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} needs sign-in", .{c.name}), "login", c.name);
             return .{ .connection = .failed, .authentication = .needs_login };
         },
         .connecting, .retrying, .not_started => {
-            try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} did not start", .{c.name}), "show", c.name);
+            try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} did not start", .{c.name}), "show", c.name);
             return failed;
         },
         .saved_login => return .{ .connection = .not_checked },
@@ -595,7 +647,7 @@ const ChildWord = enum {
 };
 
 fn wordFailure(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, word: []const u8, err: ?[]const u8) !Found {
-    try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} {s}: {s}", .{ name, word, err orelse "no detail" }), "show", name);
+    try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} {s}: {s}", .{ name, word, err orelse "no detail" }), "show", name);
     return .{ .connection = .failed };
 }
 
@@ -612,11 +664,11 @@ pub fn serverStatusChecks(checks: *std.ArrayList(Check), alloc: Allocator, statu
 
 fn statusLine(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error!?struct { CheckStatus, []u8 } {
     return switch (s.state) {
-        .idle => if (readsAsOption(s.name)) .{ .warn, try alloc.print("{s} was not checked: fx mcp show reads a name that starts with \"-\" as an option", .{s.name}) } else null,
-        .waiting_for_approval => .{ .warn, try alloc.print("{s} is waiting for approval", .{s.name}) },
-        .missing_env, .invalid_env => .{ .fail, try alloc.print("{s} needs {s}", .{ s.name, s.missing orelse "an environment variable" }) },
-        .unsupported => .{ .warn, try alloc.print("{s} uses a transport fx does not support", .{s.name}) },
-        .failed => .{ .fail, try alloc.print("{s} failed: {s}", .{ s.name, s.last_error orelse "no detail" }) },
+        .idle => if (readsAsOption(s.name)) .{ .warn, try fmt_rt.allocPrint(alloc, "{s} was not checked: fx mcp show reads a name that starts with \"-\" as an option", .{s.name}) } else null,
+        .waiting_for_approval => .{ .warn, try fmt_rt.allocPrint(alloc, "{s} is waiting for approval", .{s.name}) },
+        .missing_env, .invalid_env => .{ .fail, try fmt_rt.allocPrint(alloc, "{s} needs {s}", .{ s.name, s.missing orelse "an environment variable" }) },
+        .unsupported => .{ .warn, try fmt_rt.allocPrint(alloc, "{s} uses a transport fx does not support", .{s.name}) },
+        .failed => .{ .fail, try fmt_rt.allocPrint(alloc, "{s} failed: {s}", .{ s.name, s.last_error orelse "no detail" }) },
         .connecting, .ready, .retrying, .rejected, .disabled => null,
     };
 }
@@ -625,14 +677,14 @@ fn statusFix(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error![]u8 {
     if (readsAsOption(s.name)) {
         const file = try configFile(alloc, s);
         defer alloc.free(file);
-        return alloc.print("rename the server in {s} so its name does not start with \"-\"", .{file});
+        return fmt_rt.allocPrint(alloc, "rename the server in {s} so its name does not start with \"-\"", .{file});
     }
     return switch (s.state) {
         .waiting_for_approval => mcpCommand(alloc, "approve", s.name),
         .missing_env, .invalid_env => {
             const variable = if (s.missing) |name| try command_lex.quoteWord(alloc, name) else try alloc.dupe(u8, "the variable");
             defer alloc.free(variable);
-            return alloc.print("set {s}, then run fx doctor again", .{variable});
+            return fmt_rt.allocPrint(alloc, "set {s}, then run fx doctor again", .{variable});
         },
         .unsupported => {
             const quoted = try command_lex.quoteWord(alloc, s.name);
@@ -640,9 +692,9 @@ fn statusFix(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error![]u8 {
             if (s.source == .mod) {
                 const file = try configFile(alloc, s);
                 defer alloc.free(file);
-                return alloc.print("give {s} a stdio command or an HTTP URL in {s}", .{ quoted, file });
+                return fmt_rt.allocPrint(alloc, "give {s} a stdio command or an HTTP URL in {s}", .{ quoted, file });
             }
-            return alloc.print("give {s} a stdio command or an HTTP URL, or run fx mcp remove {s}", .{ quoted, quoted });
+            return fmt_rt.allocPrint(alloc, "give {s} a stdio command or an HTTP URL, or run fx mcp remove {s}", .{ quoted, quoted });
         },
         .idle, .failed, .connecting, .ready, .retrying, .rejected, .disabled => mcpCommand(alloc, "show", s.name),
     };
@@ -652,7 +704,7 @@ fn configFile(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error![]u8 {
     return switch (s.source) {
         .workspace => alloc.dupe(u8, ".mcp.json"),
         .profile, .acp => alloc.dupe(u8, profile_paths.displayText("~/.fx/mcp.json")),
-        .mod => alloc.print("{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), s.mod_name orelse "unknown" }),
+        .mod => fmt_rt.allocPrint(alloc, "{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), s.mod_name orelse "unknown" }),
     };
 }
 
@@ -662,12 +714,12 @@ pub fn ghCheck(checks: *std.ArrayList(Check), alloc: Allocator, probe: ?*const P
     if (p.spawn_error) |err| {
         const why = "fx pr --create and fx issue --create need it";
         if (err == error.FileNotFound) {
-            return appendStaticFix(checks, alloc, "gh", .warn, try alloc.print("GitHub CLI not found on PATH; {s}", .{why}), "install gh from https://cli.github.com");
+            return appendStaticFix(checks, alloc, "gh", .warn, try fmt_rt.allocPrint(alloc, "GitHub CLI not found on PATH; {s}", .{why}), "install gh from https://cli.github.com");
         }
-        return appendStaticFix(checks, alloc, "gh", .warn, try alloc.print("GitHub CLI could not start ({s}); {s}", .{ @errorName(err), why }), "gh --version");
+        return appendStaticFix(checks, alloc, "gh", .warn, try fmt_rt.allocPrint(alloc, "GitHub CLI could not start ({s}); {s}", .{ @errorName(err), why }), "gh --version");
     }
     if (p.stopped.load(.acquire)) {
-        return appendStaticFix(checks, alloc, "gh", .warn, try alloc.print("gh repo view did not answer in {d} s", .{seconds(deadline_ms)}), see_why);
+        return appendStaticFix(checks, alloc, "gh", .warn, try fmt_rt.allocPrint(alloc, "gh repo view did not answer in {d} s", .{seconds(deadline_ms)}), see_why);
     }
     const term = p.term orelse return appendStaticFix(checks, alloc, "gh", .warn, try alloc.dupe(u8, "gh repo view gave no result"), see_why);
     debug_trace.logf("doctor", "gh repo view ended {f}", .{term});
@@ -772,19 +824,49 @@ test "deadline override accepts only a bounded number that is not negative" {
     try std.testing.expectEqual(@as(i64, 2), seconds(1_001));
 }
 
-test "a catalog request still out at the deadline is cancelled and joined before wait returns" {
-    const Hung = struct {
-        returned: std.atomic.Value(bool) = .init(false),
-        fn fetch(raw: ?*anyopaque, _: Allocator, input: gateway_provider.CliModelCatalogInput) gateway_provider.CliModelCatalogResult {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            while (!input.cancel_flag.?.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
-            self.returned.store(true, .release);
-            return .{ .failure = .{ .access = .init(input.access), .anonymous_fallback_used = false, .failure = .{ .category = .cancellation } } };
-        }
-    };
-    var hung: Hung = .{};
+const HungCatalog = struct {
+    returned: std.atomic.Value(bool) = .init(false),
+    fn fetch(raw: ?*anyopaque, _: Allocator, input: gateway_provider.CliModelCatalogInput) gateway_provider.CliModelCatalogResult {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        while (!input.cancel_flag.?.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        self.returned.store(true, .release);
+        return .{ .failure = .{ .access = .init(input.access), .anonymous_fallback_used = false, .failure = .{ .category = .cancellation } } };
+    }
+};
+
+test "a terminal hang-up ends doctor's wait long before its deadline and starts no other check" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var hung: HungCatalog = .{};
     var probe: CatalogProbe = .{
-        .provider = .{ .context = &hung, .fetch_fn = Hung.fetch },
+        .provider = .{ .context = &hung, .fetch_fn = HungCatalog.fetch },
+        .access = .{ .public_only = .no_credential },
+        .endpoint = "",
+        .model = "m",
+    };
+    probe.start();
+    try std.testing.expect(probe.start_error == null);
+    var hung_up = std.atomic.Value(bool).init(true);
+    const alloc = std.heap.c_allocator;
+    var waiters: std.Io.Group = .init;
+    var processes: std.ArrayList(*ProcessProbe) = .empty;
+    const queued = [_]mcp_runtime.Status{.{ .name = "queued", .source = .profile, .transport = .stdio, .state = .idle }};
+    const far = io_mod.milliTimestamp() + 60_000;
+    var servers = try startServerChildren(alloc, &waiters, &processes, &queued, "/nonexistent/fx", far, 60_000, 4, &hung_up);
+    try std.testing.expectEqual(@as(usize, 0), servers.next);
+    try std.testing.expect(try startGh(alloc, &waiters, &processes, &hung_up) == null);
+    const started = io_mod.milliTimestamp();
+    try std.testing.expect(wait(far, &probe, processes.items, &waiters, &servers, &hung_up) == null);
+    try std.testing.expect(io_mod.milliTimestamp() - started < reap_grace_ms);
+    try std.testing.expect(hung.returned.load(.acquire));
+    try std.testing.expect(!probe.in_time);
+    try std.testing.expect(processes.items[0].not_started);
+    try std.testing.expectEqual(@as(std.posix.pid_t, 0), processes.items[0].pid);
+}
+
+test "a catalog request still out at the deadline is cancelled and joined before wait returns" {
+    var hung: HungCatalog = .{};
+    var probe: CatalogProbe = .{
+        .provider = .{ .context = &hung, .fetch_fn = HungCatalog.fetch },
         .access = .{ .public_only = .no_credential },
         .endpoint = "",
         .model = "m",
@@ -793,7 +875,7 @@ test "a catalog request still out at the deadline is cancelled and joined before
     try std.testing.expect(probe.start_error == null);
     var waiters: std.Io.Group = .init;
     const started = io_mod.milliTimestamp();
-    try std.testing.expect(wait(started + 50, &probe, &.{}, &waiters, null) == null);
+    try std.testing.expect(wait(started + 50, &probe, &.{}, &waiters, null, &terminal_open) == null);
     try std.testing.expect(hung.returned.load(.acquire));
     try std.testing.expect(probe.task == null);
     try std.testing.expect(!probe.in_time);
@@ -832,7 +914,7 @@ test "a child still running at the deadline is killed with its group and its wai
     const probe = try ProcessProbe.create(alloc, "hung", &.{ "/bin/sh", "-c", "sleep 30 & sleep 30" }, &reader);
     probe.spawn(&waiters, null);
     const started = io_mod.milliTimestamp();
-    try std.testing.expect(wait(started + 50, null, &.{probe}, &waiters, null) == null);
+    try std.testing.expect(wait(started + 50, null, &.{probe}, &waiters, null, &terminal_open) == null);
     try std.testing.expect(io_mod.milliTimestamp() - started < 50 + reap_grace_ms);
     try std.testing.expect(probe.done.load(.acquire));
     try std.testing.expect(probe.stopped.load(.acquire));
@@ -856,7 +938,7 @@ test "a child still running at the deadline is killed with its group and its wai
 
 fn spawnAwaitingPid(alloc: Allocator, probe: *ProcessProbe, waiters: *std.Io.Group, dir: std.Io.Dir, name: []const u8) !std.posix.pid_t {
     probe.spawn(waiters, null);
-    errdefer _ = wait(io_mod.milliTimestamp(), null, &.{probe}, waiters, null);
+    errdefer _ = wait(io_mod.milliTimestamp(), null, &.{probe}, waiters, null, &terminal_open);
     for (0..2_000) |_| {
         if (dir.readFileAlloc(io_mod.getIo(), name, alloc, .limited(32))) |text| {
             defer alloc.free(text);
@@ -909,7 +991,7 @@ test "a waiter blocked by a process that left the group is cancelled after the g
     const escaped = try spawnAwaitingPid(alloc, probe, &waiters, tmp.dir, "escaped.pid");
     defer std.posix.kill(escaped, .KILL) catch {};
     const started = io_mod.milliTimestamp();
-    try std.testing.expect(wait(started + 50, null, &.{probe}, &waiters, null) == null);
+    try std.testing.expect(wait(started + 50, null, &.{probe}, &waiters, null, &terminal_open) == null);
     const took = io_mod.milliTimestamp() - started;
     try std.testing.expect(probe.done.load(.acquire));
     try std.testing.expect(probe.term.? == .exited);
@@ -962,10 +1044,10 @@ test "a server whose name fx mcp would read as an option gets no child and a ren
     var waiters: std.Io.Group = .init;
     var processes: std.ArrayList(*ProcessProbe) = .empty;
     defer processes.deinit(std.heap.c_allocator);
-    var servers = try startServerChildren(std.heap.c_allocator, &waiters, &processes, &statuses, "/nonexistent/fx", 0, 5_000, 4);
+    var servers = try startServerChildren(std.heap.c_allocator, &waiters, &processes, &statuses, "/nonexistent/fx", 0, 5_000, 4, &terminal_open);
     try std.testing.expectEqual(@as(usize, 1), processes.items.len);
     try std.testing.expectEqualStrings("normal", processes.items[0].name);
-    try std.testing.expect(wait(0, null, processes.items, &waiters, &servers) == null);
+    try std.testing.expect(wait(0, null, processes.items, &waiters, &servers, &terminal_open) == null);
     try std.testing.expect(processes.items[0].not_started);
 }
 
@@ -1212,7 +1294,7 @@ test "a check killed at the deadline takes with it what it started in a group of
     var server_alive = true;
     defer if (server_alive) std.posix.kill(server, .KILL) catch {};
     const started = io_mod.milliTimestamp();
-    try std.testing.expect(wait(started + 50, null, &.{probe}, &waiters, null) == null);
+    try std.testing.expect(wait(started + 50, null, &.{probe}, &waiters, null, &terminal_open) == null);
     try std.testing.expect(io_mod.milliTimestamp() - started < 50 + reap_grace_ms);
     try std.testing.expect(probe.stopped.load(.acquire));
     var gone = false;
@@ -1285,22 +1367,22 @@ test "an ending signal during the fan-out stops what started, starts nothing mor
     var waited = false;
     var servers_opt: ?*ServerChecks = null;
     errdefer if (!waited) {
-        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, servers_opt);
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, servers_opt, &terminal_open);
     };
     defer killUnreaped(first.pid, &first.done);
     try processes.append(alloc, first);
     recordStopSignal(.TERM);
     const later = [_]mcp_runtime.Status{.{ .name = "later", .source = .profile, .transport = .stdio, .state = .idle }};
-    var servers = try startServerChildren(alloc, &waiters, &processes, &later, "/nonexistent/fx", io_mod.milliTimestamp() + 60_000, 60_000, 4);
+    var servers = try startServerChildren(alloc, &waiters, &processes, &later, "/nonexistent/fx", io_mod.milliTimestamp() + 60_000, 60_000, 4, &terminal_open);
     servers_opt = &servers;
     try std.testing.expectEqual(@as(usize, 0), servers.next);
-    try std.testing.expect(try startGh(alloc, &waiters, &processes) == null);
+    try std.testing.expect(try startGh(alloc, &waiters, &processes, &terminal_open) == null);
     const started = io_mod.milliTimestamp();
     const first_pids = [_]std.posix.pid_t{first.pid};
     var watchdog: StopWatchdog = .{ .pids = &first_pids };
     try watchdog.arm();
     defer _ = watchdog.disarm();
-    const stopped_by = wait(started + 60_000, null, processes.items, &waiters, &servers);
+    const stopped_by = wait(started + 60_000, null, processes.items, &waiters, &servers, &terminal_open);
     waited = true;
     try std.testing.expectEqual(std.posix.SIG.TERM, stopped_by.?);
     if (watchdog.disarm()) {
@@ -1328,11 +1410,11 @@ test "an early cleanup with server checks queued drops each one, starts none, an
     servers.startMore(&waiters, io_mod.milliTimestamp() + 30_000);
     var waited = false;
     errdefer if (!waited) {
-        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, &servers);
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, &servers, &terminal_open);
     };
     try std.testing.expectEqual(@as(usize, 2), servers.next);
     const started = io_mod.milliTimestamp();
-    const stopped_by = wait(started, null, processes.items, &waiters, &servers);
+    const stopped_by = wait(started, null, processes.items, &waiters, &servers, &terminal_open);
     waited = true;
     try std.testing.expect(stopped_by == null);
     try std.testing.expect(io_mod.milliTimestamp() - started < 500);
@@ -1365,13 +1447,13 @@ test "no more server checks run at once than the cap, and the next starts when o
     servers.startMore(&waiters, far);
     var waited = false;
     errdefer if (!waited) {
-        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, &servers);
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, &servers, &terminal_open);
     };
     try std.testing.expectEqual(@as(usize, 2), servers.next);
     servers.startMore(&waiters, far);
     try std.testing.expectEqual(@as(usize, 2), servers.next);
     const started = io_mod.milliTimestamp();
-    const stopped_by = wait(far, null, processes.items, &waiters, &servers);
+    const stopped_by = wait(far, null, processes.items, &waiters, &servers, &terminal_open);
     waited = true;
     try std.testing.expect(stopped_by == null);
     for (processes.items) |p| {
@@ -1408,7 +1490,7 @@ test "server checks still queued at the deadline are never started and say so" {
     var servers: ServerChecks = .{ .probes = processes.items, .cap = 1 };
     const started = io_mod.milliTimestamp();
     servers.startMore(&waiters, started + 100);
-    try std.testing.expect(wait(started + 100, null, processes.items, &waiters, &servers) == null);
+    try std.testing.expect(wait(started + 100, null, processes.items, &waiters, &servers, &terminal_open) == null);
     try std.testing.expect(processes.items[0].stopped.load(.acquire));
     const trace = try readTraceForTest(alloc, tmp);
     for (processes.items[1..]) |p| {
@@ -1453,7 +1535,7 @@ test "a queued check needs a share of the limit left to start, and one too late 
         try std.testing.expect(p.not_started and p.start_cutoff and p.done.load(.acquire));
         try std.testing.expectEqual(@as(std.posix.pid_t, 0), p.pid);
     }
-    try std.testing.expect(wait(now + 60_000, null, processes.items, &waiters, &servers) == null);
+    try std.testing.expect(wait(now + 60_000, null, processes.items, &waiters, &servers, &terminal_open) == null);
     try std.testing.expect(io_mod.milliTimestamp() - now < 1_000);
     const trace = try readTraceForTest(alloc, tmp);
     var checks: std.ArrayList(Check) = .empty;
@@ -1485,8 +1567,8 @@ test "a signal drops each queued check with a trace line, and gh is never starte
     for (names) |name| try processes.append(alloc, try ProcessProbe.create(alloc, name, &.{ "/bin/sh", "-c", "sleep 30" }, null));
     var servers: ServerChecks = .{ .probes = processes.items, .cap = 4 };
     recordStopSignal(.TERM);
-    try std.testing.expect(try startGh(alloc, &waiters, &processes) == null);
-    try std.testing.expectEqual(std.posix.SIG.TERM, wait(io_mod.milliTimestamp() + 60_000, null, processes.items, &waiters, &servers).?);
+    try std.testing.expect(try startGh(alloc, &waiters, &processes, &terminal_open) == null);
+    try std.testing.expectEqual(std.posix.SIG.TERM, wait(io_mod.milliTimestamp() + 60_000, null, processes.items, &waiters, &servers, &terminal_open).?);
     const trace = try readTraceForTest(alloc, tmp);
     for (names, processes.items) |name, p| {
         try std.testing.expect(p.not_started and !p.start_cutoff);
@@ -1605,6 +1687,10 @@ fn movedBytesWithin(timeout_ms: i32) bool {
 fn holdUntilForkerMovesMore(root: std.posix.pid_t) void {
     const forker = holding_forker orelse return;
     if (forker.pid != root or forker.stop_landed) return;
+    waitForMoves();
+}
+
+fn waitForMoves() void {
     var chunk: [64]u8 = undefined;
     while (movedBytesWithin(0)) {
         const n = std.posix.read(moved_fd, &chunk) catch return;
@@ -1692,10 +1778,17 @@ test "stopping a check that keeps starting processes in groups of their own leav
         try std.testing.expect(started_one);
         try std.testing.expect(probe.done.load(.acquire));
     }
+    const left = try recordedLeftAlive(alloc, tmp.dir);
+    if (left.alive != 0) std.debug.print("{d} of the {d} processes the forkers started were still alive {d} ms after the stops\n", .{ left.alive, left.started, forker_reap_ms });
+    try std.testing.expect(left.alive == 0);
+    try std.testing.expect(left.started > 0);
+}
+
+fn recordedLeftAlive(alloc: Allocator, dir: std.Io.Dir) !struct { started: usize, alive: usize } {
     var started: usize = 0;
     var alive: usize = 0;
     const reap_limit = io_mod.milliTimestamp() + forker_reap_ms;
-    var it = tmp.dir.iterate();
+    var it = dir.iterate();
     while (try it.next(io_mod.getIo())) |entry| {
         const pid = testing_pid.parse(entry.name) catch continue;
         started += 1;
@@ -1707,10 +1800,132 @@ test "stopping a check that keeps starting processes in groups of their own leav
             io_mod.sleep(5 * std.time.ns_per_ms);
         }
     }
-    const gone = alive == 0;
-    if (!gone) std.debug.print("{d} of the {d} processes the forkers started were still alive {d} ms after the stops\n", .{ alive, started, forker_reap_ms });
-    try std.testing.expect(gone);
-    try std.testing.expect(started > 0);
+    return .{ .started = started, .alive = alive };
+}
+
+const late_stop_rounds: usize = 10;
+const late_start_count: usize = 50;
+const late_start_count_arg = std.fmt.comptimePrint("{d}", .{late_start_count});
+
+var late_owner_dir: ?std.Io.Dir = null;
+var late_round: usize = 0;
+var late_stop_fired = false;
+
+fn lateOwnerPid(dir: std.Io.Dir, round: usize) ?std.posix.pid_t {
+    var prefix_buf: [32]u8 = undefined;
+    const prefix = std.mem.print(&prefix_buf, "owner-{d}-", .{round}) catch return null;
+    var it = dir.iterate();
+    while (it.next(io_mod.getIo()) catch null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
+        return testing_pid.parse(entry.name[prefix.len..]) catch null;
+    }
+    return null;
+}
+
+fn landLate(root: std.posix.pid_t) void {
+    _ = root;
+    if (late_stop_fired) return;
+    const dir = late_owner_dir orelse return;
+    const owner = lateOwnerPid(dir, late_round) orelse return;
+    late_stop_fired = true;
+    std.posix.kill(owner, .CONT) catch return;
+}
+
+fn holdWhileOwnerRuns(root: std.posix.pid_t) void {
+    _ = root;
+    const dir = late_owner_dir orelse return;
+    const owner = lateOwnerPid(dir, late_round) orelse return;
+    if (process_tree.processIsStopped(std.heap.c_allocator, owner) catch true) return;
+    waitForMoves();
+}
+
+test "a process a check started whose stop lands late leaves none of what it starts" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var checks: [late_stop_rounds]?*ProcessProbe = @splat(null);
+    defer killForkerLeftovers(tmp.dir, &checks);
+    test_after_stop = &landLate;
+    defer test_after_stop = null;
+    test_after_relisting = &holdWhileOwnerRuns;
+    defer test_after_relisting = null;
+    defer late_owner_dir = null;
+    defer moved_fd = -1;
+    const script =
+        \\use POSIX ();
+        \\use Fcntl;
+        \\$SIG{HUP} = "IGNORE";
+        \\my $go = 0;
+        \\my $owner = fork();
+        \\exit 1 unless defined $owner;
+        \\if (!$owner) {
+        \\    $SIG{CONT} = sub { $go = 1 };
+        \\    POSIX::setsid() or exit 1;
+        \\    sysopen(W, $ARGV[3], O_WRONLY | O_NONBLOCK) or exit 1;
+        \\    my $flags = fcntl(W, F_GETFL, 0);
+        \\    defined $flags and fcntl(W, F_SETFL, $flags & ~O_NONBLOCK) or exit 1;
+        \\    open(F, ">", "$ARGV[0]/$$") or exit 1;
+        \\    close F;
+        \\    open(F, ">", "$ARGV[0]/owner-$ARGV[2]-$$") or exit 1;
+        \\    close F;
+        \\    syswrite(W, "r", 1);
+        \\    select(undef, undef, undef, 0.005) until $go;
+        \\    for (1 .. $ARGV[1]) {
+        \\        my $pid = fork();
+        \\        exit 1 unless defined $pid;
+        \\        if (!$pid) { close W; sleep 30; exit 0 }
+        \\        open(F, ">", "$ARGV[0]/$pid") or exit 1;
+        \\        close F;
+        \\        setpgrp($pid, $pid);
+        \\        syswrite(W, "x", 1);
+        \\    }
+        \\    kill 'STOP', $$;
+        \\    1 while wait() != -1;
+        \\    exit 0;
+        \\}
+        \\1 while wait() != -1;
+    ;
+    for (&checks, 0..) |*check, round| {
+        var waiters: std.Io.Group = .init;
+        var moved_path_buf: [std.posix.PATH_MAX]u8 = undefined;
+        const moved_path = try std.mem.printSentinel(&moved_path_buf, "{s}/late-moved-{d}", .{ dir, round }, 0);
+        if (fifo_c.mkfifo(moved_path, 0o600) != 0) return error.PipeFailed;
+        defer _ = std.c.unlink(moved_path);
+        const moved_read = std.c.open(moved_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true });
+        if (moved_read < 0) return error.PipeFailed;
+        defer _ = std.c.close(moved_read);
+        moved_fd = moved_read;
+        late_owner_dir = tmp.dir;
+        late_round = round;
+        late_stop_fired = false;
+        var round_buf: [16]u8 = undefined;
+        const round_arg = try std.mem.print(&round_buf, "{d}", .{round});
+        const argv = [_][]const u8{ "/usr/bin/perl", "-e", script, dir, late_start_count_arg, round_arg, moved_path };
+        const probe = try ProcessProbe.create(alloc, "late-owner", &argv, null);
+        probe.spawn(&waiters, null);
+        check.* = probe;
+        var waited = false;
+        errdefer if (!waited) {
+            killUnreaped(probe.pid, &probe.done);
+            waiters.cancel(io_mod.getIo());
+        };
+        var ready_byte: [1]u8 = undefined;
+        const ready = movedBytesWithin(@intCast(moves_wait_ms)) and (std.posix.read(moved_fd, &ready_byte) catch 0) == 1;
+        probe.stopped.store(true, .release);
+        stopTrees(&.{probe});
+        waiters.cancel(io_mod.getIo());
+        waited = true;
+        try std.testing.expect(ready);
+        try std.testing.expect(late_stop_fired);
+        try std.testing.expect(probe.done.load(.acquire));
+    }
+    const left = try recordedLeftAlive(alloc, tmp.dir);
+    if (left.alive != 0) std.debug.print("{d} of the {d} processes the late owners started were still alive {d} ms after the stops\n", .{ left.alive, left.started, forker_reap_ms });
+    try std.testing.expect(left.alive == 0);
+    try std.testing.expect(left.started > late_stop_rounds);
 }
 
 test "a check whose waiter has reaped it is not signalled again, and one it has not is ended" {
@@ -1744,4 +1959,19 @@ test "a check that has already exited does not hold up the stop of the others" {
     stopTrees(&.{&exited});
     try std.testing.expect(exited.stop_landed);
     try std.testing.expect(io_mod.milliTimestamp() - started < stop_land_ms);
+}
+
+test "a check holds at the process door once a close saved" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const HeldCheck = struct {
+        fn run() void {
+            const alloc = std.heap.c_allocator;
+            var waiters: std.Io.Group = .init;
+            const probe = ProcessProbe.create(alloc, "held", &.{ "/bin/sh", "-c", "exit 0" }, null) catch return;
+            defer alloc.destroy(probe);
+            probe.spawn(&waiters, null);
+            _ = wait(io_mod.milliTimestamp() + 5_000, null, &.{probe}, &waiters, null, &terminal_open);
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(HeldCheck.run, .{}));
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("fmt_rt.zig");
 const text_utils = @import("text_utils.zig");
 const url_authority = @import("url_authority.zig");
 
@@ -69,7 +70,8 @@ pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{
 
     const cut = text_utils.utf8BackwardBoundary(shown, max_shown_bytes);
     const ellipsis: []const u8 = if (cut < shown.len) "…" else "";
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s}={s}{s} is ignored: {s}. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
         .{ env_name, shown[0..cut], ellipsis, refusal.reason() },
     );
@@ -77,7 +79,7 @@ pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{
 
 fn appendRedacted(alloc: Allocator, out: *std.ArrayList(u8), value: []const u8) error{OutOfMemory}!void {
     const scheme_end = if (std.mem.find(u8, value, "://")) |at|
-        (if (isScheme(value[0..at])) at + "://".len else 0)
+        (if (text_utils.isUriScheme(value[0..at])) at + "://".len else 0)
     else
         0;
     try out.appendSlice(alloc, value[0..scheme_end]);
@@ -87,14 +89,6 @@ fn appendRedacted(alloc: Allocator, out: *std.ArrayList(u8), value: []const u8) 
         rest_start = scheme_end + at + 1;
     }
     try appendQueryRedacted(alloc, out, value[rest_start..]);
-}
-
-fn isScheme(text: []const u8) bool {
-    if (text.len == 0 or !std.ascii.isAlphabetic(text[0])) return false;
-    for (text[1..]) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and byte != '+' and byte != '-' and byte != '.') return false;
-    }
-    return true;
 }
 
 fn appendQueryRedacted(alloc: Allocator, out: *std.ArrayList(u8), rest: []const u8) error{OutOfMemory}!void {
@@ -318,17 +312,19 @@ test "warningText caps a long value at 200 bytes on a character boundary" {
 }
 
 test "decide and warningText keep their rules on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzGatewayBaseUrl, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "http://127.0.0.1:8080",
-            "http://user:pw@127.0.0.1",
-            "user:pw@host?next=https://x",
-            "https:/example.com/v1?token=abc&next=https://other.com",
-            "http://127.0.0.1:8080/v1\r\nX-Injected: 1",
-            "Svn+SSH.v-2://u@h/x?k#f",
-        }) ++ @import("fuzz_corpus").gateway_base_url.*),
-    });
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 7 }}, &.{.{ .int = 15 }} };
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "",
+        "http://127.0.0.1:8080",
+        "http://user:pw@127.0.0.1",
+        "http://user:pw@127.0.0.1:8080",
+        "user:pw@host?next=https://x",
+        "https:/example.com/v1?token=abc&next=https://other.com",
+        "http://127.0.0.1:8080/v1\r\nX-Injected: 1",
+        "Svn+SSH.v-2://u@h/x?k#f",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzGatewayBaseUrl, &seeds);
+    try std.testing.fuzz({}, fuzzGatewayBaseUrl, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gateway_base_url.*) });
 }
 
 test "every saved input of the gateway_base_url fuzz target starts with the length of the bytes it holds" {
@@ -347,6 +343,13 @@ fn fuzzGatewayBaseUrl(_: void, smith: *std.testing.Smith) anyerror!void {
             try std.testing.expectEqualStrings(raw, value);
             try std.testing.expect(!url_authority.hasSpaceOrControl(value));
             try std.testing.expect(std.ascii.startsWithIgnoreCase(value, "http://"));
+            const uri = try std.Uri.parse(value);
+            try std.testing.expect(uri.user == null);
+            try std.testing.expect(uri.password == null);
+            try std.testing.expect(uri.port != null);
+            var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+            const host = try (uri.host orelse return error.TestUnexpectedResult).toRaw(&host_buf);
+            try std.testing.expect(isLoopbackHost(host));
         },
         .refused => |refusal| {
             const text = try warningText(alloc, raw, refusal);

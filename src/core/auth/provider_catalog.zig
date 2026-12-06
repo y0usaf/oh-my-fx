@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const model_provider = @import("../config/model_provider.zig");
 const types = @import("../shared/types.zig");
 
@@ -73,6 +74,7 @@ pub const provider_name_list: []const u8 = blk: {
 
 pub fn parse(value: []const u8) ?model_provider.ProviderId {
     for (&entries) |*entry| {
+        if (entry.id == .google and !experiments.on(.google)) continue;
         if (std.ascii.eqlIgnoreCase(value, entry.slug)) return entry.id;
         for (entry.aliases) |alias| if (std.ascii.eqlIgnoreCase(value, alias)) return entry.id;
     }
@@ -130,4 +132,13 @@ test "the catalog names its providers in its own order" {
     try std.testing.expectEqualStrings("vercel|google|codex|grok", slug_choices);
     try std.testing.expectEqualStrings("gateway, google, codex, grok", provider_name_list);
     for (provider_names, entries) |name, entry| try std.testing.expect(model_provider.parse(name).?.eql(entry.id));
+}
+
+test "with experimental.google off, google is no sign-in name" {
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    try std.testing.expect(parse("google") == null);
+    try std.testing.expect(parse("Google") == null);
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, parse("vercel").?);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, parse("codex").?);
 }

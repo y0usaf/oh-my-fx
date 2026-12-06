@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const config_write = @import("config_write.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -24,7 +25,7 @@ pub const ParseError = error{ InvalidConsent, OutOfMemory };
 pub const WriteError = Allocator.Error || error{WriteFailed};
 
 pub fn repoKey(arena: Allocator, user_id: []const u8, canonical_root: []const u8) Allocator.Error![]const u8 {
-    const digest = sha256.hexDigest(try arena.print("{s}\n{s}", .{ user_id, canonical_root }));
+    const digest = sha256.hexDigest(try fmt_rt.allocPrint(arena, "{s}\n{s}", .{ user_id, canonical_root }));
     return arena.dupe(u8, digest[0..16]);
 }
 

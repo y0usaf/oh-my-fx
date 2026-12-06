@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const types = @import("../core/shared/types.zig");
@@ -63,7 +64,7 @@ pub const Projection = struct {
                 const attempts = try std.math.add(usize, self.ids.count(), 1);
                 for (0..attempts) |attempt| {
                     var buffer: [max_id_bytes]u8 = undefined;
-                    const candidate = try std.mem.print(&buffer, "fx_{s}_{d}", .{ &hex, attempt });
+                    const candidate = try fmt_rt.bufPrint(&buffer, "fx_{s}_{d}", .{ &hex, attempt });
                     if (self.ids.contains(candidate)) {
                         if (opaque_history) return error.ProtectedToolCallId;
                         continue;
@@ -398,14 +399,17 @@ fn fuzzReplyIds(_: void, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "reply call ids stay usable, new, and the provider's own when they can" {
-    try std.testing.fuzz({}, fuzzReplyIds, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "\x02dup\x03dup\x01\x03dup\x01\x03dup",
-            "\x01\x09fx_call_1\x04\x01\x00\x01\x09fx_call_1\x00",
-            "\x02\x10functions.read:0\x02 \t\x03\x01\x04bad\xff\x01\x00",
-        }) ++ @import("fuzz_corpus").reply_call_ids.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const some = comptime fuzz_seed.value(bool, true);
+    const none = comptime fuzz_seed.value(bool, false);
+    const seeds = [_][]const u8{
+        "",
+        fuzz_seed.encode(&.{ .{ .int = 2 }, .{ .bytes = "dup" }, .{ .bytes = "dup" }, .{ .int = 3 }, some, .{ .bytes = "dup" }, none, some, .{ .bytes = "dup" } }),
+        fuzz_seed.encode(&.{ .{ .int = 1 }, .{ .bytes = "fx_call_1" }, .{ .int = 4 }, some, .{ .bytes = "" }, some, .{ .bytes = "fx_call_1" }, none, none }),
+        fuzz_seed.encode(&.{ .{ .int = 2 }, .{ .bytes = "functions.read:0" }, .{ .bytes = " \t" }, .{ .int = 3 }, some, .{ .bytes = "bad\xff" }, some, .{ .bytes = "" }, none }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzReplyIds, &seeds);
+    try std.testing.fuzz({}, fuzzReplyIds, .{ .corpus = &(seeds ++ @import("fuzz_corpus").reply_call_ids.*) });
 }
 
 fn reply_ids_allocation_case(alloc: std.mem.Allocator) !void {

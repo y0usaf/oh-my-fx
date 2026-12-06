@@ -2,7 +2,7 @@
 
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -81,6 +81,7 @@ ParentApproval parent-approval-mutation-no-fallback deadlock
 ParentApproval parent-approval-mutation-note-lost deadlock
 ParentApproval parent-approval-mutation-no-nudge deadlock
 ParentApproval parent-approval-mutation-acp-no-ask temporal
+ParentApproval parent-approval-mutation-refuse-first StopSavesCancelled
 QuestionRoute question-route -
 QuestionRoute question-route-deep -
 QuestionRoute question-route-today NoChildAsksUser

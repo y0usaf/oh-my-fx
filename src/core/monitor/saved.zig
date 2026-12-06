@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -32,7 +33,7 @@ fn recordPath(alloc: Allocator, home: []const u8, session_id: []const u8) ![]u8 
     for (session_id) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return error.InvalidSessionId;
     }
-    const name = try alloc.print("{s}.json", .{session_id});
+    const name = try fmt_rt.allocPrint(alloc, "{s}.json", .{session_id});
     defer alloc.free(name);
     return profile_paths.rootPath(alloc, home, &.{ folder_name, name });
 }

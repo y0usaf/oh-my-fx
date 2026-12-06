@@ -311,7 +311,7 @@ try {
       await runPrompt(
         agent,
         "say ok",
-        "okUltrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n",
+        "ok\n\nUltrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n",
       );
       assert.equal(gateway.state.chatBodies.length, 1);
       assertUltrafastRoute(gateway.state.chatBodies[0]);

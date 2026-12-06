@@ -23,13 +23,16 @@ import {
   needsProcessSnapshot,
   REPO_ROOT,
   runFx,
+  runTeardownSync,
 } from "../evals/eval-helpers";
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
-import { firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
-import { rootSessionIds, savedSessionIds, storeRoot } from "./saved-sessions";
+import { endedJsonlLineTexts, firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import {
   buildObservedCommand,
+  buildTmuxLaunchCommand,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
@@ -37,6 +40,7 @@ import {
   isVolatileTokenStatusRow,
   lastComposerLine,
   localCreditsEnv,
+  MIRRORED_ENV_KEYS,
   paneExitMatches,
   paneStatusFromTmux,
   parseSingleChildPid,
@@ -56,11 +60,16 @@ const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
 ]);
 const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_AI_GATEWAY_API_KEY",
+  "FX_TEST_DOCTOR_BEARER_UNSET",
+  "FX_TEST_HDR_MOD_UNSET",
+  "FX_TEST_HDR_SETTINGS_UNSET",
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
+  "FX_TEST_MOD_HEADER_UNSET",
   "FX_TEST_SETTINGS_TEAM",
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",
   "FX_TEST_TERM",
+  "FX_TEST_VAULT_TOKEN",
 ]);
 const tmuxFxTest = test.skipIf(!tmuxAvailable() || !existsSync(FX_BIN));
 const HELD_ENV_REPLY = "NO_HOLD_REACHED_FX";
@@ -522,6 +531,43 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
   }
 });
 
+tmuxTest("a tmux server that TmuxSession starts holds FX_SOUND=0 when the tests run with FX_SOUND=max", async () => {
+  const socketName = `fx-sound-server-${process.pid}-${Date.now()}`;
+  const original = { FX_SOUND: process.env.FX_SOUND, TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
+  process.env.FX_SOUND = "max";
+  delete process.env.TMUX;
+  delete process.env.TMUX_PANE;
+  let session: TmuxSession | null = null;
+  try {
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 100, socketName });
+    const global = execFileSync("tmux", ["-L", socketName, "show-environment", "-g", "FX_SOUND"], { encoding: "utf8" });
+    expect(global.trim()).toBe("FX_SOUND=0");
+  } finally {
+    await session?.kill();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except FX_SOUND", () => {
+  const text = readFileSync(join(REPO_ROOT, "src", "core", "config", "env_settings.zig"), "utf8");
+  const settings = new Set<string>();
+  for (const match of text.matchAll(/"(FX_[A-Z0-9_]+)"/g)) {
+    if (!match[1]!.startsWith("FX_TEST_")) settings.add(match[1]!);
+  }
+  expect(settings).toContain("FX_PROVIDER_ORDER");
+  expect(settings).toContain("FX_SOUND");
+  settings.delete("FX_SOUND");
+  const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
+  expect([...settings].filter((name) => !unset.has(name)).sort()).toEqual([]);
+  expect(MIRRORED_ENV_KEYS.filter((name) => unset.has(name))).toEqual([]);
+});
+
 test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () => {
   const src = join(REPO_ROOT, "src");
   const switches = new Set<string>();
@@ -876,21 +922,24 @@ test("fxChildEnv drops every name on the unset list and keeps the caller's own",
   const inherited: Record<string, string> = { PATH: "/usr/bin" };
   for (const key of DEFAULT_UNSET_ENV_KEYS) inherited[key] = `stale-${key.toLowerCase()}`;
 
-  expect(fxChildEnv({}, { inherited })).toEqual({ PATH: "/usr/bin" });
+  expect(fxChildEnv({}, { inherited })).toEqual({ PATH: "/usr/bin", FX_SOUND: "0" });
   expect(fxChildEnv({ HOME: "/Users/example", FX_HOME: "/Users/example/profile", NO_COLOR: undefined }, { inherited })).toEqual({
     PATH: "/usr/bin",
+    FX_SOUND: "0",
     HOME: "/Users/example",
     FX_HOME: "/Users/example/profile",
     NO_COLOR: undefined,
   });
   expect(fxChildEnv({}, { inherited, keepCredentials: true })).toEqual({
     PATH: "/usr/bin",
+    FX_SOUND: "0",
     AI_GATEWAY_API_KEY: "stale-ai_gateway_api_key",
     VERCEL_OIDC_TOKEN: "stale-vercel_oidc_token",
     VERCEL_TOKEN: "stale-vercel_token",
   });
   expect(DEFAULT_UNSET_ENV_KEYS).toContain("FX_TEST_RECOVERY_RETRY_BUDGET_MS");
   expect(fxChildEnv({ FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500" }, { inherited }).FX_TEST_RECOVERY_RETRY_BUDGET_MS).toBe("1500");
+  expect(DEFAULT_UNSET_ENV_KEYS).toEqual(expect.arrayContaining(["FX_PROVIDER_ORDER", "FX_PROVIDER_STRICT", "FX_REVIEW_MODEL"]));
   expect(inherited.FX_TEST_SHELL_YIELD_HELD).toBe("stale-fx_test_shell_yield_held");
 });
 
@@ -982,19 +1031,23 @@ test.skipIf(!existsSync(FX_BIN))(
   "runFx passes FX_HOME to fx only when the test sets it",
   async () => {
     const previous = process.env.FX_HOME;
-    const home = createIsolatedTestHome();
-    const fxHome = createIsolatedTestHome();
-    writeFileSync(join(fxHome, "settings.json"), '{"update_channel":"dev"}\n');
-    process.env.FX_HOME = fxHome;
-    const env = {
-      HOME: home,
-      AI_GATEWAY_API_KEY: undefined,
-      VERCEL_OIDC_TOKEN: undefined,
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_SOUND: "0",
-    };
+    let home: string | undefined;
+    let fxHome: string | undefined;
+    let bodyFailed = false;
 
     try {
+      home = createIsolatedTestHome();
+      fxHome = createIsolatedTestHome();
+      writeFileSync(join(fxHome, "settings.json"), '{"update_channel":"dev"}\n');
+      process.env.FX_HOME = fxHome;
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_SOUND: "0",
+      };
+
       const inherited = await runFx(["status", "--json"], { env });
       expect(inherited.code).toBe(0);
       expect(JSON.parse(inherited.stdout).update_channel).toBe("stable");
@@ -1002,11 +1055,24 @@ test.skipIf(!existsSync(FX_BIN))(
       const passed = await runFx(["status", "--json"], { env: { ...env, FX_HOME: fxHome } });
       expect(passed.code).toBe(0);
       expect(JSON.parse(passed.stdout).update_channel).toBe("dev");
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      if (previous === undefined) delete process.env.FX_HOME;
-      else process.env.FX_HOME = previous;
-      cleanupIsolatedTestHome(fxHome);
-      cleanupIsolatedTestHome(home);
+      runTeardownSync(
+        [
+          [
+            "restore FX_HOME",
+            () => {
+              if (previous === undefined) delete process.env.FX_HOME;
+              else process.env.FX_HOME = previous;
+            },
+          ],
+          ["cleanup fxHome", () => { if (fxHome) cleanupIsolatedTestHome(fxHome); }],
+          ["cleanup home", () => { if (home) cleanupIsolatedTestHome(home); }],
+        ],
+        bodyFailed,
+      );
     }
   },
 );
@@ -1029,7 +1095,7 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "• Gateway error · retrying (try 2) · 3s\n\n┃",
     "  Gateway error · retrying (try 2) · 3s\n\n┃",
     "• Gateway error · retrying (try 4) · 1m 20s\n\n┃",
-    "⚠ Connection lost · next try in 4s · attempt 1 · 3s\n\n┃",
+    "⚠ Connection lost · retrying in 4s (try 2) · 3s\n\n┃",
   ];
   for (const pane of unsettledPanes) {
     expect({ pane, settled: turnSettled(pane) }).toEqual({ pane, settled: false });
@@ -1054,8 +1120,16 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
 function wrapCut(text: string, maxWidth: number): string {
   if (text.length <= maxWidth) return text;
   const prefix = text.slice(0, maxWidth);
+  if (text[maxWidth] === " ") {
+    const kept = prefix.replace(/[ \t]+$/, "");
+    return kept.length > 0 ? kept : prefix;
+  }
   const lastSpace = Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\t"));
-  if (lastSpace > 0) return text.slice(0, lastSpace);
+  if (lastSpace > 0) {
+    const cut = text.slice(0, lastSpace);
+    const kept = cut.replace(/[ \t]+$/, "");
+    return kept.length > 0 ? kept : cut;
+  }
   return prefix;
 }
 
@@ -1113,11 +1187,11 @@ test("FXC-2117: turnSettled is false for every recovery.zig live row across blin
   const clocks = ["1s", "1m 12s", "1h 02m"];
 
   const warningRows: Array<{ name: string; label: string; shortLabel?: string }> = [
-    { name: "waiting Offline (no attempt)", label: "⚠ Offline · next try in 12s" },
+    { name: "waiting Offline", label: "⚠ Offline · retrying in 12s (try 2)" },
     ...reasons.flatMap((reason) =>
       clocks.map((clock) => ({
         name: `waiting ${reason} (${clock})`,
-        label: `⚠ ${reason} · next try in ${clock} · attempt 2`,
+        label: `⚠ ${reason} · retrying in ${clock} (try 3)`,
       }))
     ),
     {
@@ -1134,7 +1208,7 @@ test("FXC-2117: turnSettled is false for every recovery.zig live row across blin
 
   const retryingRows: Array<{ name: string; label: string }> = [
     { name: "retrying compacting", label: "• Conversation too long · compacting, then retrying" },
-    { name: "retrying resuming", label: "• Resuming the interrupted request · attempt 2" },
+    { name: "retrying resuming", label: "• Resuming the interrupted request (try 2)" },
     { name: "retrying after_sign_in", label: "• Signed in · retrying (try 2)" },
     { name: "retrying after_user", label: "• Retrying (try 2)" },
     { name: "retrying after_content_filter", label: "• Blocked by the content filter · retrying (1/3)" },
@@ -1195,16 +1269,6 @@ test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily
       name: "needStatus too_long",
       label: "⚠ Still too long after compacting · press Esc and shorten your message",
       shortLabel: "⚠ Still too long · Esc, then shorten it",
-    },
-    {
-      name: "needStatus crash_loop",
-      label: "⚠ This request crashed fx twice · Enter to retry, Esc to cancel",
-      shortLabel: "⚠ Crashed fx twice · Enter retries, Esc cancels",
-    },
-    {
-      name: "needStatus stale",
-      label: "⚠ Interrupted more than a day ago · Enter to resume, Esc to cancel",
-      shortLabel: "⚠ Over a day old · Enter resumes, Esc cancels",
     },
   ];
 
@@ -1303,7 +1367,41 @@ test("parseEndedJsonlLines throws on a blank line inside the log", () => {
   expect(() => parseEndedJsonlLines('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
   expect(() => parseEndedJsonlLines('{"seq":1}\n\r\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
   expect(() => parseEndedJsonlLines('{"seq":1}\n   \n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines('\n{"seq":1}\n')).toThrow(/^blank line in a log fx ended: line 1$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines("\n")).toThrow(/^blank line in a log fx ended: line 1$/);
   expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\r\n{"seq":2}\r\n')).toEqual([{ seq: 1 }, { seq: 2 }]);
+});
+
+test("endedJsonlLineTexts gives each line of an ended log as text without its newline, and throws as parseEndedJsonlLines does", () => {
+  expect(endedJsonlLineTexts('{"seq":1}\n{"seq":2}\n')).toEqual(['{"seq":1}', '{"seq":2}']);
+  expect(endedJsonlLineTexts("")).toEqual([]);
+  expect(() => endedJsonlLineTexts('{"seq":1}\n{"se')).toThrow(/^torn last line in a log fx ended: /);
+  expect(() => endedJsonlLineTexts('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+});
+
+test("endedLogLines reads a session's ended log strictly, and refuses a superseded turn as logLines does", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-ended-log-lines-"));
+  try {
+    const logs: Record<string, string> = {
+      "s-ended": '{"seq":1,"kind":"session_created"}\n{"seq":2,"kind":"set","key":"title"}\n',
+      "s-torn": '{"seq":1,"kind":"session_created"}\n{"seq":2,"ki',
+      "s-blank": '{"seq":1,"kind":"session_created"}\n\n{"seq":2,"kind":"set"}\n',
+      "s-superseded": '{"seq":1,"kind":"session_created"}\n{"seq":2,"kind":"item","type":"superseded"}\n',
+    };
+    for (const [id, text] of Object.entries(logs)) {
+      mkdirSync(sessionDir(home, id), { recursive: true });
+      writeFileSync(join(sessionDir(home, id), "log.jsonl"), text);
+    }
+    expect(endedLogLines(home, "s-ended").map((line) => line.seq)).toEqual([1, 2]);
+    expect(() => endedLogLines(home, "s-torn")).toThrow(/^torn last line in a log fx ended: /);
+    expect(logLines(home, "s-torn").map((line) => line.seq)).toEqual([1]);
+    expect(() => endedLogLines(home, "s-blank")).toThrow(/^blank line in a log fx ended: line 2$/);
+    expect(() => endedLogLines(home, "s-superseded")).toThrow();
+    expect(() => logLines(home, "s-superseded")).toThrow();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {
@@ -1353,7 +1451,7 @@ test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live row
     }
 
     for (const clock of clocks) {
-      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · next try in ${clock} · attempt 1`, cols, {
+      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · retrying in ${clock} (try 2)`, cols, {
         preserveTrailingContext: true,
       });
       if (turnSettled(`${causeWait}\n\n┃`)) {
@@ -1399,14 +1497,14 @@ test.skipIf(!tmuxAvailable())(
       await tui.sendKeys("Enter");
 
       const widePane = await tui.waitForPane(
-        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt \d+/.test(pane),
+        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
         20_000,
       );
       expect(turnSettled(widePane)).toBe(false);
 
       await tui.resizeWindow(60, 30);
       const narrowPane = await tui.waitForPane(
-        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · next try in \d+s · attempt \d+/.test(pane),
+        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
         20_000,
       );
       expect(turnSettled(narrowPane)).toBe(false);
@@ -1435,7 +1533,7 @@ test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting
     "  • ollama did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings",
     "",
     "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · next try in 1s · attempt 1",
+    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying in 1s (try 2)",
     "",
     "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
     "",
@@ -1464,8 +1562,8 @@ test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting
     "  ──────────────────────────────",
     "  local did not send a first res",
     "  ponse within 500 ms; raise tim",
-    "  eouts.first_response_ms · next",
-    "   try in 1s · attempt 1",
+    "  eouts.first_response_ms · retr",
+    "  ying in 1s (try 2)",
     "",
     "  ──────────────────────────────",
     "",
@@ -1514,7 +1612,7 @@ test("FXC-2321: turnSettled stays false on live cause_text rows for every connec
       for (const cols of CAUSE_ROW_WIDTHS) {
         const rows = [
           ...["1s", "1m 12s", "1h 02m"].map((clock) =>
-            wrapStaticActivityRow(`⚠ ${cause} · next try in ${clock} · attempt 1`, cols, { preserveTrailingContext: true })
+            wrapStaticActivityRow(`⚠ ${cause} · retrying in ${clock} (try 2)`, cols, { preserveTrailingContext: true })
           ),
           ...[false, true].map((blinkOff) =>
             wrapStaticActivityRow(`• ${cause} · retrying (try 2)`, cols, { preserveTrailingContext: false, blinkOff })
@@ -1566,9 +1664,9 @@ test.skipIf(!tmuxAvailable())(
   "FXC-2321: turnSettled stays false on live wrapped cause_text rows from the built fx and settles once the turn ends",
   async () => {
     const cases = [
-      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· next try in\s+\d+s · attempt \d+/ },
-      { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a\s*$/m },
-      { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a\s*$/m },
+      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· retrying in\s+\d+s\s+\(try \d+\)/ },
+      { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a first\s*$/m },
+      { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a first\s*$/m },
     ];
     const results: Array<{ name: string; liveSettled: boolean; doneSettled: boolean }> = [];
     for (const c of cases) {
@@ -1649,6 +1747,9 @@ tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_B
     const explicit = await TmuxSession.create({ cmd: shellQuote(FX_BIN), startupWaitMs: 0, socketName, env });
     sessions.push(explicit);
     expect(startCommand(defaulted)).toBe(startCommand(explicit));
+    expect(readFileSync(join(tmpdir(), `${defaulted.name}.launch.sh`), "utf8")).toBe(
+      readFileSync(join(tmpdir(), `${explicit.name}.launch.sh`), "utf8"),
+    );
   } finally {
     for (const session of sessions) await session.kill();
     try {
@@ -1656,4 +1757,610 @@ tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_B
     } catch {}
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("buildTmuxLaunchCommand keeps tmux new-session under 16 KiB for a large workflow_dispatch environment without writing credentials to disk", () => {
+  const bigEnv: Record<string, string> = {};
+  for (let i = 0; i < 120; i++) {
+    bigEnv[`RUNNER_VAR_${String(i).padStart(3, "0")}`] =
+      `/Users/example/hostedtoolcache/tool_${i}/21.0.13-100000002.0/arm64/Contents/Home`;
+  }
+  bigEnv.GITHUB_REF = "refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_REF_NAME = "fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_WORKFLOW_REF =
+    "vercel-labs/fx/.github/workflows/macos.yml@refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
+
+  const secret = "explicit-credential-sentinel";
+  const built = buildTmuxLaunchCommand({
+    cmd: shellQuote(FX_BIN),
+    cwd: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-refused-taYC9i/workspace",
+    env: fxChildEnv(
+      {
+        HOME: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/home",
+        AI_GATEWAY_API_KEY: secret,
+        GEMINI_API_KEY: "AIza-fake-gemini-key",
+        FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:51167",
+      },
+      { inherited: bigEnv },
+    ),
+    stderrPath: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/plain-stderr.log",
+    exitStatusPath: "/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-test-2324-335.exit-status",
+    launchScriptPath: "/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-test-2324-335.launch.sh",
+  });
+
+  expect(Buffer.byteLength(built.tmuxCommand, "utf8")).toBeLessThan(2048);
+  expect(built.tmuxCommand).not.toContain(secret);
+  expect(built.launchScript).not.toContain(secret);
+  expect(built.sessionEnvArgs).toEqual(["-e", `AI_GATEWAY_API_KEY=${secret}`]);
+  expect(built.launchScript).toContain("RUNNER_VAR_119=");
+  expect(built.launchScript).toContain("FX_TEST_GEMINI_BASE_URL=http://127.0.0.1:51167");
+});
+
+function launchWith(env: Record<string, string | undefined>, inherited: Record<string, string | undefined>) {
+  return buildTmuxLaunchCommand({
+    cmd: shellQuote(FX_BIN),
+    cwd: "/tmp/fx-env-rule",
+    env,
+    exitStatusPath: "/tmp/fx-env-rule.exit-status",
+    launchScriptPath: "/tmp/fx-env-rule.launch.sh",
+    inheritedEnv: inherited,
+  });
+}
+
+test("buildTmuxLaunchCommand refuses each form of a copy of the runner's environment", () => {
+  const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const copies: Record<string, Record<string, string | undefined>> = {
+    spread: { ...inherited },
+    assign: Object.assign({}, inherited),
+    clone: structuredClone(inherited),
+    spreadWithOwnValues: { ...inherited, HOME: "/Users/example", FX_AUTO_UPGRADE: "0" },
+  };
+  for (const [form, env] of Object.entries(copies)) {
+    expect(() => launchWith(env, inherited), form).toThrow(
+      "TmuxSession env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.",
+    );
+  }
+});
+
+test("buildTmuxLaunchCommand takes a test's own values even when the runner's shell holds the same ones", () => {
+  const own = { FX_DEBUG_RECORD: "1", FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: "auto" };
+  const inherited = { PATH: "/usr/bin", ...own, FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ HOME: "/Users/example", ...own }, inherited);
+  for (const [key, value] of Object.entries(own)) {
+    expect(built.launchScript).toContain(shellQuote(`${key}=${value}`));
+  }
+});
+
+test("buildTmuxLaunchCommand takes fxChildEnv's environment and unsets the runner's names", () => {
+  const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith(fxChildEnv({ FOO: "1" }, { inherited }), inherited);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_TEST_RUNNER_CANARY")}`);
+  expect(built.launchScript).toContain(shellQuote("FOO=1"));
+});
+
+test("buildTmuxLaunchCommand takes a test's own FX_MODEL over the runner's", () => {
+  const inherited = { FX_MODEL: "runner/model", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ FX_MODEL: "test/model" }, inherited);
+  expect(built.launchScript).toContain(shellQuote("FX_MODEL=test/model"));
+});
+
+test("buildTmuxLaunchCommand passes a credential at the runner's value", () => {
+  const inherited = { AI_GATEWAY_API_KEY: "runner-key", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ AI_GATEWAY_API_KEY: "runner-key" }, inherited);
+  expect(built.sessionEnvArgs).toEqual(["-e", "AI_GATEWAY_API_KEY=runner-key"]);
+});
+
+test("buildTmuxLaunchCommand takes an explicit unset of a runner's name", () => {
+  const inherited = { FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ FX_DEBUG_RECORD: undefined }, inherited);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
+});
+
+test("TmuxSession.create refuses a copy of process.env before it starts tmux", async () => {
+  const socketName = `fx-env-copy-${process.pid}-${Date.now()}`;
+  try {
+    await expect(
+      TmuxSession.create({ cmd: "true", socketName, startupWaitMs: 0, env: { ...process.env } }),
+    ).rejects.toThrow("FX_TEST_RUNNER_CANARY");
+    expect(spawnSync("tmux", ["-L", socketName, "list-sessions"]).status).not.toBe(0);
+  } finally {
+    spawnSync("tmux", ["-L", socketName, "kill-server"]);
+  }
+});
+
+test("a process that loads tmux-helpers holds FX_TEST_RUNNER_CANARY, and fxChildEnv drops it", () => {
+  const helpers = join(import.meta.dirname, "tmux-helpers.ts");
+  const child = spawnSync(
+    process.execPath,
+    ["--eval", `await import(${JSON.stringify(helpers)}); console.log(process.env.FX_TEST_RUNNER_CANARY ?? "unset");`],
+    { env: fxChildEnv(), encoding: "utf8" },
+  );
+  expect(child.stdout.trim(), child.stderr).toBe("1");
+  expect(process.env.FX_TEST_RUNNER_CANARY).toBe("1");
+  expect(fxChildEnv()).not.toHaveProperty("FX_TEST_RUNNER_CANARY");
+});
+
+tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch environment and removes its launch script on kill", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-tmux-large-env-"));
+  const probePath = join(root, "probe.mjs");
+  const resultPath = join(root, "result.json");
+  const stderrPath = join(root, "stderr.log");
+  const bigEnv: Record<string, string> = {};
+  for (let i = 0; i < 120; i++) {
+    bigEnv[`RUNNER_VAR_${String(i).padStart(3, "0")}`] =
+      `/Users/example/hostedtoolcache/tool_${i}/21.0.13-100000002.0/arm64/Contents/Home`;
+  }
+  bigEnv.GITHUB_REF = "refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_REF_NAME = "fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_WORKFLOW_REF =
+    "vercel-labs/fx/.github/workflows/macos.yml@refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
+  bigEnv.FX_TEST_GREP_RELEASE = "stale-hold-value";
+
+  const secret = "large-env-credential-sentinel";
+  writeFileSync(
+    probePath,
+    `await Bun.write(${JSON.stringify(resultPath)}, JSON.stringify({\n` +
+      `  HOME: process.env.HOME ?? null,\n` +
+      `  AI_GATEWAY_API_KEY: process.env.AI_GATEWAY_API_KEY ?? null,\n` +
+      `  RUNNER_VAR_119: process.env.RUNNER_VAR_119 ?? null,\n` +
+      `  GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME ?? null,\n` +
+      `  FX_TEST_GREP_RELEASE: process.env.FX_TEST_GREP_RELEASE ?? null,\n` +
+      `}));\nawait Bun.sleep(5_000);\n`,
+  );
+
+  let session: TmuxSession | undefined;
+  let launchScriptPath = "";
+  let exitStatusPath = "";
+  try {
+    session = await TmuxSession.create({
+      cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)}`,
+      cwd: root,
+      stderrPath,
+      isolated: true,
+      startupWaitMs: 100,
+      env: fxChildEnv(
+        {
+          HOME: root,
+          AI_GATEWAY_API_KEY: secret,
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+        },
+        { inherited: bigEnv },
+      ),
+    });
+    launchScriptPath = join(tmpdir(), `${session.name}.launch.sh`);
+    exitStatusPath = join(tmpdir(), `${session.name}.exit-status`);
+    expect(existsSync(launchScriptPath)).toBe(true);
+    expect(readFileSync(launchScriptPath, "utf8")).not.toContain(secret);
+
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(resultPath) && Date.now() < deadline) {
+      await Bun.sleep(25);
+    }
+    expect(existsSync(resultPath)).toBe(true);
+    expect(JSON.parse(readFileSync(resultPath, "utf8"))).toEqual({
+      HOME: root,
+      AI_GATEWAY_API_KEY: secret,
+      RUNNER_VAR_119: bigEnv.RUNNER_VAR_119,
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      FX_TEST_GREP_RELEASE: null,
+    });
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    await session?.kill();
+    if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
+    if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+tmuxTest("TmuxSession.create without stderrPath runs trailing statements in compound semicolon commands", async () => {
+  let session: TmuxSession | undefined;
+  try {
+    session = await TmuxSession.create({
+      cmd: `printf 'FIRST_PART\\n'; echo "SECOND_PART $?"; sleep 5`,
+      isolated: true,
+      startupWaitMs: 100,
+    });
+    await session.waitForText("SECOND_PART 0", 5_000);
+    const pane = await session.capturePane();
+    expect(pane).toContain("FIRST_PART");
+    expect(pane).toContain("SECOND_PART 0");
+  } finally {
+    await session?.kill();
+  }
+});
+
+function controlledReply() {
+  let resolve!: (response: Response) => void;
+  let reject!: (error: Error) => void;
+  const reply = new Promise<Response>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { reply, resolve, reject };
+}
+
+test("untilStopped gives the reply when it settles first, and the reply leaves the pending set", async () => {
+  const pending = new Set<() => void>();
+  const held = controlledReply();
+  const raced = untilStopped(pending, held.reply, "stopped");
+  expect(pending.size).toBe(1);
+  held.resolve(new Response("the answer", { status: 200 }));
+  const response = await raced;
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe("the answer");
+  expect(pending.size).toBe(0);
+});
+
+test("untilStopped passes on a reply that rejects before a stop, and the reply leaves the pending set", async () => {
+  const pending = new Set<() => void>();
+  const held = controlledReply();
+  const raced = untilStopped(pending, held.reply, "stopped");
+  held.reject(new Error("handler failed"));
+  await expect(raced).rejects.toThrow("handler failed");
+  expect(pending.size).toBe(0);
+});
+
+test("endPending ends each held reply with its own 503 that carries the reason", async () => {
+  const pending = new Set<() => void>();
+  const raced = [1, 2, 3, 4].map(() => untilStopped(pending, new Promise<Response>(() => {}), "fake gateway stopped"));
+  expect(pending.size).toBe(4);
+  endPending(pending);
+  expect(pending.size).toBe(0);
+  const responses = await Promise.all(raced);
+  expect(new Set(responses).size).toBe(4);
+  for (const response of responses) {
+    expect(response.status).toBe(503);
+    expect(await response.text()).toBe("fake gateway stopped");
+  }
+});
+
+test("endPending leaves a settled reply alone, is safe to call twice, and a late settle changes nothing", async () => {
+  const pending = new Set<() => void>();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const done = controlledReply();
+    const answered = untilStopped(pending, done.reply, "stopped");
+    done.resolve(new Response("early", { status: 200 }));
+    expect((await answered).status).toBe(200);
+
+    const late = controlledReply();
+    const stopped = untilStopped(pending, late.reply, "stopped");
+    const lateReject = controlledReply();
+    const stoppedToo = untilStopped(pending, lateReject.reply, "stopped");
+    expect(pending.size).toBe(2);
+    endPending(pending);
+    endPending(pending);
+    expect(pending.size).toBe(0);
+    expect((await stopped).status).toBe(503);
+    expect((await stoppedToo).status).toBe(503);
+
+    late.resolve(new Response("too late", { status: 200 }));
+    lateReject.reject(new Error("too late"));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(pending.size).toBe(0);
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("the fake gateway's stop ends a held reply, closes its connection with no 503, and is safe twice", async () => {
+  const arrived = Promise.withResolvers<void>();
+  const gateway = startDynamicFakeGateway(() => {
+    arrived.resolve();
+    return new Promise<Response>(() => {});
+  });
+  let stopped = false;
+  try {
+    const call = fetch(gateway.chatUrl, { method: "POST", body: "{}" }).then(
+      (response) => ({ status: response.status }),
+      (error: Error) => ({ error: error.name }),
+    );
+    await arrived.promise;
+    expect(gateway.requestCount()).toBe(1);
+    expect(gateway.heldReplyCount()).toBe(1);
+    gateway.stop();
+    gateway.stop();
+    stopped = true;
+    expect(gateway.heldReplyCount()).toBe(0);
+    const outcome = await call;
+    expect(outcome).not.toHaveProperty("status");
+    expect(outcome).toHaveProperty("error");
+    await expect(fetch(gateway.chatUrl, { method: "POST", body: "{}" })).rejects.toThrow();
+  } finally {
+    if (!stopped) gateway.stop();
+  }
+});
+
+test("the custom provider fixture's close ends a held reply, closes its connection with no 503, and is safe twice", async () => {
+  const arrived = Promise.withResolvers<void>();
+  const f = createConfiguredProviderFixture(() => {
+    arrived.resolve();
+    return neverAnswers();
+  });
+  let closed = false;
+  try {
+    const url = `${f.settings.providers.local.base_url}/chat/completions`;
+    const call = fetch(url, { method: "POST", body: JSON.stringify({ model: "local-model" }) }).then(
+      (response) => ({ status: response.status }),
+      (error: Error) => ({ error: error.name }),
+    );
+    await arrived.promise;
+    expect(f.requests.length).toBe(1);
+    expect(f.heldReplyCount()).toBe(1);
+    f.close();
+    f.close();
+    closed = true;
+    expect(f.heldReplyCount()).toBe(0);
+    const outcome = await call;
+    expect(outcome).not.toHaveProperty("status");
+    expect(outcome).toHaveProperty("error");
+    await expect(fetch(url, { method: "POST", body: "{}" })).rejects.toThrow();
+  } finally {
+    if (!closed) f.close();
+  }
+});
+
+function codeLines(text: string): string[] {
+  let inBlock = false;
+  let last = "";
+  const frames: Array<{ kind: "template" } | { kind: "expr"; depth: number }> = [];
+  const regexMayStart = () => {
+    const before = last.trimEnd();
+    if (before === "") return true;
+    if (/(\+\+|--)$/.test(before) || /[\w$)\]]!$/.test(before)) return false;
+    return /[(,=:[!&|?{};+\-*%<>~^]$/.test(before) || /(?<![.\w$])(return|typeof|case|in|of|delete|void|throw|new|yield|await|else|do)$/.test(before);
+  };
+  return text.split("\n").map((line) => {
+    let code = "";
+    let quote: "'" | "\"" | null = null;
+    for (let i = 0; i < line.length; i += 1) {
+      const c = line[i]!;
+      const next = line[i + 1];
+      const frame = frames.at(-1);
+      if (inBlock) {
+        if (c === "*" && next === "/") {
+          inBlock = false;
+          i += 1;
+          code += " ";
+        }
+        continue;
+      }
+      if (quote !== null) {
+        if (c === "\\" && next !== undefined) {
+          code += "  ";
+          i += 1;
+        } else if (c === quote) {
+          code += c;
+          quote = null;
+        } else {
+          code += " ";
+        }
+        continue;
+      }
+      if (frame?.kind === "template") {
+        if (c === "\\" && next !== undefined) {
+          code += "  ";
+          i += 1;
+        } else if (c === "`") {
+          code += c;
+          frames.pop();
+        } else if (c === "$" && next === "{") {
+          code += "${";
+          i += 1;
+          frames.push({ kind: "expr", depth: 0 });
+        } else {
+          code += " ";
+        }
+        last = code;
+        continue;
+      }
+      if (c === "/" && next === "*") {
+        inBlock = true;
+        i += 1;
+        continue;
+      }
+      if (c === "/" && next === "/") break;
+      if (c === "/" && regexMayStart()) {
+        let inClass = false;
+        let end = i + 1;
+        for (; end < line.length; end += 1) {
+          const r = line[end]!;
+          if (r === "\\") end += 1;
+          else if (r === "[") inClass = true;
+          else if (r === "]") inClass = false;
+          else if (r === "/" && !inClass) break;
+        }
+        code += "/" + " ".repeat(Math.max(0, Math.min(end, line.length) - i - 1)) + (end < line.length ? "/" : "");
+        i = end;
+        last = code;
+        continue;
+      }
+      code += c;
+      if (c === "'" || c === "\"") quote = c;
+      else if (c === "`") frames.push({ kind: "template" });
+      else if (frame?.kind === "expr" && c === "{") frame.depth += 1;
+      else if (frame?.kind === "expr" && c === "}") {
+        if (frame.depth === 0) frames.pop();
+        else frame.depth -= 1;
+      }
+      if (c.trim() !== "") last = code;
+    }
+    if (code.trim() !== "") last = code;
+    return code;
+  });
+}
+
+function heldReplyProblems(relative: string, text: string): { problems: string[]; servers: number } {
+  const lines = codeLines(text);
+  const problems: string[] = [];
+  const sites: Array<{ name: string; line: number }> = [];
+  const ends: Array<{ name: string; line: number }> = [];
+  let calls = 0;
+  lines.forEach((line, index) => {
+    if (/\buntilStopped\s+as\b/.test(line)) problems.push(`${relative}:${index + 1}: imports untilStopped under another name`);
+    calls += [...line.matchAll(/\buntilStopped\s*\(/g)].length;
+    for (const match of line.matchAll(/\buntilStopped\s*\(\s*([\w.]+)\s*,/g)) sites.push({ name: match[1]!, line: index });
+    let after = 0;
+    for (const match of line.matchAll(/\bendPending\s*\(\s*([\w.]+)\s*\)/g)) {
+      let stopped = line.slice(after, match.index).includes(".stop(true)");
+      if (!stopped && after === 0) {
+        let above = index - 1;
+        while (above >= 0 && lines[above]!.trim() === "") above -= 1;
+        const aboveLine = lines[above] ?? "";
+        const aboveEnds = [...aboveLine.matchAll(/\bendPending\s*\(\s*[\w.]+\s*\)/g)];
+        const lastEnd = aboveEnds.at(-1);
+        const free = lastEnd === undefined ? aboveLine : aboveLine.slice(lastEnd.index! + lastEnd[0].length);
+        stopped = free.includes(".stop(true)");
+      }
+      after = match.index! + match[0].length;
+      if (stopped) ends.push({ name: match[1]!, line: index });
+      else problems.push(`${relative}:${index + 1}: endPending(${match[1]}) does not follow its own .stop(true)`);
+    }
+  });
+  if (calls > sites.length) {
+    problems.push(`${relative}: ${calls - sites.length} untilStopped call(s) whose pending set this check cannot read`);
+  }
+  const owned = new Set<{ name: string; line: number }>();
+  for (const end of ends) {
+    const own = sites.filter((site) => site.name === end.name && site.line <= end.line).at(-1)
+      ?? sites.find((site) => site.name === end.name);
+    if (own) owned.add(own);
+  }
+  for (const site of sites) {
+    if (!owned.has(site)) problems.push(`${relative}:${site.line + 1}: the server that holds replies in ${site.name} never ends them after a stop`);
+  }
+  return { problems, servers: sites.length };
+}
+
+const heldSource = (...lines: string[]) => lines.join("\n");
+const serverWith = (set: string) => `const server = Bun.serve({ fetch: (req) => untilStopped(${set}, handle(req), "stopped") });`;
+
+test("heldReplyProblems accepts a server whose stop ends its set, also with comments, a same-line stop, and an afterAll above it", () => {
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true);", "endPending(pending);"))).toEqual({ problems: [], servers: 1 });
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true);", "// the held replies go nowhere now", "", "endPending(pending);")).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true); endPending(pending);")).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("state.pending"), "server.stop(true);", "endPending(state.pending);")).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource("afterAll(() => {", "  for (const s of servers) s.stop(true);", "  endPending(pending);", "});", serverWith("pending"))).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource("/* untilStopped(pending, a, b) was here", "   and is gone */", "// untilStopped(pending, a, b)")).servers).toBe(0);
+});
+
+test("heldReplyProblems pairs each server with its own end, so a missing end hides behind no extra one", () => {
+  const twoServers = (firstEnds: number, secondEnds: number) => heldSource(
+    serverWith("pending"),
+    ...Array.from({ length: firstEnds }, () => "server.stop(true); endPending(pending);"),
+    serverWith("pending"),
+    ...Array.from({ length: secondEnds }, () => "server.stop(true); endPending(pending);"),
+  );
+  expect(heldReplyProblems("a.ts", twoServers(1, 1))).toEqual({ problems: [], servers: 2 });
+  expect(heldReplyProblems("a.ts", twoServers(0, 2)).problems).toEqual(["a.ts:1: the server that holds replies in pending never ends them after a stop"]);
+});
+
+test("heldReplyProblems finds a server that never ends its set, and an end with no stop of its own", () => {
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("state.pending"), "server.stop(true);")).problems).toEqual(["a.ts:1: the server that holds replies in state.pending never ends them after a stop"]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "endPending(pending);", "server.stop(true);")).problems).toEqual([
+    "a.ts:2: endPending(pending) does not follow its own .stop(true)",
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("a"), serverWith("b"), "server.stop(true); endPending(a); endPending(b);")).problems).toEqual([
+    "a.ts:3: endPending(b) does not follow its own .stop(true)",
+    "a.ts:2: the server that holds replies in b never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(); // not .stop(true)", "endPending(pending);")).problems).toEqual([
+    "a.ts:3: endPending(pending) does not follow its own .stop(true)",
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource(`/* held */ ${serverWith("pending")}`)).problems).toEqual(["a.ts:1: the server that holds replies in pending never ends them after a stop"]);
+});
+
+test("heldReplyProblems reads a comment marker inside a string or a template literal as code", () => {
+  expect(heldReplyProblems("a.ts", heldSource('const marker = "/* open";', serverWith("pending"))).problems).toEqual([
+    "a.ts:2: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource("const text = `a /* b", "c`;", serverWith("pending"))).problems).toEqual([
+    "a.ts:3: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource('const url = "http://127.0.0.1"; ' + serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), 'log("server.stop(true); endPending(pending);");')).problems).toEqual([
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+});
+
+test("heldReplyProblems reads a regex literal as one token, also with quotes, backticks, or comment markers in it", () => {
+  for (const regex of ['/"/', "/'/", "/`/", "/[/*]/", "/^\\/dev\\//"]) {
+    expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), `const r = ${regex}; // endPending(pending)`, "server.stop(true);")).problems).toEqual([
+      "a.ts:1: the server that holds replies in pending never ends them after a stop",
+    ]);
+    expect(heldReplyProblems("a.ts", heldSource(`const r = ${regex};`, serverWith("pending"), "server.stop(true);", "endPending(pending);"))).toEqual({ problems: [], servers: 1 });
+  }
+  expect(heldReplyProblems("a.ts", heldSource("const half = total / 2; const third = total / 3;", serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
+  for (const regex of ["if (a) b(); else /[/*]/.test(s);", "do /[/*]/.test(s); while (false);"]) {
+    expect(heldReplyProblems("a.ts", heldSource(regex, serverWith("pending"))).problems).toEqual([
+      "a.ts:2: the server that holds replies in pending never ends them after a stop",
+    ]);
+  }
+  for (const division of ["total / 2", "count! / 2", "fn()! / 2", "arr[0]! / 2", "i++ / 2", "i-- / 2", "a.of / 2"]) {
+    expect(heldReplyProblems("a.ts", heldSource(`const x = ${division}; // endPending(pending)`, serverWith("pending"))).problems, division).toEqual([
+      "a.ts:2: the server that holds replies in pending never ends them after a stop",
+    ]);
+  }
+});
+
+test("heldReplyProblems gives each stop to one endPending, also across lines", () => {
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("a"), serverWith("b"), "server.stop(true); endPending(a);", "endPending(b);")).problems).toEqual([
+    "a.ts:4: endPending(b) does not follow its own .stop(true)",
+    "a.ts:2: the server that holds replies in b never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("a"), serverWith("b"), "first.stop(true); endPending(a); second.stop(true);", "endPending(b);")).problems).toEqual([]);
+});
+
+test("heldReplyProblems keeps the code on both sides of a block comment apart", () => {
+  expect(heldReplyProblems("a.ts", heldSource('const f = (r) => { return/* held */untilStopped(pending, handle(r), "stopped"); };'))).toEqual({
+    problems: ["a.ts:1: the server that holds replies in pending never ends them after a stop"],
+    servers: 1,
+  });
+  expect(heldReplyProblems("a.ts", heldSource('import { untilStopped/* alias */as hold } from "./fixtures/held-replies";')).problems).toEqual([
+    "a.ts:1: imports untilStopped under another name",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true);", "return/* done */endPending(pending);"))).toEqual({ problems: [], servers: 1 });
+});
+
+test("heldReplyProblems fails a call whose set it cannot read and an import under another name", () => {
+  expect(heldReplyProblems("a.ts", heldSource("Bun.serve({ fetch: (req) => untilStopped(", "  pending, handle(req), \"stopped\") });", "server.stop(true);", "endPending(pending);")).problems).toEqual([
+    "a.ts: 1 untilStopped call(s) whose pending set this check cannot read",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource("Bun.serve({ fetch: (req) => untilStopped (pending, handle(req), \"stopped\") });")).problems).toEqual([
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource('import { untilStopped as hold } from "./fixtures/held-replies";')).problems).toEqual([
+    "a.ts:1: imports untilStopped under another name",
+  ]);
+});
+
+test("every test server that holds replies through untilStopped ends them after its stop", () => {
+  const testsRoot = join(REPO_ROOT, "tests");
+  const skip = new Set([
+    join(testsRoot, "e2e", "fixtures", "held-replies.ts"),
+    join(testsRoot, "e2e", "tmux-helpers.test.ts"),
+  ]);
+  const problems: string[] = [];
+  let servers = 0;
+  for (const relative of new Bun.Glob("**/*.ts").scanSync({ cwd: testsRoot })) {
+    if (relative.split("/").includes("node_modules")) continue;
+    const path = join(testsRoot, relative);
+    if (skip.has(path)) continue;
+    const text = readFileSync(path, "utf8");
+    if (!/\buntilStopped\b/.test(text)) continue;
+    const found = heldReplyProblems(relative, text);
+    problems.push(...found.problems);
+    servers += found.servers;
+  }
+  expect(problems).toEqual([]);
+  expect(servers).toBeGreaterThanOrEqual(18);
 });

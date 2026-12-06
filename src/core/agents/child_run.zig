@@ -1,4 +1,5 @@
 const std = @import("std");
+const child_env = @import("../child_env/child_env.zig");
 const subagent_domain = @import("../subagent/domain.zig");
 const subagent_authority = @import("../subagent/authority.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -26,6 +27,15 @@ pub const ChildRun = struct {
     handed_off: bool = false,
     waits: u8 = 0,
     turn_work_id: []u8 = &.{},
+    program_chat_id: []u8 = &.{},
+    program_agent_path: []u8 = &.{},
+
+    pub fn programIdentity(self: *const ChildRun) child_env.Identity {
+        return .{
+            .session_id = if (self.program_chat_id.len > 0) self.program_chat_id else null,
+            .agent = if (self.program_agent_path.len > 0) self.program_agent_path else null,
+        };
+    }
 
     pub fn inFlight(self: *const ChildRun) bool {
         return self.completion != null;
@@ -47,6 +57,8 @@ pub const ChildRun = struct {
         alloc.free(self.child_id);
         alloc.free(self.work_id);
         alloc.free(self.turn_work_id);
+        alloc.free(self.program_chat_id);
+        alloc.free(self.program_agent_path);
         self.admission.deinit(alloc);
         alloc.free(self.system_prompt);
         if (self.credential) |*credential| credential.deinit(alloc);

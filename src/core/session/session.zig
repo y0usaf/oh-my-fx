@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const recovery_prompt = @import("../shared/recovery_prompt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -567,7 +568,7 @@ pub fn repair_legacy_zero_image_ids(
     alloc: Allocator,
     history: []HistoryTurn,
 ) (Allocator.Error || error{ImageIdOverflow})!bool {
-    var repairs: std.ArrayList(LegacyImageRepair) = .empty;
+    var repairs: collections.List(LegacyImageRepair) = .empty;
     defer repairs.deinit(alloc);
     for (history, 0..) |*turn, turn_index| {
         var placeholders = LegacyImagePlaceholderIterator{
@@ -587,7 +588,7 @@ pub fn repair_legacy_zero_image_ids(
 
     try assign_legacy_image_ids(history, repairs.items);
 
-    var text_repairs: std.ArrayList(LegacyTurnTextRepair) = .empty;
+    var text_repairs: collections.List(LegacyTurnTextRepair) = .empty;
     defer text_repairs.deinit(alloc);
     errdefer for (text_repairs.items) |repair| alloc.free(repair.text);
     for (history, 0..) |_, turn_index| {
@@ -1778,7 +1779,7 @@ pub const SessionRuntime = struct {
         core_types.dropSavedExecution(alloc, &turn);
         if (isCurrentCompactionCheckpoint(turn)) {
             self.disarmCacheWarming("history_compacted");
-            self.agent.compaction_requested = false;
+            self.agent.requested_compaction = null;
             self.agent.dropHistory(alloc);
             self.unversioned_history_len = 0;
         }
@@ -1792,7 +1793,7 @@ pub const SessionRuntime = struct {
     pub fn commitCompactedHistory(self: *SessionRuntime, alloc: Allocator, history: []HistoryTurn) void {
         const uncertain = self.unversioned_history_len != 0;
         self.disarmCacheWarming("history_compacted");
-        self.agent.compaction_requested = false;
+        self.agent.requested_compaction = null;
         self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
         self.agent.history = std.ArrayList(HistoryTurn).fromOwnedSlice(history);
@@ -4211,12 +4212,12 @@ test "a committed compaction checkpoint finishes a pending /compact, and another
     defer runtime.deinit(alloc);
 
     try runtime.appendAssistantHistoryTurn(alloc, "first exact prompt", "first exact reply");
-    runtime.agent.compaction_requested = true;
+    runtime.agent.requestCompaction("fixture/model");
     try runtime.appendHistoryEntry(alloc, .{ .assistant = .{
         .user = .{ .text = @constCast("second exact prompt") },
         .assistant = @constCast("second exact reply"),
     } });
-    try std.testing.expect(runtime.agent.compaction_requested);
+    try std.testing.expect(runtime.agent.requested_compaction != null);
 
     try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
         .summary = @constCast("<context_handoff>\n# Objective\nContinue exact work.\n</context_handoff>"),
@@ -4224,7 +4225,7 @@ test "a committed compaction checkpoint finishes a pending /compact, and another
         .compaction_count = 1,
     } });
     try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
-    try std.testing.expect(!runtime.agent.compaction_requested);
+    try std.testing.expect(runtime.agent.requested_compaction == null);
 }
 
 test "accepted semantic checkpoint releases summarized model memory" {

@@ -454,7 +454,7 @@ async function runTrace(observations: Observation[], design: string, parent: str
 
 async function main(): Promise<number> {
   if (!existsSync(binary)) {
-    console.error(`missing ${binary}; run zig build first or set FX_BIN`);
+    console.error(`missing ${binary}; run zig build first or set FX_TLA_BIN`);
     return 2;
   }
   const fuzz = flag("--fuzz");

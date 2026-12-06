@@ -47,7 +47,6 @@ fn resolveAndSealTranscriptTransitionForTest(
 ) !transcript_runtime.TranscriptTransition {
     const scroll_facts = try runtime.prepareTranscriptScrollFactsForFrame(
         alloc,
-        source,
         prepared,
         false,
         false,
@@ -148,6 +147,11 @@ fn installStableAnchorWithOriginForTest(
     errdefer target_cache.deinit(alloc);
     try target_cache.appendSlice(alloc, flow);
     var transition = transcript_runtime.TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(
             runtime.layout.rows,
             runtime.owned_top_row,
@@ -7452,7 +7456,6 @@ test "same-width backward footer candidate retains one coherent stable anchor" {
     );
     const scroll_facts = try runtime.prepareTranscriptScrollFactsForFrame(
         alloc,
-        &source,
         &prepared,
         false,
         false,
@@ -9589,10 +9592,10 @@ test "clearTranscript frees entries and command output blocks" {
     try runtime.writeCommandOutputChunk(alloc, &metrics, styles, .stdout, "hidden-command-line\n", true);
     try runtime.flushCommandOutputSummary(alloc, &metrics, styles, true);
 
-    runtime.unpainted_resume_hold = true;
+    runtime.installed_flow_unwritten = true;
     runtime.clearTranscript(alloc);
 
-    try std.testing.expect(!runtime.unpainted_resume_hold);
+    try std.testing.expect(!runtime.installed_flow_unwritten);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.entries.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.folded_command_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
@@ -15826,8 +15829,81 @@ test "invalidating a receipt that holds a publication keeps its owed rows flagge
 
     try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
     const anchor = runtime.transcript_commit_state.stable;
-    try std.testing.expect(anchor.normal_buffer_recovery_pending);
+    try std.testing.expect(!anchor.normal_buffer_recovery_pending);
     try std.testing.expect(anchor.history_catchup_pending);
+    try std.testing.expect(anchor.history_visual_offset < anchor.visual_offset);
+
+    var source = try testSource(alloc, recovered_grown_flow ++ "row-16\n", runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const facts = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expect(facts.source_compatible);
+    const scroll_plan = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        facts.planned_rows,
+    );
+    var plan = testPaintPlan(&runtime, prepared.selection);
+    var transition = try resolveAndSealTranscriptTransitionForTest(
+        &runtime,
+        alloc,
+        &source,
+        &prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+        &plan,
+        scroll_plan,
+    );
+    defer transition.deinit(alloc);
+    try std.testing.expect(!transition.document_append.isEmpty());
+    try std.testing.expectEqual(transition.visual_offset, transition.history_visual_offset);
+}
+
+test "a restore with nothing owed ends at its commit, so no frame follows it" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
+    const anchor = &runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(anchor.visual_offset, anchor.history_visual_offset);
+    anchor.normal_buffer_recovery_pending = true;
+    runtime.render_requests.clearReason(.transcript);
+
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
+    const after = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(after.visual_offset, after.history_visual_offset);
+    try std.testing.expect(!after.normal_buffer_recovery_pending);
+    try std.testing.expect(!runtime.render_requests.hasReason(.transcript));
+}
+
+test "a rewrite inside rows owed behind the live view still gets every row written" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    runtime.installed_flow_unwritten = true;
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
+    const first = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(@as(u32, 0), first.history_visual_offset);
+    try std.testing.expect(first.visual_offset > 0);
+    try std.testing.expect(first.history_catchup_pending);
+
+    const rewritten = "ROW-00\n" ++ recovered_grown_flow["row-00\n".len..];
+    var frames: usize = 0;
+    while (frames < 3) : (frames += 1) {
+        try commitRecoveredFrameForTest(&runtime, alloc, rewritten);
+        const anchor = runtime.transcript_commit_state.stable;
+        if (anchor.history_visual_offset == anchor.visual_offset) break;
+    }
+    const anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(anchor.visual_offset, anchor.history_visual_offset);
+    try std.testing.expectEqual(@as(usize, 1), frames);
 }
 
 fn wrappedRowsFlow(comptime first: usize, comptime last: usize) []const u8 {
@@ -16121,6 +16197,7 @@ test "recovery growth does not release rows past the finality floor" {
         .layout = transcriptTestLayout(20, 8, 4),
         .owned_top_row = 1,
         .transcript_commit_state = .{ .recovering = .{
+            .normal_buffer_recovery_pending = false,
             .accepted_visual_offset = 4,
             .accepted_history_visual_offset = 4,
             .attempt_visual_offset = 4,
@@ -16133,6 +16210,8 @@ test "recovery growth does not release rows past the finality floor" {
             .flow = try alloc.dupe(u8, attempt_flow),
             .cursor_row = 4,
             .cursor_col = 1,
+            .history_catchup_pending = false,
+            .history_behind_live_view = false,
         } },
     };
     defer runtime.deinit(alloc);
@@ -16181,6 +16260,8 @@ fn installRetainedRowsReceiptForTest(
             .cursor_row = 4,
             .cursor_col = 1,
             .normal_buffer_recovery_pending = rebase_pending,
+            .history_catchup_pending = false,
+            .history_behind_live_view = false,
         },
     };
 }
@@ -16352,7 +16433,7 @@ test "pending replacement notice holds release until the finished replacement se
     const before_release = runtime.transcriptCommitDiagnostic().history_visual_offset;
     try commitPreparedForTest(&runtime, alloc, &replaced_source, &replaced_prepared);
     try std.testing.expectEqual(@min(replaced_facts.semantic_rows, @as(u32, replaced_facts.planned_rows)), runtime.transcriptCommitDiagnostic().history_visual_offset - before_release);
-    try std.testing.expectEqual(replaced_facts.source_visual_offset + @min(replaced_facts.semantic_progress_rows, @as(u32, replaced_facts.planned_rows)), runtime.transcriptCommitDiagnostic().visual_offset);
+    try std.testing.expectEqual(replaced_facts.source_visual_offset, runtime.transcriptCommitDiagnostic().visual_offset);
 
     var settle_source = try runtime.prepareTranscriptSource(alloc, null);
     defer settle_source.deinit(alloc);
@@ -16363,7 +16444,7 @@ test "pending replacement notice holds release until the finished replacement se
     defer settle_prepared.deinit(alloc);
     const settle_facts = runtime.planTranscriptScroll(&settle_prepared);
     try std.testing.expect(settle_facts.source_compatible);
-    try std.testing.expect(settle_facts.semantic_rows > 0);
+    try std.testing.expectEqual(@as(u32, 0), settle_facts.semantic_rows);
     try commitPreparedForTest(&runtime, alloc, &settle_source, &settle_prepared);
     const settled = runtime.transcript_commit_state.stable;
     try std.testing.expectEqual(settled.visual_offset, settled.history_visual_offset);
@@ -16974,6 +17055,8 @@ test "rewrite publication keeps the frozen prefix when a finished turn holds a h
     var source = try source_preparation.prepareRetentionSource(&runtime, alloc);
     defer source.deinit(alloc);
     runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, source.bytes),
         .retention_identity = try source_preparation.RetentionIdentity.capture(&runtime, alloc, &source),
         .visual_offset = 0,

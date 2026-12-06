@@ -1,4 +1,6 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const runtime_mod = @import("runtime.zig");
 const config = @import("config.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -167,7 +169,7 @@ pub const Catalog = struct {
         if (!c.allows(access, name)) return .not_available;
         tools_feature.validateArguments(arena, arguments_json, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            return .{ .invalid = try arena.print("Invalid arguments for MCP tool {s}: {s}", .{ name, @errorName(err) }) };
+            return .{ .invalid = try fmt_rt.allocPrint(arena, "Invalid arguments for MCP tool {s}: {s}", .{ name, @errorName(err) }) };
         };
         return .{ .valid = c.currentGeneration() };
     }
@@ -250,7 +252,7 @@ pub const Catalog = struct {
 
         var scratch: std.heap.ArenaAllocator = .init(c.gpa);
         defer scratch.deinit();
-        var candidates: std.ArrayList(tool_search.Candidate) = .empty;
+        var candidates: collections.List(tool_search.Candidate) = .empty;
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         for (c.servers, c.lists, 0..) |s, l, i| {
@@ -265,19 +267,21 @@ pub const Catalog = struct {
         var matched: std.ArrayList(usize) = .empty;
         defer matched.deinit(alloc);
         var result = try tool_search.rank(alloc, candidates.items, request, limits, if (open) &matched else null);
+        errdefer result.deinit(alloc);
         if (open and matched.items.len == 0) result.model_output = try c.withUnavailableLocked(alloc, result.model_output);
         return result;
     }
 
     fn withUnavailableLocked(c: *Catalog, alloc: Allocator, page: []u8) ![]u8 {
-        var reasons: std.ArrayList([]const u8) = .empty;
+        var reasons: collections.List([]const u8) = .empty;
         defer {
             for (reasons.items) |reason| alloc.free(reason);
             reasons.deinit(alloc);
         }
         for (c.servers, c.lists) |s, l| {
-            try reasons.ensureUnusedCapacity(alloc, 1);
-            reasons.appendAssumeCapacity(try c.unavailableText(alloc, s, l) orelse continue);
+            const reason = try c.unavailableText(alloc, s, l) orelse continue;
+            errdefer alloc.free(reason);
+            try reasons.append(alloc, reason);
         }
         if (reasons.items.len == 0) return page;
         return tool_search.withUnavailable(alloc, page, reasons.items);
@@ -368,7 +372,7 @@ pub const Catalog = struct {
     }
 
     pub fn snapshotToolNames(c: *Catalog, alloc: Allocator) ![][]u8 {
-        var names: std.ArrayList([]u8) = .empty;
+        var names: collections.List([]u8) = .empty;
         errdefer {
             for (names.items) |n| alloc.free(n);
             names.deinit(alloc);
@@ -394,8 +398,8 @@ pub const Catalog = struct {
         owner_id: []const u8,
         parent_id: []const u8,
     ) !access_policy.View {
-        var servers: std.ArrayList(access_policy.ServerIdentity) = .empty;
-        var tools: std.ArrayList(access_policy.ToolIdentity) = .empty;
+        var servers: collections.List(access_policy.ServerIdentity) = .empty;
+        var tools: collections.List(access_policy.ToolIdentity) = .empty;
         errdefer {
             for (servers.items) |*s| s.deinit(alloc);
             servers.deinit(alloc);
@@ -413,16 +417,16 @@ pub const Catalog = struct {
                 .waiting_for_approval, .rejected, .disabled, .unsupported, .missing_env, .invalid_env => continue,
                 else => {},
             }
-            try servers.ensureUnusedCapacity(alloc, 1);
-            servers.appendAssumeCapacity(.{
-                .name = try alloc.dupe(u8, s.name),
-            });
+            const server_name = try alloc.dupe(u8, s.name);
+            errdefer alloc.free(server_name);
+            try servers.append(alloc, .{ .name = server_name });
             if (l.state != .loaded) continue;
             for (l.tools) |tool| {
-                try tools.ensureUnusedCapacity(alloc, 1);
                 const name = try alloc.dupe(u8, tool.prefixed_name);
                 errdefer alloc.free(name);
-                tools.appendAssumeCapacity(.{ .name = name, .server_name = try alloc.dupe(u8, s.name) });
+                const owner_server = try alloc.dupe(u8, s.name);
+                errdefer alloc.free(owner_server);
+                try tools.append(alloc, .{ .name = name, .server_name = owner_server });
             }
         }
         const owner = try alloc.dupe(u8, owner_id);
@@ -447,7 +451,7 @@ pub const Catalog = struct {
         var scratch: std.heap.ArenaAllocator = .init(c.gpa);
         defer scratch.deinit();
         const statuses = try c.runtime.statuses(scratch.allocator());
-        var out: std.ArrayList([]const u8) = .empty;
+        var out: collections.List([]const u8) = .empty;
         errdefer {
             for (out.items) |name| alloc.free(name);
             out.deinit(alloc);
@@ -460,8 +464,9 @@ pub const Catalog = struct {
                 .waiting_for_approval, .rejected => continue,
                 else => {},
             }
-            try out.ensureUnusedCapacity(alloc, 1);
-            out.appendAssumeCapacity(try alloc.dupe(u8, s.name));
+            const name = try alloc.dupe(u8, s.name);
+            errdefer alloc.free(name);
+            try out.append(alloc, name);
         }
         return out.toOwnedSlice(alloc);
     }
@@ -648,7 +653,7 @@ pub const Catalog = struct {
     }
 
     fn build(c: *Catalog, a: Allocator, server_name: []const u8, listed: []const runtime_mod.Tool) Allocator.Error![]McpTool {
-        var out: std.ArrayList(McpTool) = .empty;
+        var out: collections.List(McpTool) = .empty;
         for (listed) |item| {
             const parsed = switch (try dropped_tools.read(a, item.raw)) {
                 .tool => |tool| tool,
@@ -687,11 +692,11 @@ pub const Catalog = struct {
                 defer if (refused) |text| alloc.free(text);
                 break :blk try needsLoginText(alloc, s.name, signIn(c.runtime.options.slash_commands, s.source), refused);
             },
-            .failed => try alloc.print("MCP server '{s}' is unavailable: {s}", .{ s.name, l.failure orelse "it did not start" }),
+            .failed => try fmt_rt.allocPrint(alloc, "MCP server '{s}' is unavailable: {s}", .{ s.name, l.failure orelse "it did not start" }),
             else => if (s.held == .missing_env)
                 try tool_search.missingEnvironmentText(alloc, s.name, s.missing orelse "a variable")
             else if (s.held == .invalid_env)
-                try alloc.print("MCP server '{s}' can't use {s}: its value holds a line break or another character a header can't carry. Fix it, then restart fx.", .{ s.name, s.missing orelse "a variable" })
+                try fmt_rt.allocPrint(alloc, "MCP server '{s}' can't use {s}: its value holds a line break or another character a header can't carry. Fix it, then restart fx.", .{ s.name, s.missing orelse "a variable" })
             else
                 null,
         };
@@ -740,8 +745,8 @@ fn loginGuidance(alloc: Allocator, login_sentence: bool, server: []const u8, how
     const step = try signInStep(alloc, server, how);
     defer alloc.free(step);
     step[0] = std.ascii.toUpper(step[0]);
-    if (refused) |why| return alloc.print("{s} {s}, then search again.", .{ why, step });
-    return alloc.print("{s}, then search again.", .{step});
+    if (refused) |why| return fmt_rt.allocPrint(alloc, "{s} {s}, then search again.", .{ why, step });
+    return fmt_rt.allocPrint(alloc, "{s}, then search again.", .{step});
 }
 
 const question_timeout_ms: i64 = 10 * 60 * 1000;
@@ -838,13 +843,13 @@ fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtim
                 .max_bytes = max_bytes,
             })
         else if (r.structured) |structured|
-            try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"structuredContent\":{s},\"isError\":{s}}}}}", .{ r.content, structured, if (r.is_error) "true" else "false" })
+            try fmt_rt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"structuredContent\":{s},\"isError\":{s}}}}}", .{ r.content, structured, if (r.is_error) "true" else "false" })
         else
-            try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"isError\":{s}}}}}", .{ r.content, if (r.is_error) "true" else "false" }),
+            try fmt_rt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"isError\":{s}}}}}", .{ r.content, if (r.is_error) "true" else "false" }),
         .failure => |f| if (f.data) |data|
-            try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{{\"code\":{d},\"message\":{s},\"data\":{s}}}}}", .{ f.code, f.message, data })
+            try fmt_rt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{{\"code\":{d},\"message\":{s},\"data\":{s}}}}}", .{ f.code, f.message, data })
         else
-            try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{{\"code\":{d},\"message\":{s}}}}}", .{ f.code, f.message }),
+            try fmt_rt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{{\"code\":{d},\"message\":{s}}}}}", .{ f.code, f.message }),
         .ended => |e| return try ended(arena, server, name, e, max_bytes, how, refused),
         .unknown_server => return null,
     };
@@ -874,14 +879,15 @@ fn ended(arena: Allocator, server: []const u8, name: []const u8, e: @FieldType(r
         .denied => "fx's permission refused it",
         else => @tagName(e.outcome),
     };
-    const text = if (e.timed_out) try arena.print(
+    const text = if (e.timed_out) try fmt_rt.allocPrint(
+        arena,
         "fx stopped waiting for MCP server '{s}': it did not answer within its operation timeout.{s}{s}",
         .{
             server,
             if (e.maybe_ran) " The tool may have run." else "",
             if (how == .editor) "" else " Raise operation_timeout_ms for this server in its MCP config if it needs longer.",
         },
-    ) else try arena.print("MCP server '{s}' ended the call: {s}{s}.", .{
+    ) else try fmt_rt.allocPrint(arena, "MCP server '{s}' ended the call: {s}{s}.", .{
         server,
         e.why orelse why,
         if (e.maybe_ran) ". The tool may have run" else "",
@@ -892,8 +898,8 @@ fn ended(arena: Allocator, server: []const u8, name: []const u8, e: @FieldType(r
 fn needsLoginText(alloc: Allocator, server: []const u8, how: SignIn, refused: ?[]const u8) ![]u8 {
     const step = try signInStep(alloc, server, how);
     defer alloc.free(step);
-    if (refused) |why| return alloc.print("MCP server '{s}' needs a login: {s} Ask the user to {s}, then try again.", .{ server, why, step });
-    return alloc.print("MCP server '{s}' needs a login. Ask the user to {s}, then try again.", .{ server, step });
+    if (refused) |why| return fmt_rt.allocPrint(alloc, "MCP server '{s}' needs a login: {s} Ask the user to {s}, then try again.", .{ server, why, step });
+    return fmt_rt.allocPrint(alloc, "MCP server '{s}' needs a login. Ask the user to {s}, then try again.", .{ server, step });
 }
 
 const SignIn = enum { shell, terminal, editor };
@@ -905,9 +911,9 @@ fn signIn(slash_commands: bool, source: mcp_contract.ConfigSource) SignIn {
 
 fn signInStep(alloc: Allocator, server: []const u8, how: SignIn) ![]u8 {
     return switch (how) {
-        .shell => alloc.print("run /mcp login {s}", .{server}),
-        .terminal => alloc.print("run fx mcp login {s} in a terminal", .{server}),
-        .editor => alloc.print("add an Authorization header for {s} in the editor's MCP server settings", .{server}),
+        .shell => fmt_rt.allocPrint(alloc, "run /mcp login {s}", .{server}),
+        .terminal => fmt_rt.allocPrint(alloc, "run fx mcp login {s} in a terminal", .{server}),
+        .editor => fmt_rt.allocPrint(alloc, "add an Authorization header for {s} in the editor's MCP server settings", .{server}),
     };
 }
 
@@ -1351,6 +1357,35 @@ test "a search says why a server it names has no tools, and calls that end say h
     const slow_in_editor = try ended(a, "aside", "mcp_aside_repl", .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = true }, 4096, .editor, null);
     try testing.expect(std.mem.find(u8, slow_in_editor.model_output, "fx stopped waiting for MCP server 'aside': it did not answer within its operation timeout.") != null);
     try testing.expect(std.mem.find(u8, slow_in_editor.model_output, "operation_timeout_ms") == null);
+}
+
+fn openSearchNoMatchAllocationFailures(alloc: Allocator, c: *Catalog) !void {
+    const query = try lexical_relevance.prepare("issues");
+    var result = c.searchTools(alloc, .{ .query = &query, .kind = .mcp }, .{}, .{}, .unrestricted, null) catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        else => err,
+    };
+    defer result.deinit(alloc);
+    try testing.expect(std.mem.find(u8, result.model_output, "MCP server 'keyed' needs FX_MCP_HOST_TEST_UNSET set before fx starts.") != null);
+}
+
+test "an open MCP search that matches nothing reports running out of memory and frees its result" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{
+        .name = "keyed",
+        .transport = .http,
+        .url = "https://example.invalid/mcp",
+        .bearer_token_env = @constCast("FX_MCP_HOST_TEST_UNSET"),
+    }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, openSearchNoMatchAllocationFailures, .{&c});
 }
 
 fn failureWith(code: i64, message: []const u8, data: ?[]const u8) runtime_mod.CallResult {

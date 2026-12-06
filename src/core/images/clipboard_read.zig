@@ -491,11 +491,55 @@ const RandomSteps = struct {
 };
 
 test "clipboard reads keep one read at a time on fuzzed step sequences" {
-    try std.testing.fuzz({}, fuzzClipboardRead, .{
-        .corpus = &(.{ "", "\x00\x01\x01\x00\x02", "\x00\x00\x03\x00\x01\x02\x02", "\x00\x01\x05\x04\x00\x02" } ++
-            @import("fuzz_corpus").clipboard_read.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const Read = fuzz_seed.Read;
+    const yes: Read = .{ .int = 1 };
+    const no: Read = .{ .int = 0 };
+    const Seed = struct {
+        fn step(comptime number: u8) [2]Read {
+            return .{ .{ .eos = false }, fuzz_seed.value(u8, number) };
+        }
+        fn verdict(comptime index: u8) [1]Read {
+            return .{fuzz_seed.ranged(u8, index)};
+        }
+    };
+    const seeds = [_][]const u8{
+        "",
+        fuzz_seed.encode(&(Seed.step(0) ++ [_]Read{ yes, yes } ++ Seed.step(1) ++ Seed.verdict(0) ++ Seed.step(1) ++ Seed.step(0) ++ [_]Read{ no, no } ++ Seed.step(2))),
+        fuzz_seed.encode(&(Seed.step(0) ++ [_]Read{ yes, no } ++ Seed.step(0) ++ [_]Read{ no, yes } ++ Seed.step(3) ++ [_]Read{no} ++ Seed.step(0) ++ [_]Read{ yes, yes } ++ Seed.step(1) ++ Seed.verdict(1) ++ Seed.step(2) ++ Seed.step(2))),
+        fuzz_seed.encode(&(Seed.step(0) ++ [_]Read{ yes, yes } ++ Seed.step(1) ++ Seed.verdict(2) ++ Seed.step(5) ++ [_]Read{ no, no } ++ Seed.step(4) ++ Seed.step(0) ++ [_]Read{ no, yes } ++ Seed.step(2))),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzClipboardRead, seeds[1..]);
+    const plays = [_][]const u8{ &.{ 0, 1, 1, 0, 2 }, &.{ 0, 0, 3, 0, 1, 2, 2 }, &.{ 0, 1, 5, 4, 0, 2 } };
+    for (seeds[1..], plays) |seed, play| {
+        var smith: std.testing.Smith = .{ .in = seed };
+        var played: PlayedSteps = .{ .inner = .{ .smith = &smith } };
+        try playSequence(&played);
+        try std.testing.expectEqualSlices(u8, play, played.steps[0..played.len]);
+    }
+    try std.testing.fuzz({}, fuzzClipboardRead, .{ .corpus = &(seeds ++ @import("fuzz_corpus").clipboard_read.*) });
 }
+
+const PlayedSteps = struct {
+    inner: SmithSteps,
+    steps: [64]u8 = undefined,
+    len: usize = 0,
+
+    fn step(self: *PlayedSteps) ?u8 {
+        const number = self.inner.step() orelse return null;
+        if (self.len < self.steps.len) {
+            self.steps[self.len] = number;
+            self.len += 1;
+        }
+        return number;
+    }
+    fn flag(self: *PlayedSteps) bool {
+        return self.inner.flag();
+    }
+    fn pick(self: *PlayedSteps, n: u8) u8 {
+        return self.inner.pick(n);
+    }
+};
 
 fn fuzzClipboardRead(_: void, smith: *std.testing.Smith) !void {
     try playSequence(SmithSteps{ .smith = smith });

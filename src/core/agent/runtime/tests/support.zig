@@ -24,6 +24,7 @@ const file_mutation = @import("../../../tooling/file_mutation.zig");
 const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const io_mod = @import("../../../shared/io.zig");
+const close_latch = @import("../../../shared/close_latch.zig");
 const pathing = @import("../../../workspace/pathing.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 const tool_runtime = @import("../../../tooling/tool_runtime.zig");
@@ -317,6 +318,7 @@ pub const FakeGateway = struct {
         alloc: Allocator,
         request: agent_stream_provider.ModelRequest,
     ) !agent_stream_provider.Result {
+        close_latch.holdWhileClosing("request");
         if (self.observe_request) |observe| try observe(request);
         const payload = request.prepared_request_body orelse
             try builtin_gateway.buildAgentRequest(alloc, request.data());
@@ -652,7 +654,7 @@ pub const FakeAgentRuntimeDeps = struct {
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
     observer: ?*runtime_observation.Observer = null,
     compact_on_retrying: bool = false,
-    pending_compaction: ?*bool = null,
+    pending_compaction: ?*runtime_agent.Agent = null,
     sign_in_closed_on_sign_in_wait: ?*std.atomic.Value(bool) = null,
     record_restored_prompt: bool = false,
     cancel_on_permission: ?*std.atomic.Value(bool) = null,
@@ -712,13 +714,15 @@ pub const FakeAgentRuntimeDeps = struct {
     credential_refresh_force_count: usize = 0,
     last_credential_refresh_expected_account: ?[]u8 = null,
     enable_interactive_notices: bool = false,
+    launch_effort_catalog_read: ?bool = null,
+    settled_launch_efforts: std.ArrayList(types.ReasoningEffort) = .empty,
     enable_recovery_checkpoint: bool = false,
     record_workspace_capture: bool = false,
     capture_log: std.ArrayList([]u8) = .empty,
     settles_when_marked: ?usize = null,
     enable_recovery_record: bool = false,
     recovery_record: ?[32]u8 = null,
-    recovery_own_resend_try: ?u16 = null,
+    recovery_own_resend: ?types.OwnResend = null,
     recovery_record_writes: usize = 0,
     recovery_record_clears: usize = 0,
     recovery_record_save_failures: usize = 0,
@@ -760,6 +764,7 @@ pub const FakeAgentRuntimeDeps = struct {
     texts_at_steering_take: ?usize = null,
     cancel_on_runtime_context: ?*std.atomic.Value(bool) = null,
     immediate_steering_messages: []const []const u8 = &.{},
+    second_immediate_steering_messages: []const []const u8 = &.{},
     immediate_steering_cancel_flag: ?*std.atomic.Value(bool) = null,
     immediate_steering_take_count: usize = 0,
     steering_worker: ?*worker_runtime.WorkerRuntime = null,
@@ -788,6 +793,7 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.restored_prompts);
         for (self.interactive_notices.items) |notice| types.freeSemanticNotice(self.alloc, notice);
         self.interactive_notices.deinit(self.alloc);
+        self.settled_launch_efforts.deinit(self.alloc);
         for (self.model_calls.items) |call| types.freeModelCallRecordStrings(self.alloc, call);
         self.model_calls.deinit(self.alloc);
         freeStringList(self.alloc, &self.context_notices);
@@ -918,6 +924,8 @@ pub const FakeAgentRuntimeDeps = struct {
             .hold_for_restart = if (self.restart_hold_end != null) holdForRestart else null,
             .available_model_capabilities = availableModelCapabilities,
             .resolve_model_capabilities = resolveModelCapabilities,
+            .read_capabilities_for_launch_effort = if (self.launch_effort_catalog_read != null) readCapabilitiesForLaunchEffort else null,
+            .settle_launch_effort = settleLaunchEffort,
             .model_catalog_failure = catalogFailure,
             .take_steering_boundary = if (self.steering_worker != null)
                 takeWorkerSteeringBoundary
@@ -1033,6 +1041,19 @@ pub const FakeAgentRuntimeDeps = struct {
         return capabilities;
     }
 
+    fn readCapabilitiesForLaunchEffort(raw: *anyopaque, model: []const u8) !model_capabilities.CatalogRead {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        return .{
+            .capabilities = try resolveModelCapabilities(raw, self.alloc, model),
+            .catalog_read = self.launch_effort_catalog_read.?,
+        };
+    }
+
+    fn settleLaunchEffort(raw: *anyopaque, effort: types.ReasoningEffort) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.settled_launch_efforts.append(self.alloc, effort) catch @panic("out of memory in a test");
+    }
+
     fn availableModelCapabilities(raw: *anyopaque, model: []const u8) model_capabilities.Capabilities {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         for (self.available_capability_overrides) |override| {
@@ -1096,9 +1117,14 @@ pub const FakeAgentRuntimeDeps = struct {
             },
             .cancelled => blk: {
                 self.immediate_steering_take_count += 1;
-                if (self.immediate_steering_take_count != 1) return .interrupt;
+                const messages = switch (self.immediate_steering_take_count) {
+                    1 => self.immediate_steering_messages,
+                    2 => self.second_immediate_steering_messages,
+                    else => return .interrupt,
+                };
+                if (messages.len == 0) return .interrupt;
                 if (self.immediate_steering_cancel_flag) |flag| flag.store(false, .seq_cst);
-                break :blk self.immediate_steering_messages;
+                break :blk messages;
             },
         };
         if (source.len == 0) return if (kind == .cancelled) .interrupt else .none;
@@ -1137,7 +1163,7 @@ pub const FakeAgentRuntimeDeps = struct {
             self.noteRecordSave('P');
         }
         switch (progress.recovery_record) {
-            .save => |saved| if (saved.own_resend_try) |try_number| try self.record("turn_piece:own_resend_try={d}", .{try_number}),
+            .save => |saved| if (saved.own_resend) |resend| try self.record("turn_piece:own_resend_try={d}", .{resend.try_number}),
             .keep, .clear => {},
         }
     }
@@ -1165,7 +1191,7 @@ pub const FakeAgentRuntimeDeps = struct {
                     return error.WriteFailed;
                 }
                 self.recovery_record = saved.record;
-                self.recovery_own_resend_try = saved.own_resend_try;
+                self.recovery_own_resend = saved.own_resend;
                 self.recovery_record_writes += 1;
                 self.noteRecordSave('S');
             },
@@ -2113,7 +2139,7 @@ pub const FakeAgentRuntimeDeps = struct {
         }
         try self.route_recovery_statuses.append(self.alloc, status);
         if (status.kind == .retrying and self.compact_on_retrying) {
-            if (self.pending_compaction) |pending| pending.* = true;
+            if (self.pending_compaction) |pending| pending.requestCompaction("fixture/model");
         }
         if (status.kind == .need_user) {
             if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
@@ -2367,7 +2393,7 @@ pub fn runFakePromptWithLifecycle(
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(hooks.alloc);
     try agent.restoreHistory(hooks.alloc, job.history);
-    hooks.pending_compaction = &agent.compaction_requested;
+    hooks.pending_compaction = &agent;
     defer hooks.pending_compaction = null;
     try runtime_orchestrator.processAgentPrompt(
         &agent,

@@ -1,26 +1,27 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
-const OptionDoc = command_specs.OptionDoc;
+const PackedOptionList = command_specs.PackedOptionList;
 
-pub fn flagName(doc: OptionDoc) []const u8 {
-    const end = std.mem.findScalar(u8, doc.flag, ' ') orelse doc.flag.len;
-    return doc.flag[0..end];
+pub fn flagName(flag: []const u8) []const u8 {
+    const end = std.mem.findScalar(u8, flag, ' ') orelse flag.len;
+    return flag[0..end];
 }
 
-pub fn takesValue(doc: OptionDoc) bool {
-    return std.mem.findScalar(u8, doc.flag, ' ') != null;
+pub fn takesValue(flag: []const u8) bool {
+    return std.mem.findScalar(u8, flag, ' ') != null;
 }
 
-pub fn idTable(comptime Id: type, comptime docs: []const OptionDoc) [docs.len]?Id {
+pub fn idTable(comptime Id: type, comptime docs: PackedOptionList) [docs.items.len]?Id {
     comptime {
         @setEvalBranchQuota(100_000);
-        var table: [docs.len]?Id = undefined;
+        var table: [docs.items.len]?Id = undefined;
         var used: [@typeInfo(Id).@"enum".field_names.len]bool = @splat(false);
-        for (docs, 0..) |doc, index| {
-            const name = flagName(doc);
+        for (0..docs.items.len) |index| {
+            const name = flagName(docs.flag(index));
             if (std.mem.eql(u8, name, "--") or name[0] != '-') {
                 table[index] = null;
                 continue;
@@ -68,17 +69,17 @@ pub const Failure = union(enum) {
         switch (self) {
             .unknown => |unknown| {
                 try writer.print("unknown flag {f}", .{text_utils.terminalSafe(unknown.flag)});
-                if (unknown.suggestion) |suggestion| try writer.print(" (did you mean {s}?)", .{suggestion});
+                if (unknown.suggestion) |suggestion| try fmt_rt.print(writer, " (did you mean {s}?)", .{suggestion});
             },
-            .missing_value => |flag| try writer.print("{s} needs a value", .{flag}),
-            .unexpected_value => |flag| try writer.print("{s} doesn't take a value", .{flag}),
-            .removed => |removed| try writer.print("{s} was removed; {s}", .{ removed.flag, removed.replacement }),
+            .missing_value => |flag| try fmt_rt.print(writer, "{s} needs a value", .{flag}),
+            .unexpected_value => |flag| try fmt_rt.print(writer, "{s} doesn't take a value", .{flag}),
+            .removed => |removed| try fmt_rt.print(writer, "{s} was removed; {s}", .{ removed.flag, removed.replacement }),
         }
     }
 };
 
 pub const Parser = struct {
-    docs: []const OptionDoc,
+    docs: PackedOptionList,
     args: []const [:0]const u8,
     index: usize = 0,
     options_ended: bool = false,
@@ -86,15 +87,15 @@ pub const Parser = struct {
     dash_operands: bool = false,
     failure: ?Failure = null,
 
-    pub fn init(docs: []const OptionDoc, args: []const [:0]const u8) Parser {
+    pub fn init(docs: PackedOptionList, args: []const [:0]const u8) Parser {
         return .{ .docs = docs, .args = args };
     }
 
-    pub fn initDashOperands(docs: []const OptionDoc, args: []const [:0]const u8) Parser {
+    pub fn initDashOperands(docs: PackedOptionList, args: []const [:0]const u8) Parser {
         return .{ .docs = docs, .args = args, .dash_operands = true };
     }
 
-    pub fn initPrefix(docs: []const OptionDoc, args: []const [:0]const u8) Parser {
+    pub fn initPrefix(docs: PackedOptionList, args: []const [:0]const u8) Parser {
         return .{ .docs = docs, .args = args, .prefix = true };
     }
 
@@ -127,10 +128,10 @@ pub const Parser = struct {
         const inline_value = if (name.len < arg.len) arg[name.len + 1 ..] else null;
         const index = self.find(name) orelse
             return self.fail(.{ .unknown = .{ .flag = name, .suggestion = self.closest(name) } });
-        const doc = self.docs[index];
-        if (doc.replacement) |replacement|
+        const flag = self.docs.flag(index);
+        if (self.docs.replacement(index)) |replacement|
             return self.fail(.{ .removed = .{ .flag = name, .replacement = replacement } });
-        if (!takesValue(doc)) {
+        if (!takesValue(flag)) {
             if (inline_value != null) return self.fail(.{ .unexpected_value = name });
             return .{ .option = .{ .index = index } };
         }
@@ -142,8 +143,8 @@ pub const Parser = struct {
     }
 
     fn find(self: *const Parser, name: []const u8) ?usize {
-        for (self.docs, 0..) |doc, index| {
-            const candidate = flagName(doc);
+        for (0..self.docs.len()) |index| {
+            const candidate = flagName(self.docs.flag(index));
             if (!std.mem.eql(u8, candidate, "--") and std.mem.eql(u8, candidate, name)) return index;
         }
         return null;
@@ -151,9 +152,9 @@ pub const Parser = struct {
 
     fn closest(self: *const Parser, name: []const u8) ?[]const u8 {
         var nearest: Nearest = .{ .word = name };
-        for (self.docs) |doc| {
-            if (doc.replacement != null or doc.hidden) continue;
-            const candidate = flagName(doc);
+        for (0..self.docs.len()) |index| {
+            if (self.docs.replacement(index) != null or self.docs.hidden(index)) continue;
+            const candidate = flagName(self.docs.flag(index));
             if (std.mem.eql(u8, candidate, "--") or candidate[0] != '-') continue;
             nearest.offer(candidate);
         }
@@ -166,7 +167,7 @@ pub const Parser = struct {
     }
 };
 
-pub fn firstFailure(docs: []const OptionDoc, args: []const [:0]const u8) ?Failure {
+pub fn firstFailure(docs: PackedOptionList, args: []const [:0]const u8) ?Failure {
     return failureOf(.init(docs, args));
 }
 
@@ -184,14 +185,14 @@ pub fn hasJsonFlag(start: Parser) bool {
             .positional => continue,
             .option => |option| option,
         };
-        if (std.mem.eql(u8, flagName(parser.docs[match.index]), "--json")) return true;
+        if (std.mem.eql(u8, flagName(parser.docs.flag(match.index)), "--json")) return true;
     }
     return false;
 }
 
-pub fn valueRange(doc: OptionDoc) ?struct { min: u64, max: u64 } {
-    const space = std.mem.findScalarLast(u8, doc.flag, ' ') orelse return null;
-    const placeholder = doc.flag[space + 1 ..];
+pub fn valueRange(flag: []const u8) ?struct { min: u64, max: u64 } {
+    const space = std.mem.findScalarLast(u8, flag, ' ') orelse return null;
+    const placeholder = flag[space + 1 ..];
     if (placeholder.len < 5 or placeholder[0] != '<' or placeholder[placeholder.len - 1] != '>') return null;
     const range = placeholder[1 .. placeholder.len - 1];
     const dash = std.mem.findScalar(u8, range, '-') orelse return null;
@@ -206,12 +207,12 @@ pub fn writeRangeFailure(w: *std.Io.Writer, start: Parser) std.Io.Writer.Error!b
     while (parser.next() catch return false) |item| switch (item) {
         .positional => {},
         .option => |match| {
-            const doc = parser.docs[match.index];
-            const range = valueRange(doc) orelse continue;
+            const flag = parser.docs.flag(match.index);
+            const range = valueRange(flag) orelse continue;
             const value = match.value orelse continue;
             const number = std.fmt.parseUnsigned(u64, value, 10) catch null;
             if (number) |n| if (n >= range.min and n <= range.max) continue;
-            try w.print("{s} takes a whole number from {d} to {d}, not {f}", .{ flagName(doc), range.min, range.max, text_utils.terminalSafe(value) });
+            try w.print("{s} takes a whole number from {d} to {d}, not {f}", .{ flagName(flag), range.min, range.max, text_utils.terminalSafe(value) });
             return true;
         },
     };
@@ -305,7 +306,7 @@ fn fuzzParserLaws(_: void, smith: *std.testing.Smith) !void {
         count += 1;
     }
     const argv = args[0..count];
-    const docs: []const OptionDoc = &builtin_commands.ask_options;
+    const docs = builtin_commands.ask_options;
 
     var parser = Parser.init(docs, argv);
     var again = Parser.init(docs, argv);
@@ -330,7 +331,7 @@ fn fuzzParserLaws(_: void, smith: *std.testing.Smith) !void {
         switch (found) {
             .positional => |text| try std.testing.expect(borrowed(&storage, text)),
             .option => |match| {
-                try std.testing.expect(match.index < docs.len);
+                try std.testing.expect(match.index < docs.len());
                 if (match.value) |value| try std.testing.expect(borrowed(&storage, value));
             },
         }
@@ -338,7 +339,7 @@ fn fuzzParserLaws(_: void, smith: *std.testing.Smith) !void {
 
     var range_message: [4096]u8 = undefined;
     var range_writer: std.Io.Writer = .fixed(&range_message);
-    _ = try writeRangeFailure(&range_writer, .init(&builtin_commands.sessions_options, argv));
+    _ = try writeRangeFailure(&range_writer, .init(builtin_commands.sessions_options, argv));
     try std.testing.expect(text_utils.isTerminalSafe(range_writer.buffered()));
 }
 
@@ -349,24 +350,24 @@ fn borrowed(storage: []const u8, text: []const u8) bool {
     return at >= start and at + text.len <= start + storage.len;
 }
 
-const test_docs = [_]OptionDoc{
+const test_docs = command_specs.packOptions(&.{
     .{ .flag = "--model <id>", .description = "" },
     .{ .flag = "--fast", .description = "" },
     .{ .flag = "--no-fast", .description = "" },
     .{ .flag = "--verbose", .description = "" },
     .{ .flag = "--old <id>", .description = "", .replacement = "use --model <id>" },
     .{ .flag = "--", .description = "" },
-};
+});
 
 fn collect(args: []const [:0]const u8, out: []Item) !usize {
-    var parser = Parser.init(&test_docs, args);
+    var parser = Parser.init(test_docs, args);
     var count: usize = 0;
     while (try parser.next()) |item| : (count += 1) out[count] = item;
     return count;
 }
 
 fn expectFailure(args: []const [:0]const u8, expected: []const u8) !void {
-    var parser = Parser.init(&test_docs, args);
+    var parser = Parser.init(test_docs, args);
     while (parser.next() catch {
         var buffer: [128]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
@@ -395,17 +396,17 @@ test "a value may start with a dash" {
 }
 
 test "dash-operand mode keeps a dash-leading operand but still checks long flags" {
-    const docs = [_]OptionDoc{
+    const docs = command_specs.packOptions(&.{
         .{ .flag = "-h", .description = "" },
         .{ .flag = "--json", .description = "" },
-    };
-    var parser: Parser = .initDashOperands(&docs, &.{ "-_u88j00skyI", "-h", "--json" });
+    });
+    var parser: Parser = .initDashOperands(docs, &.{ "-_u88j00skyI", "-h", "--json" });
     try std.testing.expectEqualStrings("-_u88j00skyI", (try parser.next()).?.positional);
     try std.testing.expectEqual(@as(usize, 0), (try parser.next()).?.option.index);
     try std.testing.expectEqual(@as(usize, 1), (try parser.next()).?.option.index);
     try std.testing.expectEqual(@as(?Item, null), try parser.next());
 
-    var typo: Parser = .initDashOperands(&docs, &.{"--jsno"});
+    var typo: Parser = .initDashOperands(docs, &.{"--jsno"});
     try std.testing.expectError(error.InvalidFlag, typo.next());
     try std.testing.expectEqualStrings("--jsno", typo.failure.?.unknown.flag);
 }
@@ -425,7 +426,7 @@ test "a removed flag is never suggested" {
 
 test "id tables follow flag names" {
     const Id = enum { model, fast, no_fast, verbose, old };
-    const table = comptime idTable(Id, &test_docs);
+    const table = comptime idTable(Id, test_docs);
     try std.testing.expectEqual(Id.model, table[0].?);
     try std.testing.expectEqual(Id.no_fast, table[2].?);
     try std.testing.expectEqual(@as(?Id, null), table[5]);
@@ -438,10 +439,10 @@ test "edit distance" {
 }
 
 test "prefix mode stops at the first argument it does not own" {
-    const docs = [_]OptionDoc{
+    const docs = command_specs.packOptions(&.{
         .{ .flag = "--model <id>", .description = "" },
         .{ .flag = "--fast", .description = "" },
-    };
+    });
     const cases = [_]struct { args: []const [:0]const u8, stop: usize }{
         .{ .args = &.{ "--model", "m", "ask", "--fast" }, .stop = 2 },
         .{ .args = &.{ "--fast", "-c" }, .stop = 1 },
@@ -449,12 +450,12 @@ test "prefix mode stops at the first argument it does not own" {
         .{ .args = &.{ "--fast", "--fast" }, .stop = 2 },
     };
     for (cases) |case| {
-        var parser: Parser = .initPrefix(&docs, case.args);
+        var parser: Parser = .initPrefix(docs, case.args);
         while (try parser.next()) |_| {}
         try std.testing.expectEqual(case.stop, parser.index);
     }
 
-    var missing: Parser = .initPrefix(&docs, &.{"--model"});
+    var missing: Parser = .initPrefix(docs, &.{"--model"});
     try std.testing.expectError(error.InvalidFlag, missing.next());
     try std.testing.expectEqualStrings("--model", missing.failure.?.missing_value);
 }

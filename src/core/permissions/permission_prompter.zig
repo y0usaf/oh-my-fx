@@ -10,6 +10,7 @@ pub const Prompter = struct {
     observer: ?*observation.Observer = null,
     cancel_flag: ?*const std.atomic.Value(bool) = null,
     person_answers: bool = false,
+    parent_checks: bool = false,
     context: *anyopaque,
     request_fn: *const fn (
         *anyopaque,

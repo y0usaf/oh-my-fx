@@ -197,7 +197,7 @@ pub fn parseLegacyState(arena: Allocator, ref: LegacyStateRef, bytes: []const u8
         return null;
     }
     const State = struct { summary: []const u8, users: []const []const u8 };
-    const state = json_decode.parseFromSliceLeaky(State, arena, bytes, .{
+    const state = json_decode.text_only.parseFromSliceLeaky(State, arena, bytes, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
@@ -214,7 +214,7 @@ pub fn parseLegacyState(arena: Allocator, ref: LegacyStateRef, bytes: []const u8
 
 pub fn parse(arena: Allocator, summary: []const u8) Allocator.Error!?Payload {
     if (!isPayload(summary)) return null;
-    const payload = json_decode.parseFromSliceLeaky(Payload, arena, summary[marker.len..], .{
+    const payload = json_decode.text_only.parseFromSliceLeaky(Payload, arena, summary[marker.len..], .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
@@ -781,6 +781,31 @@ test "older checkpoints yield their exact users from the named state file" {
     try testing.expect(try parseLegacyState(arena, ref, state[0 .. state.len - 1]) == null);
     try testing.expect(legacyStateRef(legacy_handoff_open ++ "no state here") == null);
     try testing.expect(legacyStateRef(marker ++ "{}") == null);
+}
+
+test "a payload or an older state file whose text is an array of numbers is not read" {
+    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("Earlier work.", (try parse(arena, marker ++ "{\"earlier\":\"Earlier work.\"}")).?.earlier);
+    for ([_][]const u8{
+        marker ++ "{\"earlier\":[27,91,50,74]}",
+        marker ++ "{\"turns\":[{\"number\":1,\"users\":[[104,105]]}],\"turn_count\":1}",
+        marker ++ "{\"entries\":[{\"id\":\"R1\",\"text\":[82,49]}]}",
+        marker ++ "{\"runtime_context\":[[109]]}",
+    }) |summary| try testing.expect(try parse(arena, summary) == null);
+    for ([_][]const u8{
+        "{\"version\":1,\"summary\":\"Earlier work.\",\"users\":[\"hi\"],\"archives\":[]}",
+        "{\"version\":1,\"summary\":\"Earlier work.\",\"users\":[[104,105]],\"archives\":[]}",
+        "{\"version\":1,\"summary\":[69],\"users\":[\"hi\"],\"archives\":[]}",
+    }, [_]bool{ true, false, false }) |state, readable| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(state, &digest, .{});
+        const summary = try arena.print("{s}\n## Conversation summary\n> fx-compaction-state-v1 result-state-1-2.txt {d} {x}\n", .{ legacy_handoff_open, state.len, digest });
+        const read = try parseLegacyState(arena, legacyStateRef(summary).?, state);
+        try testing.expectEqual(readable, read != null);
+    }
 }
 
 test "a payload saved before the summary kept a runtime context reads the same, and a new one keeps its copy apart from the text" {

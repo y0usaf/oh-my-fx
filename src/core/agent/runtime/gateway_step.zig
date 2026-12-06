@@ -11,7 +11,6 @@ const runtime_telemetry = @import("telemetry.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const observation = @import("observation.zig");
-const request_recovery = @import("request_recovery.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
@@ -55,7 +54,6 @@ pub fn streamModelCompletion(
     alloc: Allocator,
     request_value: agent_stream_provider.ModelRequest,
 ) !StreamResult {
-    request_recovery.RequestRecovery.holdWhileClosing();
     if (request_value.cancel_flag.load(.seq_cst)) {
         return agent_stream_provider.failResult(error.Cancelled);
     }

@@ -329,7 +329,11 @@ pub fn runLogin(
 ) !void {
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
-    defer runtime.deinit(alloc);
+    defer {
+        _ = runtime.cancel(alloc);
+        runtime.keepDiscarded(alloc, .codex);
+        runtime.deinit(alloc);
+    }
     if (!try startSignIn(&runtime, alloc, transport)) return error.ChatGptLoginBusy;
 
     const authorization_url = (try runtime.browserUrlAlloc(alloc)) orelse
@@ -1000,9 +1004,20 @@ fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a Codex refresh frees each token once on fuzzed replies" {
-    try std.testing.fuzz({}, fuzzRefreshReply, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").codex_refresh_reply.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const yes = comptime fuzz_seed.value(bool, true);
+    const no = comptime fuzz_seed.value(bool, false);
+    const seeds = [_][]const u8{
+        "",
+        fuzz_seed.encode(&.{ .{ .int = 0 }, .{ .bytes = "{\"access_token\":" } }),
+        fuzz_seed.encode(&.{ .{ .int = 1 }, yes, .{ .int = 3 }, fuzz_seed.ranged(i64, 3600), yes, no }),
+        fuzz_seed.encode(&.{ .{ .int = 2 }, no, .{ .int = 0 }, yes, yes, fuzz_seed.value(i64, 4102444800) }),
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, -1000), yes, no }),
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, 1000), yes, no }),
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, -1000), no, no }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzRefreshReply, &seeds);
+    try std.testing.fuzz({}, fuzzRefreshReply, .{ .corpus = &(seeds ++ @import("fuzz_corpus").codex_refresh_reply.*) });
 }
 
 test "ChatGPT browser authorization URL uses PKCE without device authentication" {

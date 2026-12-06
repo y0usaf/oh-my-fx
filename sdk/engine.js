@@ -1790,7 +1790,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const eventFor = (update) => {
       if (update.sessionUpdate === "agent_message_chunk") {
         const delta = update.content?.text;
-        if (!delta || delta.startsWith("[context]")) return null;
+        if (!delta) return null;
         return { type: "text_delta", delta };
       }
       if (update.sessionUpdate === "agent_thought_chunk") {

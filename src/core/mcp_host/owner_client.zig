@@ -3,6 +3,8 @@ const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("../shared/process_group.zig");
+const close_latch = @import("../shared/close_latch.zig");
 const net_connect = @import("../shared/net_connect.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -44,6 +46,7 @@ pub const Client = struct {
     closed: bool = false,
     last_spawn_ms: i64 = 0,
     spawned: std.ArrayList(std.c.pid_t) = .empty,
+    connection_slot: ?process_group.Slot = null,
 
     pub fn init(io: std.Io, gpa: Allocator, fx_home: []const u8, spawn_owner: bool, wake: Wake) Error!Client {
         const socket_path = try std.Io.Dir.path.join(gpa, &.{ fx_home, owner.run_dir_name, owner.socket_name });
@@ -207,13 +210,13 @@ pub const Client = struct {
         };
         defer c.gpa.free(exe);
         var argv = [_][]const u8{ exe, owner.mode, c.fx_home };
-        const child = std.process.spawn(c.io, .{
+        const child = process_group.spawnOutliving(c.io, .{
             .argv = &argv,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
             .pgid = 0,
-        }) catch |err| {
+        }, .mcp_owner) catch |err| {
             debug_trace.logf("mcp-owner", "owner not started err={s}", .{@errorName(err)});
             return null;
         };
@@ -240,8 +243,19 @@ pub const Client = struct {
 
     fn connect(c: *Client, deadline: i64) !void {
         const address = std.Io.net.UnixAddress.init(c.socket_path) catch return error.SharingUnavailable;
-        const stream = address.connect(c.io) catch return error.SharingUnavailable;
-        errdefer stream.close(c.io);
+        process_group.beginConnection() catch return error.SharingUnavailable;
+        const stream = address.connect(c.io) catch {
+            process_group.abandonConnection();
+            return error.SharingUnavailable;
+        };
+        const slot = process_group.listConnection(stream.socket.handle) orelse {
+            stream.close(c.io);
+            return error.SharingUnavailable;
+        };
+        errdefer {
+            process_group.releaseConnection(slot);
+            stream.close(c.io);
+        }
         var client = c;
         c.write_mutex.lockUncancelable(c.io);
         const sent = client.sendOn(stream, .{ .hello = .{ .pid = @intCast(std.c.getpid()) } });
@@ -273,6 +287,9 @@ pub const Client = struct {
             c.closed = true;
             return error.SharingUnavailable;
         };
+        c.mutex.lockUncancelable(c.io);
+        c.connection_slot = slot;
+        c.mutex.unlock(c.io);
         debug_trace.logf("mcp-owner", "owner connected socket={s}", .{c.socket_path});
     }
 
@@ -339,11 +356,14 @@ pub const Client = struct {
         const stream = c.stream;
         c.stream = null;
         c.closed = true;
+        const slot = c.connection_slot;
+        c.connection_slot = null;
         c.mutex.unlock(c.io);
         if (c.reader) |*reader| {
             reader.cancel(c.io) catch {};
             c.reader = null;
         }
+        if (slot) |listed| process_group.releaseConnection(listed);
         if (stream) |open| open.close(c.io);
     }
 };
@@ -627,6 +647,91 @@ test "closing a client whose reader waits for a frame returns at once" {
     client.close();
     try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - started < 1_000);
     client.deinit();
+
+    stop.store(true, .release);
+    thread.join();
+    joined = true;
+}
+
+test "a close's pass ends every connection to the owner, and each client still closes" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "end");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var stop = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, serveOnThread, .{ testing.io, alloc, home, &stop });
+    var joined = false;
+    defer if (!joined) {
+        stop.store(true, .release);
+        thread.join();
+    };
+    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    defer alloc.free(path);
+    try waitForSocket(path);
+
+    var woken: u8 = 0;
+    const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
+    var client = try Client.init(testing.io, alloc, home, false, wake);
+    try client.ensureReady(5_000);
+    try testing.expect(!client.isClosed());
+    _ = process_group.stopEvery(0, .{});
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (!client.isClosed()) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.TestUnexpectedResult;
+        testing.io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    client.deinit();
+    _ = process_group.stopEvery(0, .{});
+
+    stop.store(true, .release);
+    thread.join();
+    joined = true;
+}
+
+test "a connect after a close's save holds, and opens no connection to the owner" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "held");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var stop = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, serveOnThread, .{ testing.io, alloc, home, &stop });
+    var joined = false;
+    defer if (!joined) {
+        stop.store(true, .release);
+        thread.join();
+    };
+    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    defer alloc.free(path);
+    try waitForSocket(path);
+
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    close_latch.close();
+    var woken: u8 = 0;
+    const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
+    var client = try Client.init(testing.io, alloc, home, false, wake);
+    defer client.deinit();
+    const Connect = struct {
+        fn run(c: *Client, done: *std.atomic.Value(bool)) void {
+            c.ensureReady(5_000) catch {};
+            done.store(true, .seq_cst);
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    const connecting = try std.Thread.spawn(.{}, Connect.run, .{ &client, &done });
+    while (close_latch.heldForTest() == 0) std.Thread.yield() catch {};
+    client.mutex.lockUncancelable(testing.io);
+    const connected_while_closing = client.stream != null or client.connection_slot != null;
+    client.mutex.unlock(testing.io);
+    const returned_while_closing = done.load(.seq_cst);
+    close_latch.resetForTest();
+    connecting.join();
+    try testing.expect(!connected_while_closing);
+    try testing.expect(!returned_while_closing);
 
     stop.store(true, .release);
     thread.join();

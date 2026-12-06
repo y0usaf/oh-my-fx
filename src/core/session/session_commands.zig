@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("../app/app_permission_runtime.zig");
@@ -84,7 +85,7 @@ pub fn reportUserSettingsCommit(
     try appendShadowedUserSources(&out.writer, patch, detailed.sources);
     try appendCommitCleanup(&out.writer, outcome);
     if (session_error) |err| {
-        try out.writer.print("; current-session recovery degraded ({s})", .{@errorName(err)});
+        try fmt_rt.print(&out.writer, "; current-session recovery degraded ({s})", .{@errorName(err)});
     }
     const text = try out.toOwnedSlice();
     defer app.alloc.free(text);
@@ -104,13 +105,14 @@ fn writeUserSettingsCommitUnknownSource(
     var out: std.Io.Writer.Allocating = .init(app.alloc);
     defer out.deinit();
 
-    try out.writer.print(
+    try fmt_rt.print(
+        &out.writer,
         "saved to global settings (scope=global); next-startup source unknown ({s})",
         .{@errorName(resolution_error)},
     );
     try appendCommitCleanup(&out.writer, outcome);
     if (session_error) |err| {
-        try out.writer.print("; current-session recovery degraded ({s})", .{@errorName(err)});
+        try fmt_rt.print(&out.writer, "; current-session recovery degraded ({s})", .{@errorName(err)});
     }
     const text = try out.toOwnedSlice();
     defer app.alloc.free(text);
@@ -128,12 +130,14 @@ pub fn reportUserSettingsFailure(
     defer out.deinit();
 
     if (err == error.SettingsCommitIndeterminate) {
-        try out.writer.print(
+        try fmt_rt.print(
+            &out.writer,
             "global settings persistence uncertain (scope=global, error={s})",
             .{@errorName(err)},
         );
     } else {
-        try out.writer.print(
+        try fmt_rt.print(
+            &out.writer,
             "{s}not saved to global settings ({s})",
             .{ if (runtime_changed) "active for this process but " else "", @errorName(err) },
         );
@@ -252,7 +256,7 @@ fn appendShadowedUserSource(
     } else {
         try writer.writeAll(", ");
     }
-    try writer.print("{s}={s}", .{ field, @tagName(source) });
+    try fmt_rt.print(writer, "{s}={s}", .{ field, @tagName(source) });
 }
 
 fn appendCommitCleanup(writer: *std.Io.Writer, outcome: config_runtime.CommitOutcome) !void {
@@ -264,7 +268,8 @@ fn appendCommitCleanup(writer: *std.Io.Writer, outcome: config_runtime.CommitOut
 
 fn appendLegacyCleanup(writer: *std.Io.Writer, cleanup: config_runtime.LegacyCleanup) !void {
     if (cleanup.fields_removed > 0) {
-        try writer.print(
+        try fmt_rt.print(
+            writer,
             "; normalized {d} legacy value{s} across {d} workspace{s}",
             .{
                 cleanup.fields_removed,
@@ -275,7 +280,7 @@ fn appendLegacyCleanup(writer: *std.Io.Writer, cleanup: config_runtime.LegacyCle
         );
     }
     for (cleanup.recovery_paths) |path| {
-        try writer.print("; recovery={s}", .{path});
+        try fmt_rt.print(writer, "; recovery={s}", .{path});
     }
 }
 
@@ -421,11 +426,34 @@ pub fn Commands(comptime App: type) type {
 
         pub fn handleModel(app: *App, agent: *AppAgent, query: []const u8) !void {
             if (query.len == 0) {
-                try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = provider_runtime.modelOf(app, agent) }, true);
+                const body = try app.alloc.print("{f}", .{text_utils.terminalSafe(provider_runtime.modelOf(app, agent))});
+                defer app.alloc.free(body);
+                try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = body }, true);
                 return;
             }
 
-            const resolved = try resolveModelQuery(app, query);
+            const resolved = (try resolveModelQuery(app, query)) orelse {
+                if (comptime @hasDecl(App, "holdModelQueryForCatalog")) {
+                    if (!try app.holdModelQueryForCatalog(query)) return applyHeldModelQuery(app, agent, query);
+                    const message = try app.alloc.print("Loading the model list to find {f}.", .{text_utils.terminalSafe(query)});
+                    defer app.alloc.free(message);
+                    try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = message }, true);
+                }
+                return;
+            };
+            defer app.alloc.free(resolved);
+            try setResolvedModel(app, agent, resolved, true);
+        }
+
+        pub fn dropStaleHeldModelQuery(app: *App, query: []const u8) !void {
+            debug_trace.logf("catalog", "held model query dropped reason=stale bytes={d}", .{query.len});
+            const message = try app.alloc.print("Model not changed: the chat, provider, or sign-in changed before the model list loaded. Run /model {f} again.", .{text_utils.terminalSafe(query)});
+            defer app.alloc.free(message);
+            try app.writeDomainNotice(.{ .topic = "model", .tone = .warning, .body = message }, true);
+        }
+
+        pub fn applyHeldModelQuery(app: *App, agent: *AppAgent, query: []const u8) !void {
+            const resolved = (try resolveModelQueryFromCache(app, query)) orelse try app.alloc.dupe(u8, query);
             defer app.alloc.free(resolved);
             try setResolvedModel(app, agent, resolved, true);
         }
@@ -601,7 +629,8 @@ pub fn Commands(comptime App: type) type {
                 target.pattern,
                 .allow,
             ) catch |err| {
-                const notice_rule_write_fail = try app.alloc.print(
+                const notice_rule_write_fail = try fmt_rt.allocPrint(
+                    app.alloc,
                     "failed to add rule to settings (scope={s}, error={s})",
                     .{ allowlistScopeWord(permission_scope), @errorName(err) },
                 );
@@ -642,7 +671,8 @@ pub fn Commands(comptime App: type) type {
                 target.category,
                 target.pattern,
             ) catch |err| {
-                const notice = try app.alloc.print(
+                const notice = try fmt_rt.allocPrint(
+                    app.alloc,
                     "failed to remove rule from settings (scope={s}, error={s})",
                     .{ allowlistScopeWord(permission_scope), @errorName(err) },
                 );
@@ -686,7 +716,8 @@ pub fn Commands(comptime App: type) type {
                 permissionWorkspaceRoot(app, permission_scope),
                 reset_scope,
             ) catch |err| {
-                const notice_reset_fail = try app.alloc.print(
+                const notice_reset_fail = try fmt_rt.allocPrint(
+                    app.alloc,
                     "failed to reset rules in settings (scope={s}, error={s})",
                     .{ allowlistScopeWord(permission_scope), @errorName(err) },
                 );
@@ -706,7 +737,8 @@ pub fn Commands(comptime App: type) type {
             };
 
             var detailed = loadDetailedSettingsForNotice(app) catch |err| {
-                const msg = try app.alloc.print(
+                const msg = try fmt_rt.allocPrint(
+                    app.alloc,
                     "reset {s}: removed {d} rule{s} (scope={s}); saved but effective source unknown and runtime reload failed ({s})",
                     .{
                         allowlistResetScopeLabel(reset_scope),
@@ -722,7 +754,8 @@ pub fn Commands(comptime App: type) type {
             };
             defer detailed.deinit(app.alloc);
             if (postCommitResolutionError(detailed)) |err| {
-                const msg = try app.alloc.print(
+                const msg = try fmt_rt.allocPrint(
+                    app.alloc,
                     "reset {s}: removed {d} rule{s} (scope={s}); saved but effective source unknown and runtime reload failed ({s})",
                     .{
                         allowlistResetScopeLabel(reset_scope),
@@ -739,7 +772,8 @@ pub fn Commands(comptime App: type) type {
             replaceEffectivePermissionRules(app, &detailed);
 
             const shadow = permissionShadowLabel(detailed.permission_sources, permission_scope);
-            const msg = try app.alloc.print(
+            const msg = try fmt_rt.allocPrint(
+                app.alloc,
                 "reset {s}: removed {d} rule{s} (scope={s}){s}{s}",
                 .{
                     allowlistResetScopeLabel(reset_scope),
@@ -1046,6 +1080,9 @@ pub fn Commands(comptime App: type) type {
 
         fn applyEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, report: EffortReport, persist: bool) !void {
             agent.effort = effort;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                agent.session_persistence.process_effort_override = null;
+            }
             agent.worker.syncQueuedPromptEffort(agent.effort);
 
             if (persist) {
@@ -1065,7 +1102,7 @@ pub fn Commands(comptime App: type) type {
         fn announceEffortSelection(app: *App, agent: *AppAgent) !void {
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use reasoning effort " else "Reasoning effort set to ";
-            const line = try app.alloc.print("{s}{s} for {s}", .{ prefix, agent.effort.displayLabel(), provider_runtime.modelOf(app, agent) });
+            const line = try app.alloc.print("{s}{s} for {f}", .{ prefix, agent.effort.displayLabel(), text_utils.terminalSafe(provider_runtime.modelOf(app, agent)) });
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
             if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
@@ -1104,9 +1141,9 @@ pub fn Commands(comptime App: type) type {
 
         fn writeNoEffortLevelsNotice(app: *App, model: []const u8, retry: []const u8, loading: bool) !void {
             const message = if (loading)
-                try app.alloc.print("levels for {s} are still loading; try {s} again in a moment", .{ model, retry })
+                try app.alloc.print("levels for {f} are still loading; try {s} again in a moment", .{ text_utils.terminalSafe(model), retry })
             else
-                try app.alloc.print("{s} has no levels to choose from", .{model});
+                try app.alloc.print("{f} has no levels to choose from", .{text_utils.terminalSafe(model)});
             defer app.alloc.free(message);
             try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
         }
@@ -1140,9 +1177,9 @@ pub fn Commands(comptime App: type) type {
                 try offered.appendSlice(app.alloc, option.displayLabel());
             }
             const message = if (parsed) |effort|
-                try app.alloc.print("{s} is not available for {s}; levels: {s}", .{ effort.label(), model, offered.items })
+                try app.alloc.print("{s} is not available for {f}; levels: {s}", .{ effort.label(), text_utils.terminalSafe(model), offered.items })
             else
-                try app.alloc.print("levels for {s}: {s}", .{ model, offered.items });
+                try app.alloc.print("levels for {f}: {s}", .{ text_utils.terminalSafe(model), offered.items });
             defer app.alloc.free(message);
             try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
             return .done;
@@ -1169,6 +1206,7 @@ pub fn Commands(comptime App: type) type {
             ultrafast_mode: bool,
         ) !void {
             const target = modelChoiceTarget(app) orelse agent;
+            dropHeldModelQueryFor(app, target);
             endPickerOnSubmit(app);
             const pick: setting_change.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
             if (picked.reasoning_efforts.len > 0 and try holdEffortChange(app, target, effort, .none, pick)) return;
@@ -1264,7 +1302,8 @@ pub fn Commands(comptime App: type) type {
             target: AllowlistTarget,
         ) !void {
             var detailed = loadDetailedSettingsForNotice(app) catch |err| {
-                const detail = try app.alloc.print(
+                const detail = try fmt_rt.allocPrint(
+                    app.alloc,
                     "saved but effective source unknown and runtime reload failed ({s})",
                     .{@errorName(err)},
                 );
@@ -1276,7 +1315,8 @@ pub fn Commands(comptime App: type) type {
             };
             defer detailed.deinit(app.alloc);
             if (postCommitResolutionError(detailed)) |err| {
-                const detail = try app.alloc.print(
+                const detail = try fmt_rt.allocPrint(
+                    app.alloc,
                     "saved but effective source unknown and runtime reload failed ({s})",
                     .{@errorName(err)},
                 );
@@ -1290,7 +1330,7 @@ pub fn Commands(comptime App: type) type {
 
             const shadow = permissionShadowLabel(detailed.permission_sources, permission_scope);
             const detail = if (shadow.len > 0)
-                try app.alloc.print("global rules shadowed by {s}", .{shadow})
+                try fmt_rt.allocPrint(app.alloc, "global rules shadowed by {s}", .{shadow})
             else
                 try app.alloc.dupe(u8, "");
             defer app.alloc.free(detail);
@@ -1330,21 +1370,21 @@ pub fn Commands(comptime App: type) type {
             defer out.deinit();
 
             if (hasAllowlistRules(rules)) {
-                try out.writer.print("{s} persistent allow rules:\n", .{allowlistViewWord(view)});
+                try fmt_rt.print(&out.writer, "{s} persistent allow rules:\n", .{allowlistViewWord(view)});
                 try writeAllowlistRuleGroups(&out.writer, rules);
             } else {
-                try out.writer.print("{s} persistent allow rules: (none)\n", .{allowlistViewWord(view)});
+                try fmt_rt.print(&out.writer, "{s} persistent allow rules: (none)\n", .{allowlistViewWord(view)});
             }
             const shadow = permissionShadowLabel(detailed.permission_sources, .user);
             if ((view == .effective or view == .user) and
                 detailed.permission_sources.user.rules.len > 0 and
                 shadow.len > 0)
             {
-                try out.writer.print("global rules are shadowed by {s}\n", .{shadow});
+                try fmt_rt.print(&out.writer, "global rules are shadowed by {s}\n", .{shadow});
             }
             const web_fetch_warning_count = permissions.webFetchRuleWarningCount(rules);
             if (web_fetch_warning_count > 0) {
-                try out.writer.print("ignored {d} malformed web_fetch rule{s}; expected domain:<canonical-hostname>\n", .{
+                try fmt_rt.print(&out.writer, "ignored {d} malformed web_fetch rule{s}; expected domain:<canonical-hostname>\n", .{
                     web_fetch_warning_count,
                     if (web_fetch_warning_count == 1) "" else "s",
                 });
@@ -1365,11 +1405,11 @@ pub fn Commands(comptime App: type) type {
                 return;
             };
             defer detailed.deinit(app.alloc);
-            const msg = try app.alloc.print("model: {s}\nmodel_config_source: {s}\npermission_mode: {s}\nworkspace: {s}\nstep_limit: {d}", .{
-                provider_runtime.model(app),
+            const msg = try app.alloc.print("model: {f}\nmodel_config_source: {s}\npermission_mode: {s}\nworkspace: {f}\nstep_limit: {d}", .{
+                text_utils.terminalSafe(provider_runtime.model(app)),
                 @tagName(detailed.sources.models.get(model_provider.NameKey.fromProvider(.gateway))),
                 permissions.permissionModeDisplayLabel(app_permission_runtime.Runtime(App).viewOf(app, agents.screenAgentOf(app)).mode),
-                app.workspace_root,
+                text_utils.terminalSafe(app.workspace_root),
                 app.agent_step_limit,
             });
             defer app.alloc.free(msg);
@@ -1385,7 +1425,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn writeSettingsLoadError(app: *App, err: anyerror) !void {
-            const msg = try app.alloc.print("Failed to load settings: {s}", .{@errorName(err)});
+            const msg = try fmt_rt.allocPrint(app.alloc, "Failed to load settings: {s}", .{@errorName(err)});
             defer app.alloc.free(msg);
             try app.writeDomainNotice(.{ .topic = "settings", .tone = .@"error", .body = msg }, true);
         }
@@ -1394,7 +1434,14 @@ pub fn Commands(comptime App: type) type {
             return app.fetchModelIds();
         }
 
-        fn resolveModelQuery(app: *App, query: []const u8) ![]u8 {
+        fn resolveModelQueryFromCache(app: *App, query: []const u8) !?[]u8 {
+            var ids = (try app.snapshotCachedModelIds(app.alloc)) orelse return null;
+            defer freeStringList(app.alloc, &ids);
+            return (try resolveModelQueryFromIds(app.alloc, ids.items, query)) orelse try app.alloc.dupe(u8, query);
+        }
+
+        fn resolveModelQuery(app: *App, query: []const u8) !?[]u8 {
+            if (comptime @hasDecl(App, "holdModelQueryForCatalog")) return resolveModelQueryFromCache(app, query);
             if (try app.snapshotCachedModelIds(app.alloc)) |snapshot| {
                 var ids = snapshot;
                 defer freeStringList(app.alloc, &ids);
@@ -1404,7 +1451,7 @@ pub fn Commands(comptime App: type) type {
             }
 
             var ids = fetchModelIds(app) catch {
-                return app.alloc.dupe(u8, query);
+                return try app.alloc.dupe(u8, query);
             };
             defer freeStringList(app.alloc, &ids);
 
@@ -1412,10 +1459,11 @@ pub fn Commands(comptime App: type) type {
                 return resolved;
             }
 
-            return app.alloc.dupe(u8, query);
+            return try app.alloc.dupe(u8, query);
         }
 
         fn setResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8, announce: bool) !void {
+            dropHeldModelQueryFor(app, agent);
             try startModelChange(app, agent, .{
                 .from = provider_runtime.modelOf(app, agent),
                 .to = resolved,
@@ -1497,6 +1545,12 @@ pub fn Commands(comptime App: type) type {
                     }, true);
                 }
             }
+        }
+
+        fn dropHeldModelQueryFor(app: *App, target: *AppAgent) void {
+            if (comptime !@hasDecl(App, "dropHeldModelQuery")) return;
+            if (target != agents.screenAgentOf(app)) return;
+            app.dropHeldModelQuery("model_chosen");
         }
 
         fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
@@ -1651,17 +1705,18 @@ pub fn Commands(comptime App: type) type {
                 "fast"
             else
                 "normal";
+            const runs_at = model_capabilities.effectiveEffort(capabilities, agent.effort);
             if (agent != agents.screenAgentOf(app)) {
-                return app.alloc.print("{s} continues with {s} (effort: {s}, speed: {s})", .{
-                    subagentNameOf(app, agent),
-                    selected,
-                    agent.effort.displayLabel(),
+                return app.alloc.print("{f} continues with {f} (effort: {s}, speed: {s})", .{
+                    text_utils.terminalSafe(subagentNameOf(app, agent)),
+                    text_utils.terminalSafe(selected),
+                    runs_at.displayLabel(),
                     speed,
                 });
             }
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use " else "Switched to ";
-            return app.alloc.print("{s}{s} (effort: {s}, speed: {s})", .{ prefix, selected, agent.effort.displayLabel(), speed });
+            return app.alloc.print("{s}{f} (effort: {s}, speed: {s})", .{ prefix, text_utils.terminalSafe(selected), runs_at.displayLabel(), speed });
         }
 
         fn subagentNameOf(app: *App, agent: *AppAgent) []const u8 {
@@ -1966,7 +2021,7 @@ fn hasAllowlistKind(rules: []const types.PermissionRule, kind: AllowlistDisplayK
 
 fn writeAllowlistGroupLine(writer: *std.Io.Writer, rules: []const types.PermissionRule, group: AllowlistRuleGroup) !void {
     switch (group.kind) {
-        .tool => try writer.print("    {s}: ", .{group.name}),
+        .tool => try writer.print("    {f}: ", .{text_utils.terminalSafe(group.name)}),
         .command, .url, .web_fetch_domain => try writer.writeAll("    "),
     }
 
@@ -1986,7 +2041,7 @@ fn writeAllowlistPattern(writer: *std.Io.Writer, group: AllowlistRuleGroup, patt
         try writer.writeAll("workspace");
         return;
     }
-    try writer.writeAll(pattern);
+    try writer.print("{f}", .{text_utils.terminalSafe(pattern)});
 }
 
 fn isWorkspacePathToolPermission(permission: []const u8) bool {
@@ -2044,16 +2099,48 @@ fn formatAllowlistChange(
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try out.writer.print("{s} ", .{verb});
+    try fmt_rt.print(&out.writer, "{s} ", .{verb});
+    const pattern = text_utils.terminalSafe(target.pattern);
     switch (target.kind) {
-        .command => try out.writer.print("command: \"{s}\"", .{target.pattern}),
-        .url => try out.writer.print("url: \"{s}\"", .{target.pattern}),
-        .tool => try out.writer.print("tool {s}: \"{s}\"", .{ target.category, target.pattern }),
-        .web_fetch_domain => try out.writer.print("web-fetch-domain: \"{s}\"", .{target.pattern}),
+        .command => try out.writer.print("command: \"{f}\"", .{pattern}),
+        .url => try out.writer.print("url: \"{f}\"", .{pattern}),
+        .tool => try out.writer.print("tool {f}: \"{f}\"", .{ text_utils.terminalSafe(target.category), pattern }),
+        .web_fetch_domain => try out.writer.print("web-fetch-domain: \"{f}\"", .{pattern}),
     }
-    try out.writer.print(" (scope={s})", .{allowlistScopeWord(permission_scope)});
-    if (detail.len > 0) try out.writer.print("; {s}", .{detail});
+    try fmt_rt.print(&out.writer, " (scope={s})", .{allowlistScopeWord(permission_scope)});
+    if (detail.len > 0) try fmt_rt.print(&out.writer, "; {s}", .{detail});
     return out.toOwnedSlice();
+}
+
+test "allowlist notices draw escapes in rule names and patterns as text" {
+    const alloc = std.testing.allocator;
+    var tool_name = "mcp_x\x1b]0;t\x07\u{009b}".*;
+    var tool_pattern = "src/\x1b[31m**".*;
+    var command_name = "bash".*;
+    var command_pattern = "make \u{009b}31m\u{202e}x".*;
+    const rules = [_]types.PermissionRule{
+        .{ .permission = &tool_name, .pattern = &tool_pattern, .action = .allow },
+        .{ .permission = &command_name, .pattern = &command_pattern, .action = .allow },
+    };
+    var status: std.Io.Writer.Allocating = .init(alloc);
+    defer status.deinit();
+    try writeAllowlistRuleGroups(&status.writer, &rules);
+    try std.testing.expectEqualStrings(
+        "  tools:\n    mcp_x\\x1b]0;t\\x07\\u{009b}: src/\\x1b[31m**\n  commands:\n    make \\u{009b}31m\\u{202e}x\n",
+        status.written(),
+    );
+
+    const Case = struct { target: AllowlistTarget, want: []const u8 };
+    for ([_]Case{
+        .{ .target = .{ .kind = .tool, .category = "mcp_x\x1b]0;t\x07", .pattern = "src/\u{009b}31m**" }, .want = "allowed tool mcp_x\\x1b]0;t\\x07: \"src/\\u{009b}31m**\" (scope=global)" },
+        .{ .target = .{ .kind = .command, .category = "command", .pattern = "make \u{202e}x" }, .want = "allowed command: \"make \\u{202e}x\" (scope=global)" },
+        .{ .target = .{ .kind = .url, .category = "url", .pattern = "https://h/\x1b[2J" }, .want = "allowed url: \"https://h/\\x1b[2J\" (scope=global)" },
+        .{ .target = .{ .kind = .web_fetch_domain, .category = "web-fetch-domain", .pattern = "h\u{009b}.example\u{202e}" }, .want = "allowed web-fetch-domain: \"h\\u{009b}.example\\u{202e}\" (scope=global)" },
+    }) |case| {
+        const msg = try formatAllowlistChange(alloc, "allowed", case.target, .user, "");
+        defer alloc.free(msg);
+        try std.testing.expectEqualStrings(case.want, msg);
+    }
 }
 
 const FakeSession = struct {
@@ -2556,6 +2643,31 @@ test "session_commands handleSettings shows settings status" {
     try expectTranscriptContains(&app, "permission_mode: auto");
     try expectTranscriptContains(&app, "step_limit: 12");
     try std.testing.expect(std.mem.find(u8, app.text(), "startup_scrollback") == null);
+}
+
+test "session_commands settings status draws escapes in the model id and workspace as text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "ws\x1b]0;title\x07x");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "ws\x1b]0;title\x07x");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "acme/\x1b[31mred");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleSettings(&app, "");
+
+    try expectTranscriptContains(&app, "model: acme/\\x1b[31mred");
+    try expectTranscriptContains(&app, "/ws\\x1b]0;title\\x07x\n");
+    try std.testing.expect(std.mem.findScalar(u8, app.text(), 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, app.text(), 0x07) == null);
 }
 
 test "session_commands statusline shadow notice names the preference field" {
@@ -3765,6 +3877,35 @@ test "session_commands /effort and ctrl+t say why a model offers no levels" {
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
 }
 
+test "session_commands model and effort notices draw escapes in the model id as text" {
+    const alloc = std.testing.allocator;
+    const model = "acme/\x1b[31mred";
+    var app = try FakeApp.init(alloc, "/tmp/workspace", model);
+    defer app.deinit();
+
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
+    try std.testing.expectEqualStrings("* effort: acme/\\x1b[31mred has no levels to choose from\n", app.text());
+    app.model_cache_loading = true;
+    app.clearTranscript();
+    try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+    try std.testing.expectEqualStrings("* effort: levels for acme/\\x1b[31mred are still loading; try ctrl+t again in a moment\n", app.text());
+    app.model_cache_loading = false;
+
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls(model, &efforts, false);
+    for ([_][]const u8{ "low", "?", "high" }) |level| {
+        app.clearTranscript();
+        try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), level) == .done);
+        try std.testing.expect(std.mem.find(u8, app.text(), "acme/\\x1b[31mred") != null);
+        try std.testing.expect(std.mem.find(u8, app.text(), "\x1b[31m") == null);
+    }
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "");
+    try std.testing.expect(std.mem.find(u8, app.text(), "acme/\\x1b[31mred") != null);
+    try std.testing.expect(std.mem.find(u8, app.text(), "\x1b[31m") == null);
+}
+
 test "session_commands /effort and ctrl+t say a listed model has no levels while its catalog reloads" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "provider/plain");
@@ -4238,6 +4379,29 @@ test "session_commands startsWithWord matches word boundary" {
     try std.testing.expect(startsWithWord("Add bash", "add"));
 }
 
+const HeldQueryFakeApp = struct {
+    main_agent: agents.Agent = .{},
+    drops: usize = 0,
+
+    pub fn agent(self: *HeldQueryFakeApp) *agents.Agent {
+        return &self.main_agent;
+    }
+
+    pub fn dropHeldModelQuery(self: *HeldQueryFakeApp, reason: []const u8) void {
+        std.debug.assert(std.mem.eql(u8, reason, "model_chosen"));
+        self.drops += 1;
+    }
+};
+
+test "a model choice drops the waiting /model <name> only for the agent on screen" {
+    var app = HeldQueryFakeApp{};
+    var child: agents.Agent = .{};
+    Commands(HeldQueryFakeApp).dropHeldModelQueryFor(&app, &child);
+    try std.testing.expectEqual(@as(usize, 0), app.drops);
+    Commands(HeldQueryFakeApp).dropHeldModelQueryFor(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 1), app.drops);
+}
+
 const ModelTargetFakeApp = struct {
     main_agent: agents.Agent = .{},
     model_choice_target: ?*agents.Agent = null,
@@ -4287,6 +4451,37 @@ test "wait card: a model change for a subagent is told in its name and its own s
     const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
+}
+
+test "a model change's line draws escapes in the model id and the subagent's name as text" {
+    const alloc = std.testing.allocator;
+    const HostileApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent = .{},
+        child_agent: agents.Agent = .{},
+
+        pub fn agent(self: *@This()) *agents.Agent {
+            return &self.main_agent;
+        }
+
+        pub fn fastModeOf(_: *@This(), _: *const agents.Agent) bool {
+            return false;
+        }
+
+        pub fn agentNameOf(_: *@This(), _: *const agents.Agent) []const u8 {
+            return "pay\x1b[2Jer";
+        }
+    };
+    var app = HostileApp{ .alloc = alloc };
+    const model = "acme/\x1b[31mred\x1b]0;owned\x07";
+
+    const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model));
+    defer alloc.free(screen_line);
+    try std.testing.expectEqualStrings("Switched to acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", screen_line);
+
+    const child_line = try Commands(HostileApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model));
+    defer alloc.free(child_line);
+    try std.testing.expectEqualStrings("pay\\x1b[2Jer continues with acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", child_line);
 }
 
 test "a model choice for another instance or a subagent leaves the first instance's start model to the Token Pass check" {

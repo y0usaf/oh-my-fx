@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
@@ -139,7 +140,7 @@ pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete:
     complete.* = true;
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
-    var roots: std.ArrayList(Root) = .empty;
+    var roots: collections.List(Root) = .empty;
     errdefer {
         for (roots.items) |root| root.deinit(alloc);
         roots.deinit(alloc);
@@ -149,6 +150,7 @@ pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete:
         try roots.ensureUnusedCapacity(alloc, 1);
         const id = (try candidates.nextId(alloc, null)) orelse break;
         if (stopNow(stop)) {
+            debug_trace.logf("convert", "action=ScanCancelled session={s} scan=roots", .{id});
             alloc.free(id);
             complete.* = false;
             break;
@@ -157,7 +159,7 @@ pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete:
         const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
-                debug_trace.logf("convert", "action=KindUnknown session={s} err={s}", .{ id, @errorName(err) });
+                debug_trace.logf("convert", "action=KindUnknown session={s} err={t}", .{ id, err });
                 var problem: Problem = .{};
                 kindProblem(&store, alloc, id, err, &problem) catch {};
                 roots.appendAssumeCapacity(.{ .id = id, .unreadable = try alloc.dupe(u8, problem.text()) });
@@ -188,7 +190,7 @@ pub fn strayChildren(alloc: Allocator, home: []const u8, stop: anytype, complete
     complete.* = true;
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
-    var strays: std.ArrayList(Stray) = .empty;
+    var strays: collections.List(Stray) = .empty;
     errdefer {
         for (strays.items) |stray| stray.deinit(alloc);
         strays.deinit(alloc);
@@ -198,6 +200,7 @@ pub fn strayChildren(alloc: Allocator, home: []const u8, stop: anytype, complete
         const id = (try candidates.nextId(alloc, null)) orelse break;
         defer alloc.free(id);
         if (stopNow(stop)) {
+            debug_trace.logf("convert", "action=ScanCancelled session={s} scan=strays", .{id});
             complete.* = false;
             break;
         }
@@ -254,7 +257,7 @@ pub fn rememberedId(alloc: Allocator, home: []const u8, workspace: []const u8) !
     return store.readRememberedSessionId(alloc) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => {
-            debug_trace.logf("convert", "action=RememberedUnreadable err={s}", .{@errorName(err)});
+            debug_trace.logf("convert", "action=RememberedUnreadable err={t}", .{err});
             return error.RememberedSessionUnavailable;
         },
     };
@@ -267,22 +270,22 @@ pub fn readDetail(alloc: Allocator, home: []const u8, id: []const u8, problem: *
     return try store.loadReadOnlyDetail(alloc, id, .{ .allow_large_legacy = true });
 }
 
-pub fn listRoots(
+fn appendUnreadableRoots(
+    store: *session_store.Store,
     alloc: Allocator,
-    home: []const u8,
-    active_id: ?[]const u8,
+    catalog: *session_catalog_cache.ActionableSessionCatalog,
     cancel: ?*const std.atomic.Value(bool),
-) !session_catalog_cache.ActionableSessionCatalog {
-    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
-    defer store.deinit(alloc);
-    const sessions = &(store.canonical_root.sessions orelse return .{});
-    var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id, cancel);
-    errdefer catalog.deinit(alloc);
+) !void {
+    const sessions = &(store.canonical_root.sessions orelse return);
     for (catalog.invalid_ids.items) |id| {
-        const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
+        if (cancel) |stop| if (stop.load(.acquire)) {
+            debug_trace.logf("convert", "action=ListUnreadableCancelled session={s}", .{id});
+            return error.Cancelled;
+        };
+        const kind = kindOf(store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
-                debug_trace.logf("convert", "action=KindUnknown session={s} err={s}", .{ id, @errorName(err) });
+                debug_trace.logf("convert", "action=KindUnknown session={s} err={t}", .{ id, err });
                 break :blk .root;
             },
         };
@@ -290,7 +293,7 @@ pub fn listRoots(
         const changed_ms: i64 = if (sessions.dir.statFile(io_mod.getIo(), id, .{ .follow_symlinks = false })) |stat|
             std.math.cast(i64, @divFloor(stat.mtime.nanoseconds, std.time.ns_per_ms)) orelse 0
         else |err| blk: {
-            debug_trace.logf("convert", "action=ListedWithoutTime session={s} err={s}", .{ id, @errorName(err) });
+            debug_trace.logf("convert", "action=ListedWithoutTime session={s} err={t}", .{ id, err });
             break :blk 0;
         };
         const owned_id = try alloc.dupe(u8, id);
@@ -305,6 +308,20 @@ pub fn listRoots(
             return err;
         };
     }
+}
+
+pub fn listRoots(
+    alloc: Allocator,
+    home: []const u8,
+    active_id: ?[]const u8,
+    cancel: ?*const std.atomic.Value(bool),
+) !session_catalog_cache.ActionableSessionCatalog {
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    if (store.canonical_root.sessions == null) return .{};
+    var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id, cancel);
+    errdefer catalog.deinit(alloc);
+    try appendUnreadableRoots(&store, alloc, &catalog, cancel);
     return catalog;
 }
 
@@ -375,11 +392,11 @@ fn recordUnsafe(store: *session_store.Store, id: []const u8, role: MemberRole, p
 pub fn hasFolder(home: []const u8, id: []const u8) !bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try std.mem.print(&buffer, "{s}/{s}/{s}/{s}", .{ profile_paths.rootParent(home), profile_paths.rootName(), profile_paths.sessions_dir_name, id });
-    _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+    _ = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch |err| return switch (err) {
         error.FileNotFound => false,
         else => err,
     };
-    return true;
+    return id.len > 0;
 }
 
 pub const Locked = struct {
@@ -396,9 +413,9 @@ pub fn releaseLocked(alloc: Allocator, locked: *Locked) void {
 
 pub const Family = struct {
     alloc: Allocator,
-    members: std.ArrayList(Locked) = .empty,
+    members: collections.List(Locked) = .empty,
     registry: child_state.Registry,
-    absent: std.ArrayList([]u8) = .empty,
+    absent: collections.List([]u8) = .empty,
 
     pub fn release(family: *Family) void {
         for (family.members.items) |*member| releaseLocked(family.alloc, member);
@@ -424,7 +441,7 @@ pub fn lockFamily(alloc: Allocator, store: *session_store.Store, root_id: []cons
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var child_ids: std.ArrayList([]const u8) = .empty;
+    var child_ids: collections.List([]const u8) = .empty;
     if (try readRegistry(alloc, a, &family.members.items[0].dir, root_id, problem)) |registry| {
         family.registry.deinit(alloc);
         family.registry = registry;
@@ -450,7 +467,7 @@ fn readRegistry(alloc: Allocator, a: Allocator, root: *io_mod.VerifiedDir, root_
     };
 }
 
-fn indexedChildren(a: Allocator, root: *io_mod.VerifiedDir, ids: *std.ArrayList([]const u8), problem: *Problem) !void {
+fn indexedChildren(a: Allocator, root: *io_mod.VerifiedDir, ids: *collections.List([]const u8), problem: *Problem) !void {
     var subagent = (try io_mod.openRealDirIfPresent(root, subagent_dir)) orelse return;
     defer subagent.close();
     const index_file = session_child_store.subagent_relationship_index_file;
@@ -731,13 +748,13 @@ const FrameReader = struct {
     id: []const u8,
     problem: *Problem,
     builder: session_log.ConversationTurnBuilder,
-    steps: std.ArrayList(Step) = .empty,
-    turn_last_seq: std.ArrayList(u64) = .empty,
-    turn_steps: std.ArrayList(usize) = .empty,
-    open: std.ArrayList(Event) = .empty,
-    open_seqs: std.ArrayList(u64) = .empty,
+    steps: collections.List(Step) = .empty,
+    turn_last_seq: collections.List(u64) = .empty,
+    turn_steps: collections.List(usize) = .empty,
+    open: collections.List(Event) = .empty,
+    open_seqs: collections.List(u64) = .empty,
     open_user_seq: ?u64 = null,
-    deferred: std.ArrayList(Step) = .empty,
+    deferred: collections.List(Step) = .empty,
     compactions: usize = 0,
     last_seq: u64 = 0,
     last_ts: u64 = 0,
@@ -960,8 +977,8 @@ fn fromState(a: Allocator, locked: *Locked, state: *session_codec.DurableSession
     if (!try state.archive_legacy_recovery(a) and state.recovery_checkpoint != null)
         debug_trace.logf("convert", "action=RecoveryDropped session={s} reason=older_format", .{locked.id});
     _ = try session_log.discardEmptyLegacyFileEvidence(a, state.history);
-    var stored: std.ArrayList(Stored) = .empty;
-    var steps: std.ArrayList(Step) = .empty;
+    var stored: collections.List(Stored) = .empty;
+    var steps: collections.List(Step) = .empty;
     const ts_floor: u64 = member.created_ms;
     var last_ts: u64 = ts_floor;
     for (state.history, 1..) |*turn, number| {
@@ -1006,7 +1023,7 @@ fn requireKeepable(a: Allocator, turn: types.HistoryTurn, file: []const u8, numb
         return problem.set("{s} turn {d} has a field the current format can't keep ({s})", .{ file, number, @errorName(err) });
 }
 
-fn storeInline(a: Allocator, execution: *types.ExecutionMemory, stored: *std.ArrayList(Stored)) !void {
+fn storeInline(a: Allocator, execution: *types.ExecutionMemory, stored: *collections.List(Stored)) !void {
     for (execution.tool_steps) |*step| for (step.tool_results) |*result| {
         if (result.output_handle == null) {
             const handle = try result_store.makeHandle(a, result.tool_call_id, result.tool_name, result.output);
@@ -1029,7 +1046,8 @@ fn turnTime(turn: types.HistoryTurn) u64 {
 }
 
 fn withImages(a: Allocator, dir: *io_mod.VerifiedDir, id: []const u8, images: []const types.ImageAttachment, problem: *Problem) ![]types.ImageAttachment {
-    var kept: std.ArrayList(types.ImageAttachment) = try .initCapacity(a, images.len);
+    var kept: collections.List(types.ImageAttachment) = .empty;
+    try kept.ensureTotalCapacity(a, images.len);
     for (images) |source| {
         var image = source;
         if (image.inline_data == null and image.snapshot_path == null) {
@@ -1091,7 +1109,7 @@ const not_content = [_][]const u8{ lock_file, "owner.live", "recovery.asked", "c
 
 pub fn fingerprintOf(a: Allocator, dir: *io_mod.VerifiedDir) ![64]u8 {
     const io = io_mod.getIo();
-    var names: std.ArrayList([]const u8) = .empty;
+    var names: collections.List([]const u8) = .empty;
     var it = dir.dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
@@ -1162,7 +1180,7 @@ pub fn emptyTrash(alloc: Allocator, store: *session_store.Store) void {
         return;
     }) orelse return;
     defer trash.close();
-    var names: std.ArrayList([]u8) = .empty;
+    var names: collections.List([]u8) = .empty;
     defer {
         for (names.items) |name| alloc.free(name);
         names.deinit(alloc);
@@ -1676,4 +1694,178 @@ test "FXC-2254: strayChildren returns OutOfMemory when parent kindOf fails with 
         }
     }
     try std.testing.expect(saw_oom);
+}
+
+test "hasFolder distinguishes absent v1 folders from non-directory profile paths" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectEqual(false, try hasFolder(home, "v1-session-id"));
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(io, ".fx", .{});
+        file.close(io);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectError(error.NotDir, hasFolder(home, "v1-session-id"));
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, ".fx");
+        var file = try tmp.dir.createFile(io, ".fx/sessions", .{});
+        file.close(io);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectError(error.NotDir, hasFolder(home, "v1-session-id"));
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, ".fx/sessions");
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectEqual(false, try hasFolder(home, "v1-session-id"));
+
+        try tmp.dir.createDirPath(io, ".fx/sessions/v1-session-id");
+        try std.testing.expectEqual(true, try hasFolder(home, "v1-session-id"));
+    }
+}
+
+test "listRoots ends as cancelled when the caller has already stopped" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/two");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "roots-cancel.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, listRoots(alloc, home, null, &cancel));
+    debug_trace.shutdown();
+
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 65536);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "session catalog cache cancelled read=0") != null);
+}
+
+const StopProbe = struct {
+    hit: bool = true,
+    fn requested(context: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.hit;
+    }
+};
+
+const StopHandle = struct {
+    context: *anyopaque,
+    requested: *const fn (*anyopaque) bool,
+};
+
+fn tracedHome(alloc: Allocator, tmp: *std.testing.TmpDir) !struct { home: []u8, path: []u8 } {
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    errdefer alloc.free(home);
+    const path = try std.Io.Dir.path.join(alloc, &.{ home, "stop.log" });
+    errdefer alloc.free(path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+    return .{ .home = home, .path = path };
+}
+
+fn tracedLog(alloc: Allocator, path: []const u8) ![]u8 {
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &file, 65536);
+}
+
+test "a root walk that stops says which session it reached" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const traced = try tracedHome(alloc, &tmp);
+    defer alloc.free(traced.home);
+    defer alloc.free(traced.path);
+    defer debug_trace.resetForTest();
+
+    var probe = StopProbe{};
+    const stop: ?StopHandle = .{ .context = &probe, .requested = StopProbe.requested };
+    var complete = true;
+    const roots = try rootIdsUntil(alloc, traced.home, stop, &complete);
+    defer {
+        for (roots) |root| root.deinit(alloc);
+        alloc.free(roots);
+    }
+    try std.testing.expect(!complete);
+
+    const trace = try tracedLog(alloc, traced.path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "action=ScanCancelled session=one scan=roots") != null);
+}
+
+test "a stray walk that stops says which session it reached" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const traced = try tracedHome(alloc, &tmp);
+    defer alloc.free(traced.home);
+    defer alloc.free(traced.path);
+    defer debug_trace.resetForTest();
+
+    var probe = StopProbe{};
+    const stop: ?StopHandle = .{ .context = &probe, .requested = StopProbe.requested };
+    var complete = true;
+    const strays = try strayChildren(alloc, traced.home, stop, &complete);
+    defer {
+        for (strays) |stray| stray.deinit(alloc);
+        alloc.free(strays);
+    }
+    try std.testing.expect(!complete);
+
+    const trace = try tracedLog(alloc, traced.path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "action=ScanCancelled session=one scan=strays") != null);
+}
+
+test "listing an unreadable session stops when the caller says so, and says why" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const traced = try tracedHome(alloc, &tmp);
+    defer alloc.free(traced.home);
+    defer alloc.free(traced.path);
+    defer debug_trace.resetForTest();
+
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, traced.home, "/");
+    defer store.deinit(alloc);
+    var catalog: session_catalog_cache.ActionableSessionCatalog = .{};
+    defer catalog.deinit(alloc);
+    try catalog.invalid_ids.append(alloc, try alloc.dupe(u8, "one"));
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, appendUnreadableRoots(&store, alloc, &catalog, &cancel));
+
+    const trace = try tracedLog(alloc, traced.path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "action=ListUnreadableCancelled session=one") != null);
 }
