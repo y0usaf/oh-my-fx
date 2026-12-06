@@ -404,6 +404,12 @@ const top_level_specs_src = [_]TopLevelSpec{
         .subcommands = &mcp_subcommands,
     },
     .{
+        .kind = .tool,
+        .token = "tool",
+        .usage = "tool <TOOL [JSON]|list SERVER|search QUERY|help TOOL>",
+        .summary = "Call one of the agent's tools from a command fx's shell tool runs",
+    },
+    .{
         .kind = .hook,
         .token = "hook",
         .aliases = &.{"hooks"},
@@ -608,6 +614,7 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
         .{ .kind = .status, .usage = "status" },
         .{ .kind = .doctor, .usage = "doctor" },
         .{ .kind = .mcp, .usage = "mcp <command> ..." },
+        .{ .kind = .tool, .usage = "tool <TOOL [JSON]|list|search|help>" },
         .{ .kind = .hook, .usage = "hook <command> ..." },
         .{ .kind = .mod, .usage = "mod|mods <command> ..." },
         .{ .kind = .slack, .usage = "slack <install|status|refresh>" },

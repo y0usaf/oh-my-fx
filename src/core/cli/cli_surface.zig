@@ -106,6 +106,7 @@ pub const Command = union(enum) {
     permissions: []const [:0]const u8,
     mcp: []const [:0]const u8,
     hook: []const [:0]const u8,
+    tool: []const [:0]const u8,
     mod: []const [:0]const u8,
     slack: []const [:0]const u8,
     models: []const [:0]const u8,
@@ -876,6 +877,7 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
         },
         't' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .teams)) return .{ .teams = args[1..] };
+            if (command_specs.matchesTopLevel(command_catalog, command, .tool)) return .{ .tool = args[1..] };
         },
         'u' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .usage)) return .{ .usage = args[1..] };
@@ -2412,6 +2414,13 @@ fn runNonInteractiveWithDeps(
         },
         .mcp => |rest| {
             return runTopLevelMcp(alloc, rest, cfg, deps);
+        },
+        .tool => |rest| {
+            const call_args = try alloc.alloc([:0]const u8, rest.len + 1);
+            defer alloc.free(call_args);
+            call_args[0] = "call";
+            @memcpy(call_args[1..], rest);
+            return runTopLevelMcp(alloc, call_args, cfg, deps);
         },
         .hook => |rest| {
             return runTopLevelHook(alloc, rest, cfg, deps);
