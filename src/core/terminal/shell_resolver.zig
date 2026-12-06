@@ -54,7 +54,7 @@ pub fn rushInvocation(
     clean_start: bool,
 ) ResolveError!Invocation {
     const executable = self_executable orelse rush_executable_token;
-    if (self_executable != null and !std.fs.path.isAbsolute(executable)) {
+    if (self_executable != null and !std.Io.Dir.path.isAbsolute(executable)) {
         return error.RelativeShellPath;
     }
 

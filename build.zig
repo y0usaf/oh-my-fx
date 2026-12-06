@@ -95,8 +95,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.addImport("build_options", build_options.createModule());
-    const genome_mod = addGenomeModule(b, "native", target, optimize);
-    exe.root_module.addImport("genome", genome_mod);
     const rush_mod = addRushModule(b, target, optimize);
     exe.root_module.addImport("rush_app", rush_mod);
     exe.root_module.addImport("fuzz_corpus", fuzz_corpus);
@@ -414,7 +412,7 @@ pub fn build(b: *std.Build) void {
 fn addRushModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) *std.Build.Module {
     const rush_build_config = b.addOptions();
     rush_build_config.addOption([]const u8, "version", rush_version);
@@ -437,64 +435,6 @@ fn addRushModule(
     });
     module.addOptions("build_config", rush_build_config);
     return module;
-}
-
-fn addGenomeModule(
-    b: *std.Build,
-    comptime name_prefix: []const u8,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-) *std.Build.Module {
-    const genome_mod = b.createModule(.{
-        .root_source_file = b.path("src/core/genome/symbols.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    genome_mod.addIncludePath(b.path("vendor/tree-sitter/lib/include"));
-    genome_mod.addIncludePath(b.path("vendor/tree-sitter/lib/src"));
-
-    const flags = [_][]const u8{ "-std=gnu11", "-fno-sanitize=undefined" };
-    genome_mod.addCSourceFile(.{
-        .file = b.path("vendor/tree-sitter/lib/src/lib.c"),
-        .flags = &flags,
-    });
-
-    const grammars = [_]struct { dir: []const u8, scanner: bool }{
-        .{ .dir = "typescript", .scanner = true },
-        .{ .dir = "tsx", .scanner = true },
-        .{ .dir = "python", .scanner = true },
-        .{ .dir = "go", .scanner = false },
-        .{ .dir = "rust", .scanner = true },
-        .{ .dir = "nix", .scanner = true },
-        .{ .dir = "zig", .scanner = false },
-    };
-    inline for (grammars) |g| {
-        const lib = b.addLibrary(.{
-            .name = name_prefix ++ "_ts_" ++ g.dir,
-            .linkage = .static,
-            .root_module = b.createModule(.{
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-            }),
-        });
-        lib.root_module.addIncludePath(b.path("vendor/grammars/" ++ g.dir ++ "/src"));
-        if (g.scanner) lib.root_module.addIncludePath(b.path("vendor/grammars/" ++ g.dir));
-        lib.root_module.addCSourceFile(.{
-            .file = b.path("vendor/grammars/" ++ g.dir ++ "/src/parser.c"),
-            .flags = if (std.mem.eql(u8, g.dir, "zig"))
-                &(flags ++ .{ "-Wno-unused-but-set-variable", "-Wno-override-init" })
-            else
-                &(flags ++ .{"-Wno-unused-but-set-variable"}),
-        });
-        if (g.scanner) lib.root_module.addCSourceFile(.{
-            .file = b.path("vendor/grammars/" ++ g.dir ++ "/src/scanner.c"),
-            .flags = &flags,
-        });
-        genome_mod.linkLibrary(lib);
-    }
-    return genome_mod;
 }
 
 fn addWasmArtifact(
