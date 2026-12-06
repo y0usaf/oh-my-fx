@@ -1733,16 +1733,20 @@ pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const
     return alloc.print("● {s}\x1b[0m {s}{s}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, value });
 }
 
-pub fn bridgeCallRowLabel(outcome: types.BridgeCallOutcome) []const u8 {
+pub fn bridgeCallRunningLabel(tool: []const u8) []const u8 {
+    return if (types.isMcpToolName(tool)) mcp_running_label else "Running";
+}
+
+pub fn bridgeCallRowLabel(tool: []const u8, outcome: types.BridgeCallOutcome) []const u8 {
     return switch (outcome) {
-        .completed => mcp_ran_label,
+        .completed => if (types.isMcpToolName(tool)) mcp_ran_label else "Ran",
         .cancelled => "Cancelled",
         .failed => "Failed",
     };
 }
 
 pub fn bridgeCallRowSummary(alloc: Allocator, tool: []const u8, outcome: types.BridgeCallOutcome) Allocator.Error![]u8 {
-    return formatToolActionValue(alloc, bridgeCallRowLabel(outcome), tool);
+    return formatToolActionValue(alloc, bridgeCallRowLabel(tool, outcome), tool);
 }
 
 pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {

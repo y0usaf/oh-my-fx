@@ -1343,19 +1343,22 @@ const BridgeCallRow = struct {
             .presentation_group_id = ctx.output_chunk_presentation_group_id,
             .reconciles_provisional_call_id = null,
             .tool_name = self.tool,
-            .activity_kind = .mcp,
+            .activity_kind = if (ctx.tool_registry.lookup(self.tool) != null)
+                tool_dispatch.toolActivityKindForCall(ctx.tool_registry, .{ .id = self.id.call_id, .name = self.tool, .arguments_json = arguments_json })
+            else
+                .mcp,
             .arguments_json = if (arguments_json.len <= max_argument_bytes) try execution_memory.redactToolArgumentsJson(arena, self.tool, arguments_json) else null,
         } });
         try self.publisher.push(.{ .progress = .{
             .id = self.id,
-            .text = try tool_presentation.formatToolActionValue(arena, tool_presentation.mcp_running_label, self.tool),
+            .text = try tool_presentation.formatToolActionValue(arena, tool_presentation.bridgeCallRunningLabel(self.tool), self.tool),
         } });
     }
 
     fn finish(self: BridgeCallRow, arena: Allocator, outcome: types.BridgeCallOutcome) void {
         const kind = outcome.toolOutcome();
         const summary = tool_presentation.bridgeCallRowSummary(arena, self.tool, outcome) catch
-            tool_presentation.bridgeCallRowLabel(outcome);
+            tool_presentation.bridgeCallRowLabel(self.tool, outcome);
         self.publisher.push(.{ .terminal = .{ .id = self.id, .outcome = .{ .kind = kind, .summary = summary } } }) catch |err| {
             debug_trace.logf("mcp-call", "request={s} row end not shown err={s}", .{ self.id.call_id, @errorName(err) });
         };
