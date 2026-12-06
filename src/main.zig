@@ -6164,8 +6164,7 @@ fn runRushEmbed(
             return session.evalScript(script);
         }
         if (!std.mem.eql(u8, arg, "--login") and !std.mem.eql(u8, arg, "-i")) {
-            const message = try std.fmt.allocPrint(
-                allocator,
+            const message = try allocator.print(
                 "omfx: unrecognized embed argument: {s}\n",
                 .{arg},
             );
