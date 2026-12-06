@@ -940,13 +940,13 @@ fn executeRegisteredTool(
     };
     if (ctx.mcp_ctx != null and ctx.mcp_call_tool != null) {
         dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
-        dispatch_ctx.mcp_call_agent = ctx.mcp_call_agent;
-        dispatch_ctx.mcp_call_root_user_intent_context = ctx.root_user_intent_context;
-        dispatch_ctx.mcp_call_row = if (ctx.output_chunk_lifecycle_id) |id|
-            .{ .shell_call = id, .group = ctx.output_chunk_presentation_group_id }
-        else
-            null;
     }
+    dispatch_ctx.mcp_call_agent = ctx.mcp_call_agent;
+    dispatch_ctx.mcp_call_root_user_intent_context = ctx.root_user_intent_context;
+    dispatch_ctx.mcp_call_row = if (ctx.output_chunk_lifecycle_id) |id|
+        .{ .shell_call = id, .group = ctx.output_chunk_presentation_group_id }
+    else
+        null;
     if (builtin_tools_built) dispatch_ctx.toolbox_run = toolbox_run.capability();
     const runtime_provider = if (registry.lookup(call.name)) |tool|
         tool.runtime_provider
@@ -1050,8 +1050,16 @@ fn authorizeBridgeCall(
 ) anyerror!mcp_call_capability.Authorization {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
-    if (ctx.tool_registry.lookup(tool) != null) {
-        return .{ .deny = try arena.print("{f} is a built-in tool; fx mcp call runs MCP tools only.", .{text_utils.terminalSafe(tool)}) };
+    if (ctx.tool_registry.lookup(tool)) |spec| {
+        if (!bridgeRunsBuiltin(spec.*)) {
+            return .{ .deny = try arena.print("{f} can't run from a shell command; call it directly.", .{text_utils.terminalSafe(tool)}) };
+        }
+        const builtin_call: ToolCall = .{ .id = request_id, .name = tool, .arguments_json = arguments_json };
+        return switch (try checkNestedCall(ctx, arena, builtin_call, null)) {
+            .allow => .{ .allow = .{} },
+            .deny => |why| .{ .deny = why },
+            .needs_person => |why| if (state.prompt_later) .needs_turn else .{ .deny = why },
+        };
     }
     const resolved = switch (try resolveBridgeTool(ctx, arena, tool)) {
         .found => |found| found,
@@ -1376,7 +1384,32 @@ fn callBridgeTool(
     allowed: @FieldType(mcp_call_capability.Authorization, "allow"),
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
+    if (ctx.tool_registry.lookup(tool) != null) return callBridgeBuiltin(ctx, arena, request_id, tool, arguments_json, cancel);
     return callBridgeToolWithin(ctx, arena, request_id, tool, arguments_json, allowed, cancel, mcp_call_capability.roomWaitMs());
+}
+
+const bridge_builtin_tools = [_][]const u8{ "read_file", "glob_files", "grep_files", "web_fetch", "web_search" };
+
+fn bridgeRunsBuiltin(spec: tool_dispatch.Tool) bool {
+    return spec.model_visible and containsName(&bridge_builtin_tools, spec.name);
+}
+
+fn callBridgeBuiltin(
+    ctx: Context,
+    arena: Allocator,
+    request_id: []const u8,
+    tool: []const u8,
+    arguments_json: []const u8,
+    cancel: *std.atomic.Value(bool),
+) anyerror!mcp_call_capability.CallOutcome {
+    var run_ctx = ctx;
+    run_ctx.cancel_flag = cancel;
+    const result = executeToolCall(run_ctx, arena, .{ .id = request_id, .name = tool, .arguments_json = arguments_json }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return .{ .status = .failed, .bytes = try arena.print("{f} failed: {s}", .{ text_utils.terminalSafe(tool), @errorName(err) }) },
+    };
+    if (cancel.load(.acquire)) return .{ .status = .failed, .bytes = "The call was cancelled." };
+    return .{ .status = if (result.status == .success) .ok else .tool_error, .bytes = result.model_output };
 }
 
 fn callBridgeToolWithin(
@@ -1616,6 +1649,34 @@ test "bridge messages name a requested tool as visible escapes, not raw bytes" {
     const failed = try callBridgeTool(failing.context(), arena, "call-1", name, "{}", .{}, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, failed.status);
     try expectBridgeNameQuoted(failed.bytes);
+}
+
+test "a bridge call runs a built-in a command may use as the agent's own call, and refuses the others" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try writeTestFile(tmp.dir, "workspace/notes.txt", "alpha\nbeta\n");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+    var runtime = TestRuntime{ .workspace_root = root };
+    defer runtime.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state = McpCallBridgeState{ .runtime = runtime.context() };
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    const args = "{\"path\":\"notes.txt\"}";
+    const allowed = try authorizeBridgeCall(@ptrCast(&state), arena, "call-1", "read_file", args);
+    try std.testing.expect(allowed == .allow);
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "call-1", "read_file", args, allowed.allow, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "beta") != null);
+
+    const refused = try authorizeBridgeCall(@ptrCast(&state), arena, "call-2", "shell", "{\"action\":\"run\",\"command\":\"true\"}");
+    try std.testing.expect(refused == .deny);
+    try std.testing.expect(std.mem.find(u8, refused.deny, "can't run from a shell command") != null);
 }
 
 test "a bridge call's row ends, then keeps its shell call, tool, and outcome for a resume, and never its arguments" {
