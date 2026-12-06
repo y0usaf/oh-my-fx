@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""Bounded Linux RSS measurement of a saved fx turn against a local Gateway fixture.
+
+Only fx is measured. The fixture never retains requests; changing file contents
+make each read useful.
+Artifacts include RSS samples, stdout/stderr and the private session directory.
+"""
 import argparse
 import hashlib
 import http.server

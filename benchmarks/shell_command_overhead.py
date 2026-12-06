@@ -1,4 +1,16 @@
 #!/usr/bin/env python3
+"""Per-call cost of captured shell commands that load the user's startup files.
+
+A local Gateway fixture scripts N sequential `ls` shell calls with no profile
+field, so the user profile applies, then one `printenv PATH` probe and a final
+text. The isolated HOME holds heavy synthetic startup files for both zsh and
+bash; the passwd login shell decides which one runs. Every full startup-file
+load appends one line to $HOME/rc-loads.log.
+
+rc_loads is the line count after the last `ls` call, before the probe.
+Per-call times are gaps between fixture request arrivals. Budgets are enforced
+by CI with jq; this script fails only when the run itself fails.
+"""
 import argparse
 import hashlib
 import http.server

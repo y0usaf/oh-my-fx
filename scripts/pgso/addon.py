@@ -1,3 +1,18 @@
+"""Profile-guided size optimization of the libfx Node addon.
+
+The addon keeps every Zig ReleaseSafe check. Like the fx candidate
+(scripts/pgso/pipeline.py), it starts from the module Zig generates before
+LLVM's passes, trains an instrumented build on the addon's own workloads, and
+compiles the functions that the profile finds cold for size.
+
+  python3 -m scripts.pgso.addon build --llvm-bin <dir> --output-dir <dir> [--target-flags <flags>]
+  python3 -m scripts.pgso.addon measure --control <addon> --candidate <addon> --output-dir <dir>
+
+`build` writes the ReleaseSafe control and the candidate. It trains on the
+host, so it builds for the platform it runs on: a profile from another target
+matches that target's code only in part, and the spike that chose these
+settings measured such candidates both larger and slower.
+"""
 
 from __future__ import annotations
 

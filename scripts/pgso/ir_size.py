@@ -1,4 +1,144 @@
 #!/usr/bin/env python3
+"""Size passes for PGSO bitcode, run through the pinned LLVM C library.
+
+    ir_size.py --libllvm <libLLVM.dylib> outline-helpers <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> sparse-constants <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> overlay-constants <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> expand-constant-exprs <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> swap-compares <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> widen-constants <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> check-outlined <in.bc>
+    ir_size.py --libllvm <libLLVM.dylib> dropped-outputs <in.bc>
+    ir_size.py --libllvm <libLLVM.dylib> minsize-functions <in.bc> <out.json>
+    ir_size.py --libllvm <libLLVM.dylib> no-outline <in.bc> <out.bc> --functions <names.txt>
+    ir_size.py --libllvm <libLLVM.dylib> opt-size <in.bc> <out.bc> --functions <names.txt>
+    ir_size.py --libllvm <libLLVM.dylib> name-functions <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> tail-merge-strings <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] <in.bc> <out.bc>
+
+outline-helpers marks small shared std helpers as noinline: the allocator's
+slice free, remap, and aligned allocation, the writer's write, writeAll,
+writeByte, and allocating writer setup and teardown, the byte list's append,
+every list's teardown, slice equality and prefix checks, case-insensitive
+ASCII equality, and the Io mutex's lock and unlock.
+Zig inlines them at thousands of call sites (free alone at about
+11,000 in fx); one out-of-line copy per instantiation keeps the same checks,
+poisoning, and calls. Run it on the emitted bitcode, before instrumentation,
+so training and profile use see the same inlining.
+
+sparse-constants rewrites copies from mostly undefined internal constants
+into stores of their defined scalar leaves. Zig materializes `return error.X`
+from a function returning a large `E!T` as a constant `{ T undef, code,
+padding undef }` copied into the result. Copying undefined bytes is refined
+by leaving the destination bytes unchanged, so only the defined bytes are
+stored. A constant with too many defined bytes for that, such as the default
+value of a large struct, whose leaves are almost all zero, is copied instead
+as a zero fill of the copied bytes followed by stores of its nonzero leaves.
+Run `opt -passes=globaldce,verify` afterwards to drop dead constants.
+
+overlay-constants packs the mostly undefined internal constants that are
+still referenced, the same `return error.X` results plus `return null` results
+`{ T undef, i8 0 }`, into one shared constant. They are `unnamed_addr`, so
+only their contents matter, and an undefined byte may hold any value: two
+constants can overlap wherever neither defines a byte the other defines
+differently. Each keeps its alignment and its full size inside the blob and
+becomes an alias of its offset, so every reference stays its own symbol. A
+constant that hot code uses, or one small enough for codegen to expand its
+copies into stores, never gets another constant's nonzero byte in its
+undefined bytes, so those copies still read zeros and compile as before.
+Constants that hold relocated pointers, compare or convert their address,
+live in a named section, are thread-local, or are listed in llvm.used stay as
+they are. Run it after sparse-constants, then `opt -passes=globaldce,verify`.
+
+expand-constant-exprs rebuilds each constant expression an instruction uses
+as an operand, such as `getelementptr (i8, ptr @g, i64 16)`, as an
+instruction of its own. LLVM's IR outliner does not see constants nested in
+a constant expression when it matches regions, so two regions that differ
+only in an instruction's constant, one with 16 and one with 8898, can share a
+parameter that also replaces the nested 16: the second region then reads
+`@g + 8898`. With the expressions rebuilt as instructions, every constant is
+an operand the outliner compares. Run it on the outliner's input right
+before `opt -passes=iroutliner`, with no pass between that could fold them
+back.
+PHI nodes, landing pads, call targets, and intrinsic calls keep their
+expressions: the outliner never moves an intrinsic call or a PHI's incoming
+constant into a region, and a call target must stay a direct callee.
+
+swap-compares rewrites each greater-than comparison, such as `icmp ugt %a,
+%b`, as the less-than comparison with its operands swapped, `icmp ult %b,
+%a`, keeping its flags and debug location. LLVM's IR outliner matches the two
+forms as one region by reversing the operands it compares, but it passes the
+reversed region's operands to the outlined function in their original order,
+so that region computes `a < b` instead of `a > b`. A PGSO build of the
+current source turned a skill file read's bounds check around this way and
+panicked on the first chunk. With no greater-than comparison left, the
+outliner matches only comparisons written the same way. Run it on the
+outliner's input right before `opt -passes=iroutliner`, after
+expand-constant-exprs.
+
+widen-constants rebuilds each i1 and i16 integer constant an instruction uses
+as an operand, such as the `i1 true` in `call void @f(i1 true)`, as a trunc of
+an i8 or i32 constant. When regions differ in a constant, LLVM's IR outliner
+passes it as a parameter and replaces every use of the first region's constant
+in the outlined function, including the constant each exit returns to tell the
+caller where to continue: i1 for two exits, i16 for more. A region that passes
+`true` where the first passed `false` then returns `true` from the `false`
+exit, and the caller takes the other branch. A PGSO build of the unit tests
+took a slash menu test's `orelse` panic this way on a non-null result. With
+those constants rebuilt, the outliner only passes them as i8 and i32
+parameters, which no exit returns. PHI incoming constants keep their
+constants: rebuilding one at the end of its incoming block turns it into a
+value the region must hand back, and the outliner then sometimes drops that
+store. check-outlined catches a PHI constant that becomes an exit's value.
+Intrinsic arguments that must be immediate, assume-like intrinsics, inline
+asm, GEP indices, and switch cases also keep their constants. Run it on the
+outliner's input right before `opt -passes=iroutliner`, after swap-compares.
+The LLVM bug is https://github.com/llvm/llvm-project/issues/239125.
+
+check-outlined fails when an outlined function holds a constant expression
+that the outliner rebuilt from a parameter: an instruction LLVM named
+`constexpr`, or a constant expression with a non-constant operand. It also
+fails when an outlined function returns something other than a constant,
+because each exit returns its own constant, and when it has a block other
+than its entry that nothing branches to (see dropped-outputs). After
+expand-constant-exprs and widen-constants the first two should not exist, so
+a hit is a form these guards do not cover.
+
+dropped-outputs prints, as JSON, each outlined function with a block other
+than its entry that nothing branches to, and the functions that call it.
+When two regions store the same outputs in two different ways, LLVM's IR
+outliner needs a switch to pick the stores, but it builds the switch only
+when the stored outputs differ, and the release build skips the assertion
+that catches the case. The stores are left in blocks nothing branches to, so
+each caller reads its output uninitialized. A transformed unit test read a
+garbage error code this way. Nothing else the outliner builds is
+unreachable. The pipeline marks those callers `nooutline` and outlines
+again. The LLVM bug is https://github.com/llvm/llvm-project/issues/239126.
+
+minsize-functions writes the names of the defined functions, and of those
+that carry `minsize`, to a JSON file. Profile use marks the functions it
+judges cold `minsize`.
+
+name-functions gives each defined private function internal linkage. Zig
+emits every function private, and a private function has no symbol in the
+object, so a link that orders by symbol cannot place it. Internal linkage
+generates the same code and keeps a local symbol, which the final link strips.
+
+no-outline adds `nooutline` to the defined functions listed one per line in
+the --functions file. The IR outliner and llc's machine outliner both skip
+such functions, so their code stays in place instead of moving into shared
+helpers elsewhere in the binary. It fails when no listed function is defined.
+
+opt-size adds `optsize` (never `minsize`) to the defined functions listed one
+per line in the --functions file. Linux uses it before profile use on the cold
+startup functions whose profile records were removed, so they compile for size
+at -Os without minsize codegen or cold-memops rewriting. It fails when no
+listed function is defined.
+
+Every command prints a JSON summary on stdout and exits nonzero when the
+input cannot be read. outline-helpers also fails when no allocator free helper
+matches, because that means std naming changed and the pass went stale.
+"""
 from __future__ import annotations
 
 import argparse

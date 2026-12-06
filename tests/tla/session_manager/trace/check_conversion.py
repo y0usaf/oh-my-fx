@@ -1,4 +1,17 @@
 #!/usr/bin/env python3
+"""Check what real fx runs did against V1Conversion.tla, with TLC.
+
+    check_conversion.py --request REQUEST.json --report DIR
+    check_conversion.py --selftest
+
+REQUEST records a real run: {"version": 1, "ids": {"root": ID,
+"child": ID or null, "fresh": [ID, ...]}, "observations": [...]}, one
+observation per real step, as V1ConversionTrace.tla describes. The verdict
+is printed as JSON and kept in DIR with TLC's log and its generated inputs:
+ACCEPTED (exit 0) only when TLC reached its sentinel with every observation
+matched; REJECTED (1) when TLC ran to the end without matching them all;
+INCONCLUSIVE (2) for malformed or empty evidence; TOOL_ERROR (3) otherwise.
+"""
 import argparse
 import hashlib
 import json
