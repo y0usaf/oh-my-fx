@@ -50,7 +50,7 @@ command -v "$zig" >/dev/null || {
 }
 
 repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+CDPATH='' cd -- "$repo_root"
 
 branch="upstream-stripped"
 ref="refs/heads/$branch"
@@ -84,12 +84,12 @@ git worktree add -q --detach "$work/tree" "$upstream_sha"
 if git cat-file -e HEAD:.cleankerignore 2>/dev/null; then
   git show HEAD:.cleankerignore > "$work/tree/.cleankerignore"
 fi
-(cd "$work/tree" && cleanker clean . >"$work/clean.log" 2>&1) || {
+(CDPATH='' cd -- "$work/tree" && cleanker clean . >"$work/clean.log" 2>&1) || {
   cat "$work/clean.log" >&2
   printf 'sync-upstream: cleanker failed on upstream %s\n' "$upstream_sha" >&2
   exit 1
 }
-git -C "$work/tree" ls-files -z '*.zig' | (cd "$work/tree" && xargs -0 "$zig" fmt >/dev/null)
+git -C "$work/tree" ls-files -z '*.zig' | (CDPATH='' cd -- "$work/tree" && xargs -0 "$zig" fmt >/dev/null)
 git -C "$work/tree" add -A
 tree="$(git -C "$work/tree" write-tree)"
 
