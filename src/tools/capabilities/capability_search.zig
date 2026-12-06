@@ -1,8 +1,13 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const result_store = @import("../../core/session/result_store.zig");
 const capability_retrieval = @import("../../core/tooling/capability_retrieval.zig");
+const context_limits = @import("../../core/config/context_limits.zig");
+const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
+const types = @import("../../core/shared/types.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
 const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
@@ -23,20 +28,23 @@ pub fn search(
         (output_cap - 512) / 2
     else
         output_cap;
+    var scratch_ctx = ctx;
+    scratch_ctx.allocator = ctx.scratch_allocator;
+    const scratch = ctx.scratch_allocator;
     var skill_result: ?skill_search.SearchResult = null;
     if (searches_skills) {
-        skill_result = skill_search.searchRequest(ctx, request, domain_cap) catch |err| switch (err) {
+        skill_result = skill_search.searchRequest(scratch_ctx, request, domain_cap) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return executionFailure(ctx.allocator, "skill", err),
         };
     }
-    defer if (skill_result) |*result| result.deinit(ctx.allocator);
+    defer if (skill_result) |*result| result.deinit(scratch);
 
     var mcp_result: tool_mcp_runtime.SearchResult = if (searches_mcp)
-        try searchMcp(ctx, request, domain_cap)
+        try searchMcp(scratch_ctx, request, domain_cap)
     else
-        .{ .model_output = try ctx.allocator.dupe(u8, "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null}") };
-    defer mcp_result.deinit(ctx.allocator);
+        .{ .model_output = try scratch.dupe(u8, "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null}") };
+    defer mcp_result.deinit(scratch);
     if (mcp_result.notice) |notice| try tool_dispatch.reportContextNotice(ctx, notice);
 
     const combined = combineProjected(
@@ -57,7 +65,8 @@ fn executionFailure(
     domain: []const u8,
     err: anyerror,
 ) Allocator.Error!tool_dispatch.ToolResult {
-    return .{ .failure = try alloc.print(
+    return .{ .failure = try fmt_rt.allocPrint(
+        alloc,
         "The {s} search failed ({s}). Try it again, or open a skill or MCP server by name with toolbox.",
         .{ domain, @errorName(err) },
     ) };
@@ -87,7 +96,7 @@ fn searchMcp(
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return error.Cancelled,
-        else => return .{ .model_output = try ctx.allocator.print("{{\"tools\":[],\"count\":0,\"error\":\"{s}\"}}", .{@errorName(err)}) },
+        else => return .{ .model_output = try fmt_rt.allocPrint(ctx.allocator, "{{\"tools\":[],\"count\":0,\"error\":\"{s}\"}}", .{@errorName(err)}) },
     };
 }
 
@@ -151,7 +160,8 @@ fn renderCombined(
         if (index > 0) try out.writer.writeByte(',');
         try text_utils.writeJsonCompact(value, &out.writer);
     }
-    try out.writer.print(
+    try fmt_rt.print(
+        &out.writer,
         "],\"counts\":{{\"skills\":{d},\"mcp_tools\":{d}}},\"total_matches\":{{\"skills\":{d},\"mcp_tools\":{d}}}",
         .{
             skill_count,
@@ -295,6 +305,73 @@ test "capability search marks an empty search as terminal" {
         parsed.value.object.get("state").?.string,
     );
     try std.testing.expectEqual(@as(usize, 5), parsed.value.object.count());
+}
+
+const PaddedMcpSearch = struct {
+    fn searchTools(
+        _: *anyopaque,
+        alloc: Allocator,
+        _: capability_retrieval.Request,
+        _: types.PermissionRuleSet,
+        _: context_limits.Values,
+        _: tool_mcp_runtime.Access,
+        _: ?*std.atomic.Value(bool),
+    ) anyerror!tool_mcp_runtime.SearchResult {
+        const output = "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null,\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+        return .{ .model_output = try alloc.dupe(u8, output) };
+    }
+};
+
+test "capability search reads a padded MCP result in the scratch allocator and leaves only its output in the turn" {
+    const query = try lexical_relevance.prepare("");
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    var runtime_marker: u8 = 0;
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = turn.allocator(),
+        .scratch_allocator = std.testing.allocator,
+        .mcp_ctx = &runtime_marker,
+        .mcp_search_tools = PaddedMcpSearch.searchTools,
+    };
+    const result = try search(ctx, .{ .query = &query, .kind = .mcp });
+    switch (result) {
+        .success => |output| try std.testing.expect(std.mem.find(u8, output, "\"state\":\"no_match\"") != null),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "capability search reads a skill with a 62 KiB description in the scratch allocator and leaves only its output in the turn" {
+    const skill_text = "---\nname: long\ndescription: " ++ text_utils.repeat("x", 62 * 1024) ++ "\n---\nBODY\n";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "skills/long");
+    var file = try tmp.dir.createFile(io_mod.getIo(), "skills/long/SKILL.md", .{});
+    defer file.close(io_mod.getIo());
+    try file.writeStreamingAll(io_mod.getIo(), skill_text);
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    const skills_dir = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "skills");
+    defer std.testing.allocator.free(skills_dir);
+
+    const query = try lexical_relevance.prepare("long");
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = turn.allocator(),
+        .scratch_allocator = std.testing.allocator,
+        .workspace_root = root,
+        .skills_dir = skills_dir,
+    };
+    const result = try search(ctx, .{ .query = &query, .kind = .skill });
+    switch (result) {
+        .success => |output| {
+            try std.testing.expect(std.mem.find(u8, output, "\"name\":\"long\"") != null);
+            try std.testing.expect(std.mem.find(u8, output, text_utils.repeat("x", 1025)) == null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 fn testSkillResult(output: []const u8, count: usize, total_matches: usize) skill_search.SearchResult {

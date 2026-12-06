@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Step = union(enum) {
+const Step = union(enum) {
     sleep_ms: u64,
     give_up,
 };

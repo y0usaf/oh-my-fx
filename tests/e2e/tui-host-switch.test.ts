@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import {
   FAKE_GATEWAY_MODEL,
@@ -22,7 +22,7 @@ import {
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, logLines, parseCompleteJsonlLines } from "./saved-sessions";
 
 const TIMEOUT = 90_000;
 const LIST_HINT = "enter switch";
@@ -336,7 +336,7 @@ function lastRecoveryRecords(home: string) {
   for (const id of readdirSync(sessions)) {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) continue;
-    const lines = parseEndedJsonlLines<any>(readFileSync(log, "utf8"));
+    const lines = endedLogLines(home, id) as any[];
     const saved = lines.filter((line) => line.kind === "item" && line.type === "recovery" && line.data?.record).at(-1);
     const record = saved ? { phase: Number.parseInt(saved.data.record.slice(2, 4), 16), clean: (Number.parseInt(saved.data.record.slice(4, 6), 16) & 1) === 1 } : null;
     if (lines[0].role === "root") {
@@ -397,10 +397,21 @@ function writeHostSwitchSkill(home: string, name: string) {
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: A test skill named ${name}.\n---\n\n# ${name}\n`);
 }
 
+const openHolds = new Set<() => void>();
+
 function held() {
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => (release = resolve));
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  const release = () => {
+    openHolds.delete(release);
+    resolve();
+  };
+  openHolds.add(release);
   return { promise, release };
+}
+
+function releaseOpenHolds() {
+  for (const release of [...openHolds]) release();
 }
 
 function workerTurnSeconds(pane: string): number {
@@ -516,43 +527,48 @@ async function withFx(
   keepStderr = false,
 ) {
   const gateway = startDynamicFakeGateway(respond, gatewayOptions);
-  const home = createIsolatedTestHome();
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-")));
-  const stderrPath = keepStderr ? join(home, "fx-stderr.log") : undefined;
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
-  setupHome(home);
   const sessions: TmuxSession[] = [];
-  const tape = join(workspace, "fx.fxtape");
-  switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
-  const launch = async (args = "") => {
-    const session = await TmuxSession.create({
-      cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : shellQuote(FX_BIN),
-      cwd: workspace,
-      stderrPath,
-      env: {
-        HOME: home,
-        AI_GATEWAY_API_KEY: "fake-switch-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_GATEWAY_BASE_URL: gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-        FX_MODEL: FAKE_GATEWAY_MODEL,
-        FX_PERMISSION_MODE: "auto",
-        FX_AUTO_UPGRADE: "0",
-        FX_SOUND: "0",
-        FX_TRACE_LOG: switchTrace,
-        ...(env.FX_TRACE_LOG === undefined && env.FX_TRACE_SCOPES === undefined ? { FX_TRACE_SCOPES: "input" } : {}),
-        ...(record && sessions.length === 0 ? { FX_RECORD: tape } : {}),
-        ...env,
-      },
-      width: 120,
-      height: 40,
-    });
-    sessions.push(session);
-    await session.waitForComposer(30_000);
-    return session;
-  };
+  let home: string | undefined;
+  let workspace: string | undefined;
+  let bodyFailed = false;
   try {
+    home = createIsolatedTestHome();
+    workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-")));
+    const stderrPath = keepStderr ? join(home, "fx-stderr.log") : undefined;
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+    setupHome(home);
+    const tape = join(workspace, "fx.fxtape");
+    switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
+    const activeHome = home;
+    const activeWorkspace = workspace;
+    const launch = async (args = "") => {
+      const session = await TmuxSession.create({
+        cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : shellQuote(FX_BIN),
+        cwd: activeWorkspace,
+        stderrPath,
+        env: {
+          HOME: activeHome,
+          AI_GATEWAY_API_KEY: "fake-switch-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "auto",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: switchTrace,
+          ...(env.FX_TRACE_LOG === undefined && env.FX_TRACE_SCOPES === undefined ? { FX_TRACE_SCOPES: "input" } : {}),
+          ...(record && sessions.length === 0 ? { FX_RECORD: tape } : {}),
+          ...env,
+        },
+        width: 120,
+        height: 40,
+      });
+      sessions.push(session);
+      await session.waitForComposer(30_000);
+      return session;
+    };
     await run(await launch(launchArgs), {
       workspace,
       home,
@@ -563,14 +579,20 @@ async function withFx(
       stderrPath,
     });
     return gateway.requests.map((request) => request.body);
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    gateway.stop();
-    try {
-      for (const session of sessions) await session.kill();
-    } finally {
-      cleanupIsolatedTestHome(home);
-      rmSync(workspace, { recursive: true, force: true });
-    }
+    await runTeardown(
+      [
+        ["releaseOpenHolds", () => releaseOpenHolds()],
+        ["gateway.stop", () => gateway.stop()],
+        ...sessions.map((session) => ["session.kill", () => session.kill()] as const),
+        ["cleanupIsolatedTestHome", () => { if (home) cleanupIsolatedTestHome(home); }],
+        ["rmSync(workspace)", () => { if (workspace) rmSync(workspace, { recursive: true, force: true }); }],
+      ],
+      bodyFailed,
+    );
   }
 }
 
@@ -1716,10 +1738,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   test(
     "a line typed on a subagent's screen that joins main's work reaches main with the subagent's next message, and a message before it carries none",
     async () => {
-      let release = () => {};
-      const held = new Promise<void>((resolve) => {
-        release = resolve;
-      });
+      const childHold = held();
       const frames: { before?: Record<string, unknown>; joined?: Record<string, unknown> } = {};
       const frameWith = (body: string, marker: string) => {
         const frame = userTexts(body).find((t) => t.includes(marker) && t.includes('"child_id"'));
@@ -1740,7 +1759,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             });
           }
           if (!body.includes("SWITCH_JOINED_LINE")) {
-            await held;
+            await childHold.promise;
             return text("child_waited", "SWITCH_CHILD_WAITED");
           }
           if (!body.includes('"child_after"')) {
@@ -1765,7 +1784,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForComposer(15_000);
         await session.sendText("SWITCH_JOINED_LINE tell main the deploy is off");
         await session.waitForText("SWITCH_JOINED_LINE", 15_000);
-        release();
+        childHold.release();
         await until(() => frames.joined !== undefined, 30_000);
       });
       expect(frames.before?.user_typed).toBeUndefined();
@@ -2277,13 +2296,19 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           return toolCall("main_stop", "subagent", { action: "stop", agent: "writer" });
         }
         return text("main_done", "SWITCH_MAIN_DONE");
-      }, async (session, { workspace }) => {
+      }, async (session, { workspace, home }) => {
         await session.sendText("SWITCH_USER");
         await session.waitForText("SWITCH_MAIN_STOPPED", 60_000);
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(15_000)).toBe(true);
         expect(existsSync(join(workspace, "stopped.txt"))).toBe(false);
-        expect(readFileSync(tracePath, "utf8")).toMatch(/approval requests refused child=\S+ refused=1 gone=0 ids=\S+/);
+        const spawned = mainSessionLog(home).find((line) => line.kind === "child_spawned") as { child?: string } | undefined;
+        expect(spawned?.child).toBeDefined();
+        const childLog = JSON.stringify(logLines(home, spawned!.child!));
+        expect(childLog).toContain("child_shell");
+        expect(childLog).toContain("turn_interrupted");
+        expect(childLog).not.toContain("tool_result");
+        expect(readFileSync(tracePath, "utf8")).toMatch(/approval requests (refused child=\S+ refused=0 gone=1 ids=\S+|dropped child=\S+ count=1 reason=worker_detached)/);
       }, (home) => {
         const folder = join(home, ".fx", "agents", "writer");
         mkdirSync(folder, { recursive: true });
@@ -5505,27 +5530,25 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       const env: Record<string, string> = {};
       let tapePath = "";
       let tracePath = "";
-      let mainWaiting = () => {};
-      const mainWaits = new Promise<void>((resolve) => { mainWaiting = resolve; });
-      let releaseMain = () => {};
-      const mainReleased = new Promise<void>((resolve) => { releaseMain = resolve; });
+      const mainWaits = held();
+      const mainReleased = held();
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
-          await mainWaits;
+          await mainWaits.promise;
           return text("solo_reply", "SOLO_DONE");
         }
         if (latestUserText(body).includes('"child_id"')) return text("main_report", "MAIN_SAW_REPORT");
         if (!body.includes('"main_solo"')) {
           return toolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK answer at once" } });
         }
-        mainWaiting();
-        await mainReleased;
+        mainWaits.release();
+        await mainReleased.promise;
         return text("main_done", "MAIN_DONE");
       }, async (session) => {
         await session.sendText("SWITCH_USER go");
         await until("the report to reach main", () => traceHas(tracePath, "event=child_delivery_posted"), 30_000);
         await Bun.sleep(1_000);
-        releaseMain();
+        mainReleased.release();
         await session.waitForReplyAndTurnEnd("MAIN_SAW_REPORT", 60_000);
         await session.waitForComposer(30_000);
         await session.sendText("/quit");
@@ -5555,11 +5578,10 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       const noEarlyYield = () => {
         if (mainWentOnEarly) throw new Error("main's command yielded before its gate opened");
       };
-      let releaseSolo = () => {};
-      const soloReleased = new Promise<void>((resolve) => { releaseSolo = resolve; });
+      const soloReleased = held();
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
-          await soloReleased;
+          await soloReleased.promise;
           return text("solo_reply", "SOLO_DONE");
         }
         if (body.includes('"main_solo"') && gate !== "" && !existsSync(gate)) mainWentOnEarly = true;
@@ -5580,7 +5602,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await until("main's command to start", () => existsSync(started), 30_000);
         await session.sendText("MY_STEER");
         await session.waitForPane((pane) => pane.includes("\u250b MY_STEER"), 10_000);
-        releaseSolo();
+        soloReleased.release();
         await until("the report to reach main", () => mainWentOnEarly || traceHas(tracePath, "event=child_delivery_posted"), 30_000);
         noEarlyYield();
         await session.sendKeys("Up");
@@ -5615,18 +5637,19 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       let home = "";
       let mainSends = 0;
       let subagentSends = 0;
-      const never = new Promise<Response>(() => {});
+      const unanswered = held();
+      const never = () => unanswered.promise.then(() => new Response("released when the test ended", { status: 503 }));
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
           if (!body.includes('"solo_sleep"')) return toolCall("solo_sleep", "shell", { action: "run", command: "sleep 1" });
           subagentSends += 1;
-          return never;
+          return never();
         }
         if (!body.includes('"main_solo"')) {
           return toolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK" } });
         }
         mainSends += 1;
-        return never;
+        return never();
       }, async (session, context) => {
         await session.sendText("SWITCH_USER go");
         await until("main's request", () => mainSends === 1, 30_000);
@@ -5834,6 +5857,51 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
       TIMEOUT,
     );
   }
+
+  test(
+    "a subagent's review with no decision goes to main, and main's approve asks the person once",
+    async () => {
+      const file = "spike-unreviewed.txt";
+      const reviewerRefuses = () => new Response(
+        JSON.stringify({ error: { message: "unauthorized" } }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+      let childCalls = 0;
+      let noteSeen = false;
+      await withFx((body) => {
+        if (!SPIKE_MAIN(body)) {
+          childCalls += 1;
+          if (childCalls === 1) return toolCall("child_run", "shell", { action: "run", command: `printf ran > ${file}` });
+          return text("child_done", "SPIKE_CHILD_DONE");
+        }
+        if (!body.includes('"main_start"')) {
+          return toolCall("main_start", "subagent", {
+            request: { action: "message", agent: "runner", message: "SPIKE_TASK", profile: "runner" },
+          });
+        }
+        if (body.includes(SPIKE_NOTE) && !body.includes('"main_answer"')) {
+          noteSeen = true;
+          return toolCall("main_answer", "subagent", { action: "approve", agent: "runner" });
+        }
+        return text("main_done", "SPIKE_MAIN_DONE");
+      }, async (session, { workspace, classifierRequests }) => {
+        await session.sendText("SPIKE_USER_r1");
+        await session.waitForText("Safety review unavailable: the reviewer refused the request (HTTP 401)", 30_000);
+        expect(noteSeen).toBe(true);
+        expect(existsSync(join(workspace, file))).toBe(false);
+        await session.sendKeys("1");
+        await until("the command", () => existsSync(join(workspace, file)), 30_000);
+        expect(readFileSync(join(workspace, file), "utf8")).toBe("ran");
+        await session.waitForText("SPIKE_MAIN_DONE", 30_000);
+        expect(classifierRequests).toHaveLength(2);
+      }, (home) => {
+        const folder = join(home, ".fx", "agents", "runner");
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"] }));
+      }, false, {}, { classifierResponses: [reviewerRefuses, reviewerRefuses] });
+    },
+    TIMEOUT,
+  );
 
   test(
     "the person answers on the subagent's screen first, and main is told it no longer waits",
@@ -6758,7 +6826,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
           await session.sendLiteral("SWITCH_USER WAIT_S2K_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2K_DRAFT"), 10_000);
           await session.sendKeys("C-p");
-          await session.waitForPane((pane) => pane.includes("Models") && pane.includes(secondModel), 10_000);
+          await session.waitForPane((pane) => pane.includes("models") && pane.includes(secondModel), 10_000);
           await session.sendLiteral("mini");
           await session.waitForPane((pane) => composerContains(pane, "mini"), 10_000);
           childWaits.release();
@@ -6767,7 +6835,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
             30_000,
           );
           await session.sendKeys(cardDigit(picker, "Switch to another model"));
-          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("Models "), 15_000);
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("models "), 15_000);
           await session.sendKeys("Down");
           await session.sendKeys("Enter");
           await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
@@ -8522,15 +8590,16 @@ describe.skipIf(!tmuxAvailable())("TUI subagent turns that main did not send are
             await until("the worker's child's request", () => childAsked, 20_000);
             childReply.release();
             await showAgent(session, "worker");
-            const asked = await session.waitForPane(
-              (pane) =>
-                (pane.includes("Safety review unavailable (invalid_context)") && pane.includes("GC_PROBE")) || pane.includes("GC_WORKER_DONE"),
-              20_000,
+            const done = await session.waitForPane(
+              (pane) => pane.includes("Safety review unavailable") || (pane.includes("GC_WORKER_DONE") && hasEmptyComposer(pane) && turnSettled(pane)),
+              30_000,
             );
-            expect(classifierRequests.filter((request) => request.body.includes("GC_PROBE"))).toHaveLength(0);
-            expect(asked).toContain("Safety review unavailable (invalid_context)");
-            await session.sendKeys("3");
-            await session.waitForPane((pane) => pane.includes("GC_WORKER_DONE") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+            expect(done).not.toContain("Safety review unavailable");
+            const reviews = classifierRequests.filter((request) => request.body.includes("GC_PROBE"));
+            expect(reviews).toHaveLength(1);
+            expect(reviews[0]!.body).toContain("review_context_kind: normal");
+            expect(reviews[0]!.body).not.toContain("GC_MAIN_REQUEST");
+            expect(reviews[0]!.body).not.toContain("GC_PARENT_TASK");
           },
         );
       } finally {

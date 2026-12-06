@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { REPO_ROOT, outDir } from "./tlc";
 
 export const worktree = resolve(process.env.FX_WORKTREE ?? REPO_ROOT);
-export const binary = process.env.FX_BIN ?? join(worktree, "zig-out", "bin", "fx");
+export const binary = process.env.FX_TLA_BIN ?? join(worktree, "zig-out", "bin", "fx");
 export const artifacts = outDir(process.env.FX_TLA_CASE ?? "driver");
 export const repetitions = Number(process.env.FX_TLA_REPEAT ?? "1");
 

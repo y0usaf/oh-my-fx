@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { compactionRecordPath, logLines, sessionDir } from "./saved-sessions";
+import { compactionRecordPath, endedLogLines, logLines, rebuildLog, sessionDir } from "./saved-sessions";
 import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
@@ -68,7 +69,7 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
     const result = await ask(["--resume", seed.session_id, "Continue the saved task without losing its pending check."], "continue");
     expect(result.output).toBe("CONTINUED_FROM_COMMITTED_MEMORY");
     expect(summaryCalls).toBe(0);
-    const checkpoints = logLines(home, seed.session_id).filter((line: any) => line.kind === "compacted");
+    const checkpoints = endedLogLines(home, seed.session_id).filter((line: any) => line.kind === "compacted");
     expect(checkpoints.length).toBe(1);
     const saved: string = (checkpoints[0] as any).data.summary;
     expect(saved.startsWith(checkpointMarker)).toBe(true);
@@ -171,7 +172,8 @@ async function toolboxRun(model: string, label: string, phases: { phase: string;
       const found = request.prompt.find((message: any) => message.role === "system" && typeof message.content === "string" && message.content.startsWith(TOOLBOX_MENU));
       return found?.content ?? null;
     });
-    const result = { home, sessionId, bodies: agentBodies, menus, outputs, errors, compactions: logLines(home, sessionId).filter((line: any) => line.kind === "compacted").length };
+    const lines = endedLogLines(home, sessionId);
+    const result = { home, sessionId, bodies: agentBodies, menus, outputs, errors, compactions: lines.filter((line: any) => line.kind === "compacted").length };
     passed = true;
     return result;
   } finally {
@@ -496,7 +498,7 @@ function followUpSession(label: string, reply: (request: any) => Response) {
     } finally { clearTimeout(timer); }
   }
   function latestCheckpoint(id: string) {
-    const saved = logLines(home, id).filter((line: any) => line.kind === "compacted").at(-1) as any;
+    const saved = endedLogLines(home, id).filter((line: any) => line.kind === "compacted").at(-1) as any;
     return JSON.parse(saved.data.summary.slice(checkpointMarker.length));
   }
   function done(passed: boolean) {
@@ -588,3 +590,80 @@ test("a follow-up over its room keeps the ID and both ends of a long entry the f
     session.done(passed);
   }
 }, 120_000);
+
+async function compactedRuleAfterAnswers(answers: string, quoted: string): Promise<string> {
+  const root = mkdtempSync(join(tmpdir(), "fx-policy-answers-")), home = join(root, "home"), cwd = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+  const model = "fixture/compaction";
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+  let phase = "seed", seedCalls = 0, summaryCalls = 0;
+  const gateway = startDynamicFakeGateway((body: string) => {
+    const request = JSON.parse(body);
+    if (request.tools?.length === 0 && request.toolChoice?.type === "none") {
+      summaryCalls++;
+      return fakeGatewayFinalText(`Turn 1\nIn between: asked a question.\nT1: asked whether to ship\n\nRules:\n- R1 (T1): "${quoted}"`);
+    }
+    if (phase !== "seed") return fakeGatewayFinalText("RESUMED_OK");
+    seedCalls++;
+    if (seedCalls === 1) {
+      return fakeGatewayToolCall("ask_1", "ask_user_question", {
+        questions: [{ question: "Ship?", options: [{ label: "deploy now" }, { label: "wait" }] }],
+      });
+    }
+    return finalTextWithoutUsage(BIG_REPLY);
+  }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-compaction-policy", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  async function ask(args: string[], label: string, prompt?: string) {
+    const stdout = join(root, `${label}.stdout`), stderr = join(root, `${label}.stderr`);
+    const input = join(root, `${label}.input`);
+    if (prompt !== undefined) writeFileSync(input, prompt);
+    const child = Bun.spawn([binary, "ask", "--json", ...args], { cwd, env, stdin: prompt === undefined ? "ignore" : Bun.file(input), stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+    try {
+      expect(await child.exited).toBe(0);
+      expect(readFileSync(stderr, "utf8")).toBe("");
+      return JSON.parse(readFileSync(stdout, "utf8"));
+    } finally { clearTimeout(timer); }
+  }
+  try {
+    const id: string = (await ask([], "seed", "Handle the release question.")).session_id;
+    const bytes = Buffer.from(answers, "utf8");
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    writeFileSync(join(sessionDir(home, id), "blobs", digest), bytes);
+    let rewritten = 0;
+    rebuildLog(home, id, (line) => {
+      if (line.kind !== "item" || line.type !== "tool_result" || line.data?.tool_name !== "ask_user_question") return line;
+      rewritten += 1;
+      const data = { ...line.data, artifact_ref: line.data.artifact_ref.replace(/[0-9a-f]{64}/, digest), stored_bytes: bytes.length, preview: answers };
+      if (data.output_bytes !== undefined) data.output_bytes = bytes.length;
+      return { ...line, data };
+    });
+    expect(rewritten).toBe(1);
+    phase = "continue";
+    expect((await ask(["--resume", id, "Continue after the saved question."], "continue")).output).toBe("RESUMED_OK");
+    expect(summaryCalls).toBeGreaterThan(0);
+    const checkpoints = endedLogLines(home, id).filter((line: any) => line.kind === "compacted");
+    expect(checkpoints.length).toBe(1);
+    const saved: string = (checkpoints[0] as any).data.summary;
+    expect(saved.startsWith(checkpointMarker)).toBe(true);
+    return JSON.parse(saved.slice(checkpointMarker.length)).entries[0].text;
+  } finally {
+    gateway.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("automatic compaction takes a saved question's answer as the user's words only when it is a JSON string", async () => {
+  const notTheirs = "[check: not the user's exact words]";
+  expect(await compactedRuleAfterAnswers('[{"question":"Ship?","answer":"deploy now"}]', "deploy now")).toBe('R1 (T1): "deploy now"');
+  expect(await compactedRuleAfterAnswers('[{"question":"Ship?","answer":[121,101,115]}]', "yes")).toBe(`R1 (T1): "yes" ${notTheirs}`);
+  expect(await compactedRuleAfterAnswers('[{"question":[83,104,105,112,63],"answer":"deploy now"}]', "deploy now")).toBe(`R1 (T1): "deploy now" ${notTheirs}`);
+  expect(await compactedRuleAfterAnswers('[{"answer":[255]}]', "no answer")).toBe(`R1 (T1): "no answer" ${notTheirs}`);
+}, 180_000);

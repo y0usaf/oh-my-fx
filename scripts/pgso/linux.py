@@ -12,16 +12,15 @@ from typing import ClassVar
 
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import (
-    _LLVM_FUNCTION_NAME,
     _OUTLINED_IR_CALL,
     PipelinePaths,
-    _decode_llvm_identifier,
     _defined_external_symbols,
     _require_nonempty_file,
+    parse_llvm_function_name,
     ir_size_argv,
 )
 from scripts.pgso.runner import CommandResult, run_checked
-from scripts.pgso.toolchain import Toolchain, _capture
+from scripts.pgso.toolchain import Toolchain, _capture, llvm_profile_runtime
 
 LIBLLVM_NAME = "libLLVM.so"
 CONTROL_BUILD_FLAGS = ("--verbose-link",)
@@ -76,6 +75,10 @@ def check_host(host_arch: str) -> str:
     return found
 
 
+def profile_runtime_path(triple: str) -> str:
+    return f"{triple}/libclang_rt.profile.a"
+
+
 def discover_tools(
     zig_path: pathlib.Path,
     clang: pathlib.Path,
@@ -91,12 +94,7 @@ def discover_tools(
         if resolved.parent != llvm_root:
             raise PgsoError(f"LLVM tool escapes configured root: {name}: {resolved}")
         found[name] = candidate
-    resource_dir = pathlib.Path(
-        _capture((str(clang), "--print-resource-dir"), "clang resource directory")
-    ).expanduser().resolve()
-    profile_runtime = resource_dir / "lib" / profile_runtime_triple / "libclang_rt.profile.a"
-    if not profile_runtime.is_file() or profile_runtime.stat().st_size == 0:
-        raise PgsoError(f"missing LLVM profile runtime: {profile_runtime}")
+    profile_runtime = llvm_profile_runtime(clang, profile_runtime_path(profile_runtime_triple))
     return Tools(ld_lld=found["ld.lld"], readelf=found["llvm-readelf"]), profile_runtime
 
 
@@ -399,8 +397,7 @@ def append_outlined_helpers(
     with profile_use_ir.open("r", encoding="utf-8") as stream:
         for line in stream:
             if line.startswith("define "):
-                match = _LLVM_FUNCTION_NAME.search(line)
-                name = _decode_llvm_identifier(match.group(1)) if match else None
+                name = parse_llvm_function_name(line)
                 current = name if name in functions else None
                 continue
             if line.rstrip("\n") == "}":

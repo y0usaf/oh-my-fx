@@ -487,6 +487,35 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
+    "a review-free command whose last word ends in an escaped blank runs without review",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startGateway(
+        [commandCall("which node\\ ", "escaped_blank"), fakeGatewayFinalText("lookup complete")],
+        [fakeGatewayHeldDecision("unused_review")],
+      );
+
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Look up node."],
+        {
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway),
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code).toBe(0);
+      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(result.stdout).toContain("lookup complete");
+      const json = JSON.parse(result.stdout.trim()) as {
+        tool_calls: Array<{ name: string; status: string }>;
+      };
+      expect(json.tool_calls.map((call) => call.name)).toEqual(["shell"]);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a transient reviewer transport failure retries once and clears",
     async () => {
       const root = createIsolatedRoot();
@@ -853,6 +882,57 @@ describe("lean auto mode reliability", () => {
         if (reviewer === "deepseek/deepseek-v4.1-flash") {
           expect(JSON.parse(gateway.classifierRequests[0]!.body).providerOptions).toBeUndefined();
         }
+        expect(existsSync(marker)).toBe(true);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a Token Pass session on a 300-byte or 1024-byte model is reviewed by a Token Pass model",
+    async () => {
+      for (const length of [300, 1024]) {
+        const root = createIsolatedRoot();
+        const marker = join(root.root, "deployment-ran");
+        const bin = installRecorder(root, "vercel", marker);
+        const deployCommand = `${join(bin, "vercel")} deploy --prod`;
+        const longModel = `zai/${"m".repeat(length - "zai/".length)}`;
+        expect(longModel.length).toBe(length);
+        const gateway = startGateway(
+          [
+            userCommandCall(deployCommand, "token_pass_long_model_deploy"),
+            fakeGatewayFinalText("deployment completed"),
+          ],
+          [fakeGatewayPermissionDecision("clear", "token_pass_long_model_clear")],
+          {
+            models: [
+              ...tokenPassCatalog(true),
+              { id: longModel, type: "language", tags: ["tool-use"], token_pass: true },
+            ],
+            usage: (url) => url.pathname === "/coding-agent/v1/credits"
+              ? Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } })
+              : null,
+          },
+        );
+
+        const result = await runFx(
+          ["ask", "--quiet", "--json", "--no-save", "Deploy the site."],
+          {
+            cwd: root.workspace,
+            env: {
+              ...gatewayEnv(root, gateway),
+              FX_MODEL: longModel,
+              PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            },
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+        expect(gateway.classifierRequests).toHaveLength(1);
+        expect(
+          gateway.classifierRequests[0]!.headers.get("ai-language-model-id"),
+        ).toBe("deepseek/deepseek-v4.1-flash");
         expect(existsSync(marker)).toBe(true);
       }
     },
@@ -2301,6 +2381,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(gateway.classifierRequests).toHaveLength(3);
       expect(gateway.requests).toHaveLength(3);
+      expect(result.stderr).toContain("Waiting for safety review · retrying in 1s (try 2)");
       expect(result.stderr).toContain("Waiting for safety review · retrying (try 2)");
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
       expect(JSON.parse(result.stdout).output).toContain("The same action was reviewed again.");
@@ -3255,12 +3336,24 @@ describe("lean auto mode reliability", () => {
         JSON.stringify({ error: { message: "reviewer busy" } }),
         { status: 503, headers: { "content-type": "application/json", "retry-after": "3" } },
       );
+      let answerResend!: () => void;
+      const resendAnswered = new Promise<void>((resolve) => {
+        answerResend = resolve;
+      });
+      let resendArrived = false;
       const gateway = startGateway(
         [
           commandCall(command, "trace_review_retried"),
           fakeGatewayFinalText("retried review traced"),
         ],
-        [reviewerBusy, fakeGatewayPermissionDecision("clear", "retried_clear")],
+        [
+          reviewerBusy,
+          async () => {
+            resendArrived = true;
+            await resendAnswered;
+            return fakeGatewayPermissionDecision("clear", "retried_clear");
+          },
+        ],
       );
       activeSession = await TmuxSession.create({
         cmd: shellQuote(FX_BIN),
@@ -3272,8 +3365,29 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      await activeSession.waitForText("Waiting for safety review · retrying (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 3s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 2s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 1s (try 2)", TIMEOUT);
+      const resendRow = /^(•| ) Waiting for safety review · retrying \(try 2\)$/;
+      await activeSession.waitForPane((pane) => resendArrived && pane.split("\n").some((row) => resendRow.test(row.trimEnd())), TIMEOUT);
+      const watchUntil = Date.now() + 4_000;
+      let frames = 0;
+      let bulletFlips = 0;
+      let lastBullet: string | undefined;
+      while (Date.now() < watchUntil) {
+        const pane = await activeSession.capturePane();
+        expect(pane).not.toContain("⚠ Waiting for safety review");
+        const matches = pane.split("\n").map((row) => resendRow.exec(row.trimEnd())).filter((match) => match !== null);
+        expect(matches).toHaveLength(1);
+        const bullet = matches[0]![1];
+        if (lastBullet !== undefined && bullet !== lastBullet) bulletFlips += 1;
+        lastBullet = bullet;
+        frames += 1;
+      }
+      expect(frames).toBeGreaterThan(4);
+      expect(bulletFlips).toBeGreaterThanOrEqual(3);
       expect(existsSync(marker)).toBe(false);
+      answerResend();
       await activeSession.waitForReplyAndTurnEnd("retried review traced", TIMEOUT);
       expect(existsSync(marker)).toBe(true);
       expect(await activeSession.capturePane()).not.toContain("Waiting for safety review");
@@ -3321,7 +3435,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      await activeSession.waitForText("Waiting for safety review · retrying (try 2)", TIMEOUT);
+      await activeSession.waitForPane((pane) => /⚠ Waiting for safety review · retrying in \d+s \(try 2\)/.test(pane), TIMEOUT);
       await activeSession.sendKeys("Escape");
       await activeSession.waitForText("esc again to interrupt", TIMEOUT);
       await activeSession.sendKeys("Escape");

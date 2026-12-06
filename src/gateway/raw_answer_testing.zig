@@ -7,10 +7,20 @@ pub const AnswerServer = struct {
     state: *State,
     thread: std.Thread,
 
+    pub const RequestHead = struct {
+        buf: [16 * 1024]u8 = undefined,
+        len: usize = 0,
+
+        pub fn bytes(self: *const RequestHead) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
     const State = struct {
         server: std.Io.net.Server,
         answer: []const u8,
         failure: ?anyerror = null,
+        captured: ?*RequestHead = null,
 
         fn run(self: *State) void {
             self.serve() catch |err| {
@@ -22,7 +32,7 @@ pub const AnswerServer = struct {
             const zio = io_mod.getIo();
             const stream = try self.server.accept(zio);
             defer stream.close(zio);
-            try readRequestHead(zio, stream);
+            try readRequestHead(zio, stream, self.captured);
             var write_buffer: [4096]u8 = undefined;
             var writer = stream.writer(zio, &write_buffer);
             writer.interface.writeAll(self.answer) catch {};
@@ -31,16 +41,24 @@ pub const AnswerServer = struct {
     };
 
     pub fn start(alloc: std.mem.Allocator, answer: []const u8) !AnswerServer {
+        return startWith(alloc, answer, null);
+    }
+
+    pub fn startCapturing(alloc: std.mem.Allocator, answer: []const u8, head: *RequestHead) !AnswerServer {
+        return startWith(alloc, answer, head);
+    }
+
+    fn startWith(alloc: std.mem.Allocator, answer: []const u8, captured: ?*RequestHead) !AnswerServer {
         const zio = io_mod.getIo();
         const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
-        return serve(alloc, answer, try std.Io.net.IpAddress.listen(&address, zio, .{ .reuse_address = true }));
+        return serve(alloc, answer, try std.Io.net.IpAddress.listen(&address, zio, .{ .reuse_address = true }), captured);
     }
 
     pub fn startIpv6Loopback(alloc: std.mem.Allocator, answer: []const u8) !AnswerServer {
-        return serve(alloc, answer, try testing_listener.listenIpv6Loopback(io_mod.getIo()));
+        return serve(alloc, answer, try testing_listener.listenIpv6Loopback(io_mod.getIo()), null);
     }
 
-    fn serve(alloc: std.mem.Allocator, answer: []const u8, server: std.Io.net.Server) !AnswerServer {
+    fn serve(alloc: std.mem.Allocator, answer: []const u8, server: std.Io.net.Server, captured: ?*RequestHead) !AnswerServer {
         const zio = io_mod.getIo();
         const state = alloc.create(State) catch |err| {
             var unused = server;
@@ -48,7 +66,7 @@ pub const AnswerServer = struct {
             return err;
         };
         errdefer alloc.destroy(state);
-        state.* = .{ .server = server, .answer = answer };
+        state.* = .{ .server = server, .answer = answer, .captured = captured };
         errdefer state.server.deinit(zio);
         const thread = try std.Thread.spawn(.{}, State.run, .{state});
         return .{ .alloc = alloc, .state = state, .thread = thread };
@@ -79,7 +97,7 @@ pub const AnswerServer = struct {
     }
 };
 
-fn readRequestHead(zio: std.Io, stream: std.Io.net.Stream) !void {
+fn readRequestHead(zio: std.Io, stream: std.Io.net.Stream, captured: ?*AnswerServer.RequestHead) !void {
     var read_buffer: [4096]u8 = undefined;
     var reader = stream.reader(zio, &read_buffer);
     var head: [16 * 1024]u8 = undefined;
@@ -87,7 +105,13 @@ fn readRequestHead(zio: std.Io, stream: std.Io.net.Stream) !void {
     while (len < head.len) {
         head[len] = try reader.interface.takeByte();
         len += 1;
-        if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) return;
+        if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) {
+            if (captured) |kept| {
+                @memcpy(kept.buf[0..len], head[0..len]);
+                kept.len = len;
+            }
+            return;
+        }
     }
     return error.TestRequestTooLarge;
 }

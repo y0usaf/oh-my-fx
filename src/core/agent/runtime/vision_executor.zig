@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const observation = @import("observation.zig");
 const builtin = @import("builtin");
 const agent_stream_provider = @import("../stream_provider.zig");
@@ -6,10 +7,12 @@ const context_limits = @import("../../config/context_limits.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const image_attachments = @import("../../images/image_attachments.zig");
 const types = @import("../../shared/types.zig");
+const model_capabilities = @import("../../config/model_capabilities.zig");
 const image_provider = @import("image_provider.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const vision_contracts = @import("vision_contracts.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -34,11 +37,14 @@ pub const Config = struct {
     credential_source: ?types.CredentialSource = null,
     gateway_team: ?[]const u8,
     session_id: ?[]const u8 = null,
+    agent_trace: ?agent_stream_provider.AgentTrace = null,
     retry_count: usize,
     cancel_flag: ?*std.atomic.Value(bool),
     trace_ctx: debug_trace.TraceContext,
     output_limit: context_limits.Resolved,
     model: []const u8 = image_provider.default_model,
+    gateway_routing: model_capabilities.GatewayRouting = .{},
+    scratch_allocator: Allocator = std.heap.c_allocator,
 };
 
 pub fn execute(
@@ -292,8 +298,10 @@ fn runBatchAttempt(
             .credential_source = config.credential_source,
             .gateway_team = config.gateway_team,
             .session_id = config.session_id,
+            .agent_trace = config.agent_trace,
             .model = config.model,
             .retry_count = config.retry_count,
+            .gateway_routing = config.gateway_routing,
             .cancel_flag = cancel_flag,
             .trace_ctx = config.trace_ctx,
             .capture_limit_bytes = @min(
@@ -351,8 +359,9 @@ fn runBatchAttempt(
             .configured_bytes = output_limit_bytes,
         } };
     }
-    const parsed = vision_contracts.parse_vision_provider_result(
+    const parsed = vision_contracts.parse_vision_provider_result_with_scratch(
         alloc,
+        config.scratch_allocator,
         provider_result.text,
         output_limit_bytes,
     ) catch |err| switch (err) {
@@ -384,7 +393,8 @@ fn runBatchAttempt(
 
 fn failedArguments(alloc: Allocator, err: anyerror) !tool_contracts.ToolExecutionResult {
     return .{
-        .model_output = try alloc.print(
+        .model_output = try fmt_rt.allocPrint(
+            alloc,
             "Vision request rejected before image access: {s}",
             .{@errorName(err)},
         ),
@@ -416,7 +426,7 @@ fn writeUserPrompt(
     try writer.writeAll(focus);
     try writer.writeAll("\n\nRequested images:\n");
     for (image_ids, images) |image_id, image| {
-        try writer.print("- image_id={d} media_type={s}\n", .{ image_id, image.media_type });
+        try fmt_rt.print(writer, "- image_id={d} media_type={s}\n", .{ image_id, image.media_type });
     }
 }
 
@@ -512,6 +522,80 @@ fn retryableAttemptForTest(attempt: anyerror!BatchAttempt) !bool {
 
 fn modeledProviderCallCount(attempt: BatchAttempt) usize {
     return if (attempt.retryable()) 2 else 1;
+}
+
+test "provider JSON parse tree stays out of the turn arena" {
+    const reply = "{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"s\",\"visible_text\":[],\"details\":[],\"pad\":[" ++ text_utils.repeat("0,", 4096) ++ "0]}]}";
+    const Fake = struct {
+        reply: []const u8,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = self.reply } } };
+        }
+    };
+    var fake: Fake = .{ .reply = reply };
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var usage: types.ToolUsage = .{};
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const attempt = try runBatchAttempt(
+        turn.allocator(),
+        "describe the image",
+        "{}",
+        &.{},
+        &.{1},
+        &cancel,
+        &usage,
+        .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .api_key = "test-key",
+            .gateway_team = null,
+            .retry_count = 0,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+            .output_limit = .{ .value = .{ .bytes = 20 * 1024 }, .source = .compiled_default },
+            .scratch_allocator = std.testing.allocator,
+        },
+    );
+    try std.testing.expect(attempt == .invalid_response);
+    try std.testing.expect(turn.requested_bytes < reply.len + 4096);
+}
+
+test "an image's description request sends the session's provider list only under provider_strict" {
+    const Fake = struct {
+        order: []const []const u8 = &.{},
+        strict: bool = false,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const options = request.data().provider_options;
+            self.order = options.provider_order;
+            self.strict = options.provider_strict;
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "{}" } } };
+        }
+    };
+    const order = [_][]const u8{ "azure", "anthropic" };
+    for ([_]bool{ false, true }) |strict| {
+        var fake: Fake = .{};
+        var cancel: std.atomic.Value(bool) = .init(false);
+        var usage: types.ToolUsage = .{};
+        _ = try runBatchAttempt(std.testing.allocator, "describe the image", "{}", &.{}, &.{1}, &cancel, &usage, .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .api_key = "test-key",
+            .gateway_team = null,
+            .retry_count = 0,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+            .output_limit = .{ .value = .{ .bytes = 20 * 1024 }, .source = .compiled_default },
+            .scratch_allocator = std.testing.allocator,
+            .gateway_routing = .{ .order = &order, .strict = strict },
+        });
+        try std.testing.expectEqual(if (strict) order.len else 0, fake.order.len);
+        try std.testing.expectEqual(strict, fake.strict);
+    }
 }
 
 test "executor retry transitions preserve every terminal category" {

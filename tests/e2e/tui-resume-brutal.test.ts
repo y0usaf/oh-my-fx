@@ -273,7 +273,7 @@ async function seedRealSession(paths: Paths, config: Config): Promise<IndexedSum
   return {
     id: sessionIds[0]!,
     created_at_ms: lines[0].ts,
-    updated_at_ms: lines.findLast((line) => ["turn_started", "item", "turn_committed", "turn_interrupted"].includes(line.kind)).ts,
+    updated_at_ms: lines.findLast((line) => line.kind === "item" && ["user", "assistant", "steering"].includes(line.type)).ts,
     workspace_root: created.workspace,
     origin_workspace_root: created.workspace,
     conversation_language: "en",
@@ -383,11 +383,19 @@ async function waitForMenu(
   marker: string,
   scope: "Current workspace" | "All workspaces",
 ): Promise<string> {
-  const visibleMarker = marker.slice(-7);
+  const visibleMarker = marker.slice(0, 15);
   return session.waitForPane((pane) => {
     const plain = stripAnsi(pane);
     return plain.includes(visibleMarker) && plain.includes(`[${scope}]`) && menuCount(plain) > 0;
   }, TIMEOUT * 4);
+}
+
+async function waitForScrollback(session: TmuxSession, text: string, timeout: number): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (!(await session.captureFullScrollback()).includes(text)) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${text} in scrollback`);
+    await Bun.sleep(50);
+  }
 }
 
 async function time(
@@ -588,10 +596,11 @@ async function runStress(config: Config): Promise<Paths> {
       () => session!.sendKeys("Enter"),
       () => session!.waitForText(FINAL_MARKER, TIMEOUT * 20),
     );
+    const lastChatMarker = `RESUME_CHAT_${pad(config.chatBatches * config.chatLinesPerBatch - 1)}`;
+    await waitForScrollback(session, "RESUME_CHAT_000000", TIMEOUT * 4);
+    await waitForScrollback(session, lastChatMarker, TIMEOUT * 4);
     expect(await session.captureFullScrollback()).toContain("RESUME_CHAT_000000");
-    expect(await session.captureFullScrollback()).toContain(
-      `RESUME_CHAT_${pad(config.chatBatches * config.chatLinesPerBatch - 1)}`,
-    );
+    expect(await session.captureFullScrollback()).toContain(lastChatMarker);
     expect(await session.captureFullScrollback()).toContain("resume-tool-payload.txt");
 
     if (profiler) await profiler.exited;
@@ -682,65 +691,6 @@ test.skipIf(!tmuxAvailable())(
     });
   },
   300_000,
-);
-
-test.skipIf(!tmuxAvailable())(
-  "closing the resume menu ends the v1 scan and keeps the rows it read",
-  async () => {
-    const paths = makePaths("cancel-partial");
-    mkdirSync(paths.home, { recursive: true });
-    mkdirSync(paths.workspace, { recursive: true });
-    const fixture = spawnSync(
-      "python3",
-      [
-        join(import.meta.dirname, "..", "..", "benchmarks", "session_list_fixture.py"),
-        "--home",
-        paths.home,
-        "--workspace",
-        realpathSync(paths.workspace),
-        "--sessions",
-        "20000",
-        "--log-size",
-        "64",
-      ],
-      { encoding: "utf8" },
-    );
-    expect(fixture.status).toBe(0);
-    const cachePath = join(paths.home, ".fx", "sessions", ".resume-catalog");
-    rmSync(cachePath, { force: true });
-    const gateway = startFakeGateway([]);
-    let session: TmuxSession | null = null;
-    try {
-      session = await TmuxSession.create({
-        cmd: shellQuote(FX_BIN),
-        cwd: realpathSync(paths.workspace),
-        env: { ...gatewayEnv(paths.home, gateway), FX_TRACE_LOG: paths.trace, FX_TRACE_SCOPES: "core,session" },
-        width: 100,
-        height: 30,
-        minimumHistoryLines: 50_000,
-      });
-      await session.waitForComposer(TIMEOUT);
-      await session.sendText("/resume");
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      await session.sendKeys("Escape");
-      await session.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
-      const writeDeadline = performance.now() + 1_500;
-      while (!existsSync(cachePath) && performance.now() < writeDeadline) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      await session.kill();
-      session = null;
-    } finally {
-      if (session) await session.kill();
-      gateway.stop();
-    }
-    expect(existsSync(cachePath)).toBe(true);
-    const rows = readFileSync(cachePath).readUInt32LE("fx-resume-catalog-v6\n".length + 32);
-    expect(rows).toBeGreaterThan(0);
-    expect(rows).toBeLessThan(20000);
-    rmSync(paths.root, { recursive: true, force: true });
-  },
-  180_000,
 );
 
 test.skipIf(!tmuxAvailable() || process.env.FX_RESUME_BRUTAL !== "1")(

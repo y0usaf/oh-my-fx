@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const agent_steps = @import("agent_steps.zig");
 const compactor = @import("../compactor/compactor.zig");
 const config_runtime = @import("config_runtime.zig");
@@ -92,7 +93,7 @@ pub fn collect(arena: Allocator, provider: model_provider.ProviderId) ![]Overrid
         const value: std.json.Value = if (std.math.cast(i64, steps)) |fits|
             .{ .integer = fits }
         else
-            .{ .number_string = try arena.print("{d}", .{steps}) };
+            .{ .number_string = try fmt_rt.allocPrint(arena, "{d}", .{steps}) };
         try list.append(arena, .{ .variable = "FX_MAX_AGENT_STEPS", .key = "max_agent_steps", .value = value });
     }
     if (compactor.parsePercent(getenv("FX_AUTO_COMPACT_PERCENT"))) |percent| {

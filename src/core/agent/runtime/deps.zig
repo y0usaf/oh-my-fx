@@ -15,7 +15,7 @@ const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
-const request_recovery = @import("request_recovery.zig");
+const close_latch = @import("../../shared/close_latch.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
 
@@ -249,6 +249,7 @@ pub const AgentRuntimeDeps = struct {
     recovery_checkpoint: ?RecoveryCheckpointEffect = null,
     append_turn_piece: ?*const fn (ctx: *anyopaque, progress: TurnProgress) anyerror!void = null,
     save_recovery_record: ?*const fn (ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool = null,
+    cancel_intent: ?*const std.atomic.Value(bool) = null,
     session_log_turns: bool = false,
     mark_turn_yielded: ?*const fn (ctx: *anyopaque) anyerror!void = null,
     hold_for_restart: ?*const fn (ctx: *anyopaque) RestartHoldEnd = null,
@@ -284,6 +285,8 @@ pub const AgentRuntimeDeps = struct {
     stored_sign_in_resumed: ?*const fn (ctx: *anyopaque) void = null,
     available_model_capabilities: *const fn (ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities = localAvailableModelCapabilities,
     resolve_model_capabilities: *const fn (ctx: *anyopaque, arena: Allocator, model: []const u8) anyerror!model_capabilities.Capabilities = localModelCapabilities,
+    read_capabilities_for_launch_effort: ?*const fn (ctx: *anyopaque, model: []const u8) anyerror!model_capabilities.CatalogRead = null,
+    settle_launch_effort: ?*const fn (ctx: *anyopaque, effort: types.ReasoningEffort) void = null,
     model_catalog_failure: ?*const fn (ctx: *anyopaque) ?model_catalog.FailureCategory = null,
     format_tool_execution_error: *const fn (ctx: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) anyerror![]const u8,
     record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) anyerror!void = null,
@@ -323,13 +326,14 @@ pub const AgentRuntimeDeps = struct {
     }
 
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {
-        request_recovery.RequestRecovery.holdWhileClosing();
+        close_latch.holdWhileClosing("tool_start");
         if (self.start_workspace_capture) |capture| capture(self.ctx, false, .settle);
         if (self.reach_workspace) |reach| if (reachedDirectory(request.authority)) |dir| reach(self.ctx, dir, request.call.name);
         if (self.observer) |observer| observer.emit(.{ .tool_start = .{ .call = request.call } });
         var observed_request = request;
         observed_request.observer = self.observer orelse request.observer;
         const result = self.execute_tool_call(self.ctx, observed_request) catch |err| {
+            close_latch.holdToolEnd();
             if (self.observer) |observer| observer.emit(.{ .tool_end = .{
                 .call = request.call,
                 .status = if (err == error.Cancelled) "cancelled" else "failure",
@@ -337,6 +341,7 @@ pub const AgentRuntimeDeps = struct {
             } });
             return err;
         };
+        close_latch.holdToolEnd();
         if (self.observer) |observer| observer.emit(.{ .tool_end = .{
             .call = request.call,
             .output = result.model_output,

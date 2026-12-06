@@ -189,6 +189,43 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
     return { stderrPath, tapePath };
   }
 
+  test(
+    "a /status value with runs of spaces starts each wrapped line at the value column",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-status-space-runs-"));
+      tempDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, `${"z".repeat(40)}  aaaa  bbbb   cccc  dddd   eeee  ffff`);
+      mkdirSync(home);
+      mkdirSync(workspace);
+      const shell = await TmuxSession.create({ cwd: workspace, env: { HOME: home }, width: 64, height: 60 });
+      session = shell;
+      await shell.waitForComposer(10_000);
+      await shell.sendText("/status");
+      await waitForStatusPanel(shell, 5_000, (shown) => shown.labels.includes("Workspace"));
+
+      const wrong: string[] = [];
+      let wrapped = 0;
+      for (let width = 28; width <= 64; width += 1) {
+        await shell.resizeWindow(width, 60, 300);
+        const grid: string[] = (await shell.capturePane()).split("\n");
+        const first = grid.findIndex((row) => /^ {2}Workspace {2,}\S/.test(row));
+        const next = grid.findIndex((row, index) => index > first && /^ {2}Turns {2,}\S/.test(row));
+        expect({ width, first: first >= 0, next: next > first }).toEqual({ width, first: true, next: true });
+        const valueColumn = grid[first]!.match(/^ {2}Workspace {2,}/)![0].length;
+        for (const row of grid.slice(first + 1, next)) {
+          wrapped += 1;
+          if (row.trim() === "" || row.slice(0, valueColumn).trim() !== "" || row[valueColumn] === " ") {
+            wrong.push(`${width} columns: ${JSON.stringify(row)}`);
+          }
+        }
+      }
+      expect(wrapped).toBeGreaterThan(0);
+      expect(wrong).toEqual([]);
+    },
+    60_000,
+  );
+
   function panelLinesIn(scrollback: string): string[] {
     return scrollback.split("\n").filter((row) =>
       ["Session", "Permissions", "Session grants"].some((label) => new RegExp(`^ {2}${label} {2,}\\S`).test(row)));

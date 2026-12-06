@@ -1,0 +1,731 @@
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+import subprocess
+import sys
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+from scripts import child_process, zig_facts, zig_text
+from scripts.zig_imports import ImportPathError, display, import_path, real_path
+
+UNIT_TEST_LIST = "src/unit_test_files.zig"
+GIT_SECONDS = 60
+
+TMUX_COMMANDS = tuple(
+    sorted(
+        set(
+            (
+                "attach-session attach bind-key break-pane breakp capture-pane capturep choose-tree clear-history "
+                "clearhist copy-mode delete-buffer deleteb detach-client display-message display-panes displayp "
+                "find-window findw has-session join-pane joinp kill-pane killp kill-server kill-session kill-window "
+                "killw last-pane lastp last-window link-window linkw list-buffers lsb list-clients lsc list-commands "
+                "lscm list-keys lsk list-panes lsp list-sessions ls list-windows lsw load-buffer loadb lock-server "
+                "move-pane movep move-window movew new-session new-window neww paste-buffer pasteb pipe-pane pipep "
+                "refresh-client rename-session rename-window renamew resize-pane resizep resize-window resizew "
+                "respawn-pane respawnp respawn-window respawnw rotate-window rotatew run-shell run save-buffer saveb "
+                "select-layout selectl select-pane selectp select-window selectw send-keys set-buffer setb "
+                "set-environment setenv set-hook set-option set-window-option setw show-buffer showb show-environment "
+                "showenv show-messages showmsgs show-options show-window-options showw source-file split-window "
+                "splitw start-server switch-client switchc unbind-key unlink-window unlinkw wait-for"
+            ).split()
+        ),
+        key=lambda name: (-len(name), name),
+    )
+)
+
+
+@dataclass(frozen=True)
+class FrontDoor:
+
+    folder: str
+    door: str
+    message: str
+
+
+@dataclass(frozen=True)
+class OwnImports:
+
+    sources: str | tuple[str, ...]
+    message: str
+    names: frozenset[str] = frozenset({"std"})
+    own: bool = True
+    paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class NoReach:
+
+    folder: str
+    banned: tuple[str, ...]
+    message: str
+    step_banned: tuple[str, ...]
+    step_message: str
+
+
+@dataclass(frozen=True)
+class Scan:
+
+    sources: str | tuple[str, ...]
+    patterns: tuple[str, ...]
+    message: str
+    until_test: bool = True
+    code_only: bool = True
+    globals: bool = False
+    allowed: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CallScan:
+
+    sources: str | tuple[str, ...]
+    matches: Callable[[zig_facts.Call], bool]
+    message: str
+    allowed: tuple[str, ...] = ()
+    allowed_in: tuple[tuple[str, str], ...] = ()
+
+
+REQUEST_METHOD = re.compile(r"\.[A-Z]+")
+NAMES_URI = re.compile(r"(?:\b|_)uri\b|Uri\b")
+NAMES_IO = re.compile(r"(?:\w+\.)*(?:io|\w+_io|getIo\(\))")
+
+
+def opens_socket(call: zig_facts.Call) -> bool:
+    parts = call.callee.split(".")
+    name = parts[-1]
+    args = call.args
+    if name in ("connectTcp", "connectTcpOptions", "connectProxied"):
+        return True
+    if name in ("request", "fetch", "connect") and "Client" in parts[:-1]:
+        return True
+    if name in ("connect", "lookup") and ("HostName" in parts[:-1] or (len(parts) > 1 and len(args) == 3 and NAMES_IO.fullmatch(args[0]))):
+        return True
+    if name == "connect" and len(parts) > 1 and len(args) == 3 and (args[2] in (".plain", ".tls") or "rotocol" in args[2]):
+        return True
+    if name == "connect" and (parts[-2:-1] in (["posix"], ["system"], ["linux"]) or parts[-3:-1] == ["std", "c"]):
+        return True
+    if name in ("getaddrinfo", "getnameinfo"):
+        return True
+    if name == "request" and args:
+        return bool(REQUEST_METHOD.fullmatch(args[0]) or (len(args) > 1 and NAMES_URI.search(args[1])))
+    return name == "fetch" and bool(args) and args[0].startswith(".{")
+
+
+def appends_session_log(call: zig_facts.Call) -> bool:
+    return call.callee.split(".")[-2:] in (["handle", "append"], ["handle", "appendAt"])
+
+
+@dataclass(frozen=True)
+class NameFrontDoor:
+
+    module: str
+    constant: str
+    value: str
+    message: str
+
+
+@dataclass(frozen=True)
+class StartDoor:
+
+    sources: str
+    message: str
+    allowed: tuple[str, ...] = ()
+    exceptions: tuple[tuple[str, str, str], ...] = ()
+
+
+THREAD_START_NEXT = "FXC-3245"
+
+THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
+    ("src/core/agent/runtime/closer.zig", "start"),
+    ("src/core/agent/runtime/parallel_execution.zig", "runParallelCalls"),
+    ("src/core/agent/runtime/request_recovery.zig", "beginSend"),
+    ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
+    ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
+    ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
+    ("src/core/app/app_mods_runtime.zig", "startVerbs"),
+    ("src/core/app/app_process_runtime.zig", "startAgentWorkerThread"),
+    ("src/core/app/app_process_runtime.zig", "startWorkerThread"),
+    ("src/core/app/model_cache_runtime.zig", "startWarmupWithSharedSignIn"),
+    ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap"),
+    ("src/core/flight_recorder/lab.zig", "runEmit"),
+    ("src/core/flight_recorder/lab_script.zig", "executeScriptAction"),
+    ("src/core/indexer/scan.zig", "runMain"),
+    ("src/core/mcp_host/host.zig", "stop"),
+    ("src/core/mcp_host/runtime.zig", "startOwner"),
+    ("src/core/mods/mod_pins.zig", "collectDetached"),
+    ("src/core/notifications/sound.zig", "startDetachedWaiter"),
+    ("src/core/permissions/direct_command.zig", "runDirectReadOnly"),
+    ("src/core/runner/vercel/test_server.zig", "start"),
+    ("src/core/session/session_catalog_cache.zig", "listActionableCatalog"),
+    ("src/core/session/session_title_generation.zig", "spawn"),
+    ("src/core/shared/bounded_process.zig", "runLateOutputAfterCancel"),
+    ("src/core/shared/http_pool.zig", "warmAsync"),
+    ("src/core/shared/net_connect.zig", "start"),
+    ("src/core/shared/testing_close_hold.zig", "heldAfterSave"),
+    ("src/core/shared/testing_fifo.zig", "start"),
+    ("src/core/shared/testing_listener.zig", "start"),
+    ("src/core/shared/testing_signal_storm.zig", "start"),
+    ("src/core/shared/testing_threads.zig", "spawn"),
+    ("src/core/subagent/managed_owner.zig", "startSlot"),
+    ("src/core/terminal/client.zig", "admit"),
+    ("src/core/terminal/client.zig", "workerMain"),
+    ("src/core/terminal/shell_snapshot.zig", "startCaptureLocked"),
+    ("src/core/upgrade/auto_upgrade.zig", "start"),
+    ("src/core/upgrade/upgrade_helpers.zig", "start"),
+    ("src/core/upgrade/upgrade_runtime.zig", "runInner"),
+    ("src/core/workspace/capture_store.zig", "captureBesideFifo"),
+    ("src/core/workspace/capture_store.zig", "captureConcurrently"),
+    ("src/core/workspace/directory_completion_job.zig", "spawn"),
+    ("src/core/workspace/file_index.zig", "startLoad"),
+    ("src/core/workspace/grep_search.zig", "runParallelScan"),
+    ("src/gateway/raw_answer_testing.zig", "abandon"),
+    ("src/gateway/raw_answer_testing.zig", "serve"),
+    ("src/gateway/stuck_lookup_testing.zig", "cancelOnceStuck"),
+    ("src/napi_core_main.zig", "createRuntime"),
+    ("src/tools/web/http_fetch.zig", "start"),
+    ("src/usage/usage.zig", "maybeStartLocked"),
+)
+
+
+def starts_thread(call: zig_facts.Call) -> bool:
+    return call.callee.endswith("Thread.spawn") or call.callee.endswith(".detach")
+
+
+ACTS = (
+    r"std\.(?:Io|fs|posix|os|process|Thread|time|heap|crypto\.random)(?![A-Za-z0-9_])",
+    r"std\.debug\.print",
+    r"Allocator",
+)
+
+RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | NameFrontDoor | StartDoor, ...]] = {
+    "agents": (
+        FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
+        NoReach(
+            "src/core/agents",
+            ("src/ui", "src/core/terminal", "src/main.zig"),
+            "An agent holds no screen or terminal state, so src/core/agents may not import src/ui, the terminal runtime, or main.zig:",
+            ("src/ui", "src/main.zig"),
+            "An agent reaches no screen through the files it imports:",
+        ),
+    ),
+    "child-env": (
+        FrontDoor("src/core/child_env", "child_env.zig", "Only src/core/child_env/child_env.zig may be imported from outside the child_env module:"),
+        OwnImports("src/core/child_env", "The child_env module may import only std and its own files:"),
+    ),
+    "compactor": (
+        FrontDoor("src/core/compactor", "compactor.zig", "Only src/core/compactor/compactor.zig may be imported from outside the compactor:"),
+        OwnImports(
+            "src/core/compactor",
+            "The compactor may import only shared basics; hand anything else in through its API:",
+            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "history_range", "testing_allocator", "json_decode", "sort_utils"))
+            + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig"),
+        ),
+    ),
+    "continuation": (
+        FrontDoor("src/core/continuation", "continuation.zig", "Only src/core/continuation/continuation.zig may be imported from outside the continuation module:"),
+        OwnImports("src/core/continuation", "The continuation module may import only std and its own files:"),
+        Scan("src/core/continuation", ACTS, "The continuation module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
+    ),
+    "hooks": (
+        FrontDoor("src/hooks", "hooks.zig", "Only src/hooks/hooks.zig may be imported from outside the hooks engine:"),
+        OwnImports("src/hooks", "The hooks engine may import only std and its own files:"),
+        Scan(
+            "src/hooks",
+            (
+                r"std\.Io(?!\.Writer)",
+                r"std\.(?:fs|posix|os|process|Thread|time|net)(?![A-Za-z0-9_])",
+                r"std\.crypto\.random(?![A-Za-z0-9_])",
+                r"std\.debug\.print",
+                r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
+            ),
+            "The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals above its tests:",
+            globals=True,
+        ),
+    ),
+    "indexer": (
+        FrontDoor("src/core/indexer", "indexer.zig", "Only src/core/indexer/indexer.zig may be imported from outside the indexer:"),
+        OwnImports(
+            "src/core/indexer",
+            "The indexer may import only std, its own files, io.zig and debug_trace.zig:",
+            names=frozenset({"std", "builtin"}),
+            paths=("src/core/shared/io.zig", "src/core/shared/debug_trace.zig"),
+        ),
+        Scan(
+            "src/core/indexer",
+            (r"std\.process", r"posix_spawn", r"execv[pe]*\(", r"fork\(", r"popen\("),
+            "The indexer must never start a process:",
+            until_test=False,
+            code_only=False,
+        ),
+        Scan(
+            (
+                "src/core/workspace/file_index.zig",
+                "src/core/workspace/tool_files.zig",
+                "src/core/workspace/grep_search.zig",
+                "src/tools/filesystem/glob_files.zig",
+                "src/tools/filesystem/grep_files.zig",
+            ),
+            (r"std\.process\.(?:run|spawn|Child)", r"safe_git"),
+            "@-completion, glob_files and grep_files must list files through the indexer and never start a process:",
+            code_only=False,
+        ),
+    ),
+    "mods-store": (
+        OwnImports(
+            ("src/core/mods/store.zig", "src/core/mods/pins.zig", "src/core/mods/manifest.zig"),
+            "The mod store builds standalone for its TLA+ labs, so store.zig, pins.zig, and manifest.zig may import only std, builtin, and each other:",
+            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
+            own=False,
+            paths=("src/core/mods/store.zig", "src/core/mods/pins.zig", "src/core/mods/manifest.zig"),
+        ),
+    ),
+    "process-door": (
+        StartDoor(
+            "src",
+            "Every child fx starts goes through the process door, src/core/shared/process_group.zig (spawn, runChild, "
+            "run, spawnOutliving): from a close's save no child starts, and a close stops every child the door lists "
+            "(tests/tla/recovery/HeadlessClose.tla CloseStop, NoStepAfterClose). Start the child there, not with "
+            "std.process or a raw spawn, exec, or fork:",
+            allowed=(
+                "src/core/shared/process_group.zig",
+                "src/core/shared/darwin_process_spawn.zig",
+            ),
+            exceptions=(
+                ("src/core/app/app_entry_runtime.zig", "replaceProcessDefault", "an exec of fx itself, which starts no child"),
+                ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap", "runs in the foreground supervisor's own process, not fx's"),
+                ("src/core/terminal/native_session.zig", "runLauncher", "runs in the terminal launcher's own process, not fx's"),
+                ("src/mcp/io/process.zig", "directSpawn", "the MCP engine's default for its own lab; fx hands in the door"),
+                ("src/mcp/io/process.zig", "directOutliving", "the MCP engine's default for its own lab; fx hands in the door"),
+            ),
+        ),
+    ),
+    "recovery": (
+        FrontDoor("src/core/recovery", "recovery.zig", "Only src/core/recovery/recovery.zig may be imported from outside the recovery module:"),
+        OwnImports("src/core/recovery", "The recovery module may import only std and its own files:"),
+        Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
+    ),
+    "request-door": (
+        CallScan(
+            "src",
+            opens_socket,
+            "Every request fx sends opens through net_proxy.open, and web_fetch's own lookups and connects go through "
+            "src/tools/web/http_fetch.zig; both hold once a close saved the turns "
+            "(tests/tla/recovery/HeadlessClose.tla NoStepAfterClose). Open requests and connections there, not with "
+            "std.http.Client or a raw connect(2):",
+            allowed=(
+                "src/core/shared/net_proxy.zig",
+                "src/core/shared/ipv6_loopback.zig",
+                "src/core/shared/net_connect.zig",
+                "src/tools/web/http_fetch.zig",
+                "src/mcp/host.zig",
+            ),
+        ),
+    ),
+    "session-log-writer": (
+        CallScan(
+            "src",
+            appends_session_log,
+            "Only Session.writeHeld appends to a session's log: once a close reached the session, Session.admit refuses every "
+            "end of a turn that did not complete, so the turn stays open for the next launch "
+            "(tests/tla/recovery/HeadlessClose.tla CloseResumes). Write through it:",
+            allowed=("src/core/session_manager",),
+            allowed_in=(("src/core/session/session_adapter.zig", "writeHeld"),),
+        ),
+    ),
+    "thread-start": (
+        CallScan(
+            "src",
+            starts_thread,
+            "Every thread fx starts has one owner that stops it and waits for it (RULES.md R3.9): run new background "
+            "work as a std.Io task (io.concurrent or std.Io.Group) that its owner awaits or cancels, not with "
+            f"std.Thread.spawn or .detach(). The sites in the rule's list predate this check, and {THREAD_START_NEXT} "
+            "moves them:",
+            allowed_in=THREAD_STARTS_BEFORE,
+        ),
+    ),
+    "tmux-door": (
+        Scan(
+            "src",
+            (
+                r'(?:^|\{)\s*"tmux"\s*[,}]',
+                r'"(?:[^"\s]*/)?(?:env|exec|nice|nohup|setsid|stdbuf|sudo|timeout)"\s*,[^;\n]*"tmux"\s*[,}]',
+                r'\b(?:const|var)\s+\w+\s*(?::[^=\n]+)?=\s*"tmux"\s*;',
+                r'^\s*\w+\s*=\s*"tmux"\s*;',
+                r'\]\s*=\s*"tmux"\s*;',
+                r'\b(?:return|orelse|else|catch)\s+"tmux"',
+                r'\b(?:append|insert)\w*\([^;\n]*"tmux"\s*\)',
+                r'\b(?:program|exe|executable|cmd|command|binary|bin)\s*(?::[^=\n]+)?=\s*"tmux"',
+                r'[(,]\s*"tmux"\s*,\s*&',
+                r'/tmux"',
+                r'(?:"|\\\\)[^"\n]*\btmux\s+(?:-[A-Za-z0-9]\b|(?:' + "|".join(TMUX_COMMANDS) + r')(?=[^\w-]|$)|\\?"?\$)',
+            ),
+            "Every tmux command goes through src/ui/tmux_command.zig, which in a test build reaches only a server of "
+            "the test's own, by a socket in the test's tmp folder, and never the default server or the one TMUX names, "
+            "so a test never touches the developer's tmux. Run tmux there:",
+            until_test=False,
+            code_only=False,
+            allowed=("src/ui/tmux_command.zig",),
+        ),
+    ),
+    "toolbox": (
+        NameFrontDoor(
+            "src/core/tooling/toolbox.zig",
+            "tool_name",
+            "toolbox",
+            "Only src/core/tooling/toolbox.zig compares a name with the toolbox tool's; ask toolbox.isCall or toolbox.isAdvertised, which a build without toolbox answers too:",
+        ),
+    ),
+    "team-readiness": (
+        FrontDoor("src/core/team_readiness", "team_readiness.zig", "Only src/core/team_readiness/team_readiness.zig may be imported from outside the team readiness module:"),
+        OwnImports("src/core/team_readiness", "The team readiness module may import only std and its own files:"),
+        Scan("src/core/team_readiness", ACTS, "The team readiness module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
+    ),
+}
+
+
+class CheckError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Import:
+    """One @import: the file that holds it, its line, its decoded target, the
+    path of the file it names (None for a module), and that file's real path
+    when it is inside the repository."""
+
+    file: str
+    line: int
+    target: str
+    path: str | None
+    real: str | None
+
+    def shown(self) -> str:
+        return f'{display(self.file)}:{self.line}:@import("{display(self.target)}")'
+
+    def paths(self) -> tuple[str, ...]:
+        if self.path is None:
+            return ()
+        return (self.path,) if self.real in (None, self.path) else (self.path, self.real)
+
+
+def inside(path: str, place: str) -> bool:
+    return path == place or path.startswith(place + "/")
+
+
+class Tree:
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.resolved = root.resolve()
+        self.facts: dict[str, zig_facts.Facts] = {}
+        self.parsed: dict[str, list[Import]] = {}
+        self.reals: dict[str, str | None] = {}
+        self.listed: dict[tuple[str, ...], list[str]] = {}
+
+    def files(self, *pathspecs: str) -> list[str]:
+        if pathspecs in self.listed:
+            return self.listed[pathspecs]
+        try:
+            result = child_process.run(
+                ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs],
+                timeout_s=GIT_SECONDS,
+                cwd=self.root,
+            )
+        except subprocess.TimeoutExpired:
+            raise CheckError(f"git ls-files did not finish in {GIT_SECONDS} s") from None
+        if result.returncode != 0:
+            reason = result.stderr.decode("utf-8", "surrogateescape").strip()
+            raise CheckError(f"git ls-files failed with status {result.returncode}: {reason}")
+        names = (os.fsdecode(name) for name in result.stdout.split(b"\0") if name)
+        self.listed[pathspecs] = sorted({name for name in names if name.endswith(".zig") and self.is_file(name)})
+        return self.listed[pathspecs]
+
+    def mode(self, path: str) -> int | None:
+        try:
+            return os.stat(self.root / path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as error:
+            raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
+
+    def is_file(self, path: str) -> bool:
+        mode = self.mode(path)
+        return mode is not None and stat.S_ISREG(mode)
+
+    def need(self, path: str, folder: bool = False) -> None:
+        there = (self.root / path).is_dir() if folder else self.is_file(path)
+        if not there:
+            raise CheckError(f"{path} is named in a boundary rule but is not in the tree")
+
+    def real(self, path: str) -> str | None:
+        if path not in self.reals:
+            self.reals[path] = real_path(self.resolved, path)
+        return self.reals[path]
+
+    def sources(self, sources: str | tuple[str, ...]) -> list[str]:
+        if isinstance(sources, str):
+            files = self.files(sources)
+            self.need(sources, folder=True)
+            return files
+        for name in sources:
+            self.need(name)
+        return list(sources)
+
+    def text(self, path: str) -> str:
+        try:
+            return zig_text.read(self.root / path)
+        except OSError as error:
+            raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
+
+    def load(self, paths: Iterable[str], code: bool = False, calls: bool = False) -> None:
+
+        def lacks(path: str) -> bool:
+            facts = self.facts.get(path)
+            if facts is None:
+                return True
+            if facts.error is not None:
+                return False
+            return (code and facts.code is None) or (calls and facts.calls is None)
+
+        missing = [path for path in dict.fromkeys(paths) if lacks(path)]
+        if not missing:
+            return
+        had_code = any(path in self.facts and self.facts[path].code is not None for path in missing)
+        had_calls = any(path in self.facts and self.facts[path].calls is not None for path in missing)
+        try:
+            self.facts.update(zig_facts.read(self.root, missing, code or had_code, calls or had_calls))
+        except zig_facts.FactsError as error:
+            raise CheckError(str(error)) from None
+
+    def facts_of(self, path: str, code: bool = False, calls: bool = False) -> zig_facts.Facts:
+        self.load([path], code, calls)
+        facts = self.facts[path]
+        if facts.error is not None:
+            raise CheckError(f"{path}: {facts.error}")
+        return facts
+
+    def imports(self, path: str) -> list[Import]:
+        """Each @import of the file `path`, read once."""
+        if path in self.parsed:
+            return self.parsed[path]
+        found = []
+        for line, target in self.facts_of(path).imports:
+            try:
+                named = import_path(path, target)
+                real = None if named is None else self.real(named)
+            except ImportPathError as error:
+                raise CheckError(f"{path}:{line}: {error}") from None
+            found.append(Import(path, line, target, named, real))
+        self.parsed[path] = found
+        return found
+
+
+def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
+    door = f"{rule.folder}/{rule.door}"
+    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}")
+    tree.need(rule.folder, folder=True)
+    tree.need(door)
+    tree.load(sources)
+    found = []
+    for source in sources:
+        for imported in tree.imports(source):
+            crossing = next((p for p in imported.paths() if inside(p, rule.folder) and p != door), None)
+            if crossing is not None:
+                link = f", a link to {display(crossing)}" if crossing != imported.path else ""
+                found.append(imported.shown() + link)
+    return found
+
+
+def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
+    found = []
+    sources = tree.sources(rule.sources)
+    tree.load(sources)
+    for source in sources:
+        home = source.rsplit("/", 1)[0] if isinstance(rule.sources, tuple) else rule.sources
+
+        def allowed(path: str) -> bool:
+            return (rule.own and inside(path, home)) or path in rule.paths
+
+        for imported in tree.imports(source):
+            if imported.path is None:
+                ok = imported.target in rule.names
+            else:
+                ok = imported.real is not None and all(allowed(p) for p in imported.paths())
+            if not ok:
+                found.append(imported.shown())
+    return found
+
+
+def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
+    sources = tree.sources(rule.folder)
+    own = set(sources)
+    tree.load(sources)
+    direct, steps = [], []
+    for source in sources:
+        for imported in tree.imports(source):
+            paths = imported.paths()
+            if any(inside(p, place) for p in paths for place in rule.banned):
+                direct.append(imported.shown())
+                continue
+            if imported.real is None or imported.path in own:
+                continue
+            mode = tree.mode(imported.path)
+            if mode is None:
+                continue
+            if not stat.S_ISREG(mode):
+                raise CheckError(f"{display(imported.file)}:{imported.line} imports {display(imported.path)}, which is not a regular file")
+            steps.append(imported)
+    tree.load(imported.path for imported in steps)
+    one_step = []
+    for imported in steps:
+        for step in tree.imports(imported.path):
+            if any(inside(p, place) for p in step.paths() for place in rule.step_banned):
+                one_step.append(f"{imported.shown()} leads to {step.shown()}")
+    return direct, one_step
+
+
+def scan(tree: Tree, rule: Scan) -> list[str]:
+    patterns = [re.compile(pattern) for pattern in rule.patterns]
+    found = []
+    sources = tree.sources(rule.sources)
+    for place in rule.allowed:
+        tree.need(place, folder=not place.endswith(".zig"))
+    sources = [source for source in sources if not any(inside(source, place) for place in rule.allowed)]
+    tree.load(sources, code=rule.code_only)
+    for source in sources:
+        facts = tree.facts_of(source, code=rule.code_only)
+        text = tree.text(source)
+        lines = text.split("\n")
+        searched = (facts.code if rule.code_only and facts.code is not None else text).encode("utf-8", "surrogateescape")
+        end = facts.tests_start if rule.until_test and facts.tests_start is not None else len(searched)
+        above = searched[:end].decode("utf-8", "surrogateescape").split("\n")
+        hits = {number for number, line in enumerate(above, start=1) if any(pattern.search(line) for pattern in patterns)}
+        if rule.globals:
+            hits |= {line for line, start in facts.globals if start < end}
+        found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
+    return found
+
+
+def call_scan(tree: Tree, rule: CallScan) -> list[str]:
+    found = []
+    for place in rule.allowed:
+        tree.need(place, folder=not place.endswith(".zig"))
+    for path, _ in rule.allowed_in:
+        tree.need(path)
+    sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
+    tree.load(sources, calls=True)
+    for source in sources:
+        facts = tree.facts_of(source, calls=True)
+        end = facts.tests[0][0] - 1 if facts.tests else None
+        hits = sorted(
+            {
+                call.line
+                for call in facts.calls or ()
+                if (end is None or call.line <= end) and (source, call.function) not in rule.allowed_in and rule.matches(call)
+            }
+        )
+        if hits:
+            lines = tree.text(source).split("\n")
+            found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in hits]
+    return found
+
+
+def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFrontDoor) -> bool:
+    if value[0] == "str":
+        return value[1] == rule.value
+    if value[0] != "import" or value[2:] != (rule.constant,):
+        return False
+    try:
+        named = import_path(source, value[1])
+    except ImportPathError:
+        return False
+    return named is not None and rule.module in (named, tree.real(named))
+
+
+def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
+    sources = tree.files(".", f":(exclude){rule.module}")
+    tree.need(rule.module)
+    tree.load(sources)
+    found = []
+    for source in sources:
+        tree.imports(source)
+        calls = [call for call in tree.facts_of(source).eql if not call.in_test and any(names_constant(tree, source, value, rule) for value in call.values)]
+        if not calls:
+            continue
+        lines = tree.text(source).split("\n")
+        found += [f"{display(source)}:{call.line}: {display(lines[call.line - 1].strip())}" for call in calls]
+    return found
+
+
+def start_door(tree: Tree, rule: StartDoor) -> list[str]:
+    for place in rule.allowed:
+        tree.need(place)
+    excepted: dict[str, set[str]] = {}
+    for path, function, _reason in rule.exceptions:
+        tree.need(path)
+        excepted.setdefault(path, set()).add(function)
+    sources = [source for source in tree.sources(rule.sources) if source not in rule.allowed]
+    tree.load(sources)
+    found = []
+    for source in sources:
+        lines = tree.text(source).split("\n")
+        for call in tree.facts_of(source).starts:
+            if call.in_test or call.testing:
+                continue
+            if call.function is not None and (call.function.endswith("ForTest") or call.function in excepted.get(source, ())):
+                continue
+            found.append(f"{display(source)}:{call.line}: {display(lines[call.line - 1].strip())}")
+    return found
+
+
+def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
+    broken = []
+    for rule in RULES[name]:
+        if isinstance(rule, FrontDoor):
+            broken.append((rule.message, front_door(tree, rule)))
+        elif isinstance(rule, OwnImports):
+            broken.append((rule.message, own_imports(tree, rule)))
+        elif isinstance(rule, NoReach):
+            direct, one_step = no_reach(tree, rule)
+            broken += [(rule.message, direct), (rule.step_message, one_step)]
+        elif isinstance(rule, NameFrontDoor):
+            broken.append((rule.message, name_front_door(tree, rule)))
+        elif isinstance(rule, CallScan):
+            broken.append((rule.message, call_scan(tree, rule)))
+        elif isinstance(rule, StartDoor):
+            broken.append((rule.message, start_door(tree, rule)))
+        else:
+            broken.append((rule.message, scan(tree, rule)))
+    return [(message, found) for message, found in broken if found]
+
+
+def say(line: str) -> None:
+    sys.stderr.buffer.write(line.encode("utf-8", "surrogateescape") + b"\n")
+    sys.stderr.buffer.flush()
+
+
+def main(argv: list[str] | None = None) -> int:
+    names = sys.argv[1:] if argv is None else argv
+    if not names or any(name not in RULES for name in names):
+        say(f"usage: python3 -B -m scripts.check_boundaries NAME..., where NAME is one of {', '.join(RULES)}")
+        return 2
+    tree = Tree(Path("."))
+    try:
+        broken = [result for name in names for result in check(tree, name)]
+    except CheckError as error:
+        say(f"boundary check: {display(str(error))}")
+        return 2
+    for message, found in broken:
+        say(message)
+        for line in found:
+            say(line)
+    return 1 if broken else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

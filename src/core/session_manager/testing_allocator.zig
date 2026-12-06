@@ -18,13 +18,13 @@ fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usi
     std.testing.allocator.rawFree(memory, alignment, ret_addr);
 }
 
-pub const FailOnce = struct {
+const FailOnce = struct {
     backing: std.mem.Allocator,
     fail_index: usize,
     next_index: usize = 0,
     failed: bool = false,
 
-    pub fn allocator(self: *FailOnce) std.mem.Allocator {
+    fn allocator(self: *FailOnce) std.mem.Allocator {
         return .{
             .ptr = self,
             .vtable = &.{

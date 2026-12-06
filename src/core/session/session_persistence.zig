@@ -138,6 +138,7 @@ pub const SessionPicker = struct {
         self.selection_failure = null;
         const count = self.navigationItemCount();
         if (count == 0) return true;
+        self.syncWindowStart(visible_items);
         const current: i32 = @intCast(self.selected % count);
         var next = current + delta;
         if (next < 0) next = 0;
@@ -1653,13 +1654,14 @@ pub const Persistence = struct {
     pending_resume_yielded: bool = false,
     interrupted_turn_hint_pending: bool = false,
     shutdown_failure: ?anyerror = null,
+    open_failure: ?anyerror = null,
     v2_store: ?*session_adapter.Store = null,
     v2: ?*session_adapter.Session = null,
     tool_identities: tool_call_identities.SessionRecord = .{},
 
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 45) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 46) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -1706,6 +1708,7 @@ pub const Persistence = struct {
         storage.pending_resume_yielded = false;
         storage.interrupted_turn_hint_pending = false;
         storage.shutdown_failure = null;
+        storage.open_failure = null;
         storage.v2_store = null;
         storage.v2 = null;
         storage.tool_identities = .{};

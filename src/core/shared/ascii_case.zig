@@ -13,11 +13,40 @@ pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+pub fn hasWordIgnoreCase(text: []const u8, word: []const u8) bool {
+    std.debug.assert(word.len > 0);
+    if (word.len > text.len) return false;
+    const first = std.ascii.toLower(word[0]);
+    const rest = word[1..];
+    for (0..text.len - word.len + 1) |at| {
+        if (std.ascii.toLower(text[at]) != first) continue;
+        if (!std.ascii.eqlIgnoreCase(text[at + 1 ..][0..rest.len], rest)) continue;
+        const end = at + word.len;
+        const starts_word = at == 0 or !std.ascii.isAlphanumeric(text[at - 1]);
+        const ends_word = end == text.len or !std.ascii.isAlphanumeric(text[end]);
+        if (starts_word and ends_word) return true;
+    }
+    return false;
+}
+
+test "hasWordIgnoreCase finds a word anywhere, in any case, and only as a word" {
+    for ([_][]const u8{ "mini", "openai/GPT-5.4-MINI", "acme/minimal-test-mini", "openai/o4-mini" }) |text| {
+        try std.testing.expect(hasWordIgnoreCase(text, "mini"));
+    }
+    for ([_][]const u8{ "", "minimax/minimax-m3", "acme/test-5mini", "google/gemma-4-31b-it" }) |text| {
+        try std.testing.expect(!hasWordIgnoreCase(text, "mini"));
+    }
+}
+
 pub fn hasMajorVersionAtLeast(text: []const u8, family: []const u8, min_major: u32) bool {
     std.debug.assert(family.len > 0);
-    var start: usize = 0;
-    while (std.ascii.findIgnoreCasePos(text, start, family)) |found| {
-        start = found + family.len;
+    if (family.len > text.len) return false;
+    const first = std.ascii.toLower(family[0]);
+    const rest = family[1..];
+    for (0..text.len - family.len + 1) |at| {
+        if (std.ascii.toLower(text[at]) != first) continue;
+        if (!std.ascii.eqlIgnoreCase(text[at + 1 ..][0..rest.len], rest)) continue;
+        const start = at + family.len;
         var end = start;
         while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
         const major = std.fmt.parseUnsigned(u32, text[start..end], 10) catch continue;
@@ -35,6 +64,16 @@ test "hasMajorVersionAtLeast reads the major version after the family" {
     }
     try std.testing.expect(hasMajorVersionAtLeast("xai/grok-4.20-reasoning", "grok-", 4));
     try std.testing.expect(!hasMajorVersionAtLeast("xai/grok-code-fast-1", "grok-", 4));
+}
+
+test "hasMajorVersionAtLeast handles short text and reads past a match that does not qualify" {
+    for ([_][]const u8{ "", "gpt", "gpt-" }) |text| {
+        try std.testing.expect(!hasMajorVersionAtLeast(text, "gpt-", 5));
+    }
+    try std.testing.expect(!hasMajorVersionAtLeast("openai/gpt-4294967296", "gpt-", 5));
+    for ([_][]const u8{ "openai/gpt-oss-gpt-5", "openai/gpt-4-gpt-5", "openai/gpt-4294967296-gpt-5" }) |text| {
+        try std.testing.expect(hasMajorVersionAtLeast(text, "gpt-", 5));
+    }
 }
 
 test "containsIgnoreCase finds a needle anywhere, ignoring ASCII case" {

@@ -1,6 +1,8 @@
 const std = @import("std");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const list_window = @import("../shared/list_window.zig");
 const model_capabilities = @import("model_capabilities.zig");
+const packed_words = @import("../shared/packed_words.zig");
 const types = @import("../shared/types.zig");
 
 pub const Category = enum {
@@ -121,7 +123,7 @@ pub const StatuslineChoice = struct {
     }
 };
 
-const statusline_choices = [_]StatuslineChoice{
+const statusline_choices_src = [_]StatuslineChoice{
     .{
         .label = "Context",
         .description = "Show context-window usage",
@@ -139,6 +141,71 @@ const statusline_choices = [_]StatuslineChoice{
     },
 };
 
+const PackedSpan = struct { off: u16, len: u16 };
+
+const PackedSpec = struct {
+    id: SettingId,
+    category: Category,
+    label: PackedSpan,
+    description: PackedSpan,
+};
+
+const PackedStatuslineChoice = struct {
+    label: PackedSpan,
+    description: PackedSpan,
+    setting: SettingId,
+};
+
+const packed_catalog = blk: {
+    @setEvalBranchQuota(200_000);
+    var total: usize = 0;
+    for (specs_src) |s| total += s.label.len + s.description.len;
+    for (statusline_choices_src) |c| total += c.label.len + c.description.len;
+    var buf: [total]u8 = undefined;
+    var used: usize = 0;
+    const intern = struct {
+        fn add(b: []u8, u: *usize, text: []const u8) PackedSpan {
+            if (std.mem.find(u8, b[0..u.*], text)) |pos| {
+                return .{ .off = @intCast(pos), .len = @intCast(text.len) };
+            }
+            const off = u.*;
+            @memcpy(b[off..][0..text.len], text);
+            u.* = off + text.len;
+            return .{ .off = @intCast(off), .len = @intCast(text.len) };
+        }
+    }.add;
+
+    var packed_specs: [specs_src.len]PackedSpec = undefined;
+    for (specs_src, 0..) |s, i| {
+        packed_specs[i] = .{
+            .id = s.id,
+            .category = s.category,
+            .label = intern(&buf, &used, s.label),
+            .description = intern(&buf, &used, s.description),
+        };
+    }
+    var packed_choices: [statusline_choices_src.len]PackedStatuslineChoice = undefined;
+    for (statusline_choices_src, 0..) |c, i| {
+        packed_choices[i] = .{
+            .label = intern(&buf, &used, c.label),
+            .description = intern(&buf, &used, c.description),
+            .setting = c.setting,
+        };
+    }
+    const final_blob = buf[0..used].*;
+    const final_specs = packed_specs;
+    const final_choices = packed_choices;
+    break :blk struct {
+        const blob = final_blob;
+        const specs = final_specs;
+        const choices = final_choices;
+    };
+};
+
+fn catalogText(span: PackedSpan) []const u8 {
+    return packed_catalog.blob[span.off..][0..span.len];
+}
+
 pub const StatuslineMenu = struct {
     active: bool = false,
     selected_index: usize = 0,
@@ -152,14 +219,14 @@ pub const StatuslineMenu = struct {
     }
 
     pub fn move(self: *StatuslineMenu, delta: i32) bool {
-        const next = moveCompactSelection(self.active, self.selected_index, delta, statusline_choices.len) orelse return false;
+        const next = moveCompactSelection(self.active, self.selected_index, delta, packed_catalog.choices.len) orelse return false;
         self.selected_index = next;
         return true;
     }
 
     pub fn selectedChoice(self: *const StatuslineMenu) ?StatuslineChoice {
         if (!self.active) return null;
-        return statusline_choices[self.selected_index % statusline_choices.len];
+        return statuslineChoiceAt(self.selected_index % packed_catalog.choices.len);
     }
 
     pub fn selectedChange(self: *const StatuslineMenu, snapshot: Snapshot) ?Change {
@@ -174,12 +241,17 @@ pub const StatuslineMenu = struct {
 };
 
 pub fn statuslineChoiceCount() usize {
-    return statusline_choices.len;
+    return packed_catalog.choices.len;
 }
 
 pub fn statuslineChoiceAt(index: usize) ?StatuslineChoice {
-    if (index >= statusline_choices.len) return null;
-    return statusline_choices[index];
+    if (index >= packed_catalog.choices.len) return null;
+    const c = packed_catalog.choices[index];
+    return .{
+        .label = catalogText(c.label),
+        .description = catalogText(c.description),
+        .setting = c.setting,
+    };
 }
 
 fn moveCompactSelection(active: bool, selected_index: usize, delta: i32, count: usize) ?usize {
@@ -226,18 +298,7 @@ pub const Menu = struct {
     pub fn move(self: *Menu, snapshot: *const Snapshot, query: []const u8, delta: i32, visible_items: u16) bool {
         const item_count = filteredCount(snapshot.*, self.category, query);
         if (!self.active or item_count == 0) return false;
-
-        const current: i32 = @intCast(self.selected_index % item_count);
-        var next = current + delta;
-        if (next < 0) next = @as(i32, @intCast(item_count)) - 1;
-        if (next >= @as(i32, @intCast(item_count))) next = 0;
-        self.selected_index = @intCast(next);
-        self.window_start = updateWindowStart(
-            self.window_start,
-            item_count,
-            self.selected_index,
-            @max(visible_items, 1),
-        );
+        list_window.advanceSelectionWithin(&self.selected_index, &self.window_start, item_count, delta, @max(visible_items, 1));
         return true;
     }
 
@@ -259,7 +320,7 @@ pub const Menu = struct {
     }
 };
 
-const specs = [_]Spec{
+const specs_src = [_]Spec{
     .{ .id = .statusline_context, .category = .interface, .label = "Status line context", .description = "Show context usage in the status line" },
     .{ .id = .statusline_session, .category = .interface, .label = "Status line session", .description = "Show the session title in the status line" },
     .{ .id = .statusline_workspace, .category = .interface, .label = "Status line workspace", .description = "Show the workspace path and Git branch in the status line" },
@@ -277,21 +338,21 @@ const specs = [_]Spec{
     .{ .id = .rex_session_rename, .category = .advanced, .label = "Rex session names", .description = "In a Rex tab, name the Rex session after the chat title when Rex lets agents rename sessions" },
 };
 
-const on_off_options = [_][]const u8{ "off", "on" };
-const permission_options = [_][]const u8{ "ask", "auto", "full access" };
-const sound_level_options = [_][]const u8{ "off", "on", "max" };
+const on_off_options = packed_words.pack(.{ "off", "on" });
+const permission_options = packed_words.pack(.{ "ask", "auto", "full access" });
+const sound_level_options = packed_words.pack(.{ "off", "on", "max" });
 
 pub fn filteredCount(snapshot: Snapshot, category: Category, query: []const u8) usize {
     return settingsFilter(snapshot, category, query).count();
 }
 
 pub fn itemAt(snapshot: Snapshot, category: Category, query: []const u8, display_index: usize) ?Item {
-    const spec = specs[settingsFilter(snapshot, category, query).at(display_index) orelse return null];
+    const spec = packed_catalog.specs[settingsFilter(snapshot, category, query).at(display_index) orelse return null];
     return .{
         .id = spec.id,
         .category = spec.category,
-        .label = spec.label,
-        .description = spec.description,
+        .label = catalogText(spec.label),
+        .description = catalogText(spec.description),
         .value = snapshot.value(spec.id),
     };
 }
@@ -302,9 +363,9 @@ pub fn optionCount(snapshot: *const Snapshot, id: SettingId) usize {
             snapshot.reasoning_efforts.len + 1
         else
             0,
-        .fast_mode => if (snapshot.supports_fast_mode or snapshot.fast_mode) on_off_options.len else 0,
-        .ultrafast_mode => if (snapshot.supports_ultrafast_mode or snapshot.ultrafast_mode) on_off_options.len else 0,
-        else => staticOptionsFor(id).len,
+        .fast_mode => if (snapshot.supports_fast_mode or snapshot.fast_mode) (packed_words.Iter{ .bytes = &on_off_options }).count() else 0,
+        .ultrafast_mode => if (snapshot.supports_ultrafast_mode or snapshot.ultrafast_mode) (packed_words.Iter{ .bytes = &on_off_options }).count() else 0,
+        else => (packed_words.Iter{ .bytes = staticOptionsFor(id) }).count(),
     };
 }
 
@@ -315,9 +376,7 @@ pub fn optionAt(snapshot: *const Snapshot, id: SettingId, index: usize) ?[]const
         return snapshot.reasoning_efforts.values[index - 1].displayLabel();
     }
     if (index >= optionCount(snapshot, id)) return null;
-    const options = staticOptionsFor(id);
-    if (index >= options.len) return null;
-    return options[index];
+    return (packed_words.Iter{ .bytes = staticOptionsFor(id) }).at(index);
 }
 
 fn cycleChange(snapshot: *const Snapshot, id: SettingId, delta: i32) ?Change {
@@ -348,9 +407,9 @@ pub fn changeAt(snapshot: *const Snapshot, id: SettingId, option_index: usize) ?
     };
 }
 
-fn staticOptionsFor(id: SettingId) []const []const u8 {
+fn staticOptionsFor(id: SettingId) []const u8 {
     return switch (id) {
-        .model, .effort => &.{},
+        .model, .effort => "",
         .fast_mode,
         .ultrafast_mode,
         .statusline_context,
@@ -374,19 +433,19 @@ const SettingMatches = struct {
     query: []const u8,
 
     pub fn matchAt(self: SettingMatches, position: usize) ?fuzzy_match.Match {
-        const spec = specs[position];
+        const spec = packed_catalog.specs[position];
         if (self.category != .all and spec.category != self.category) return null;
         return fuzzy_match.match(self.query, &.{
-            .{ .text = spec.label },
+            .{ .text = catalogText(spec.label) },
             .{ .text = @tagName(spec.id) },
-            .{ .text = spec.description, .kind = .text },
+            .{ .text = catalogText(spec.description), .kind = .text },
             .{ .text = self.snapshot.value(spec.id), .kind = .text },
         });
     }
 };
 
 fn settingsFilter(snapshot: Snapshot, category: Category, query: []const u8) fuzzy_match.Filter(SettingMatches) {
-    return .init(.{ .snapshot = snapshot, .category = category, .query = query }, specs.len);
+    return .init(.{ .snapshot = snapshot, .category = category, .query = query }, packed_catalog.specs.len);
 }
 
 fn onOff(value: bool) []const u8 {
@@ -397,14 +456,6 @@ pub fn notificationLevel(turn_end: bool, attention_required: bool, max: bool) []
     if (!turn_end and !attention_required) return "off";
     if (turn_end and attention_required) return if (max) "max" else "on";
     return "custom";
-}
-
-fn updateWindowStart(start: usize, count: usize, selected: usize, visible: u16) usize {
-    const width: usize = @max(visible, 1);
-    if (count <= width) return 0;
-    if (selected < start) return selected;
-    if (selected >= start + width) return selected - width + 1;
-    return @min(start, count - width);
 }
 
 test "settings catalog projects grouped searchable preferences" {
@@ -514,6 +565,26 @@ test "settings catalog exposes slash menu categories as an interface toggle" {
     try std.testing.expectEqualStrings("off", hide.value);
 }
 
+test "a settings menu move starts from the rows a short terminal draws" {
+    const snapshot: Snapshot = .{
+        .model = "zai/glm-5.2",
+        .effort = "default",
+        .fast_mode = true,
+        .permission_mode = "ask",
+        .statusline_context = true,
+        .prompt_history = true,
+        .sound_level = "on",
+    };
+    var menu: Menu = .{};
+    menu.open();
+    try std.testing.expect(filteredCount(snapshot, menu.category, "") >= 6);
+
+    menu.selected_index = 4;
+    try std.testing.expect(menu.move(&snapshot, "", -1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
+}
+
 test "settings menu navigates rows and changes selected values inline" {
     const snapshot: Snapshot = .{
         .model = "zai/glm-5.2",
@@ -583,4 +654,21 @@ test "status line menu describes toggle changes without performing effects" {
 
     menu.close();
     try std.testing.expect(menu.selectedChange(enabled) == null);
+}
+
+test "packed settings catalog matches source entries" {
+    try std.testing.expectEqual(specs_src.len, packed_catalog.specs.len);
+    for (specs_src, packed_catalog.specs) |expected, actual| {
+        try std.testing.expectEqual(expected.id, actual.id);
+        try std.testing.expectEqual(expected.category, actual.category);
+        try std.testing.expectEqualStrings(expected.label, catalogText(actual.label));
+        try std.testing.expectEqualStrings(expected.description, catalogText(actual.description));
+    }
+    try std.testing.expectEqual(statusline_choices_src.len, packed_catalog.choices.len);
+    for (statusline_choices_src, 0..) |expected, i| {
+        const actual = statuslineChoiceAt(i).?;
+        try std.testing.expectEqual(expected.setting, actual.setting);
+        try std.testing.expectEqualStrings(expected.label, actual.label);
+        try std.testing.expectEqualStrings(expected.description, actual.description);
+    }
 }

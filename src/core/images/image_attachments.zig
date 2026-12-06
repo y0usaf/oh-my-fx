@@ -12,6 +12,8 @@ const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const image_data = @import("image_data.zig");
 const image_route = @import("image_route.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const png_downscale = @import("png_downscale.zig");
@@ -414,7 +416,7 @@ pub fn openVisionRegularFile(canonical_path: []const u8) !VisionRegularFile {
     if (!std.Io.Dir.path.isAbsolute(canonical_path)) return error.InvalidPath;
 
     const cwd = std.Io.Dir.cwd();
-    const initial = cwd.statFile(io_mod.getIo(), canonical_path, .{
+    const initial = io_mod.statFile(cwd, canonical_path, .{
         .follow_symlinks = false,
     }) catch |err| switch (err) {
         error.NotDir, error.SymLinkLoop => return error.NotRegularFile,
@@ -2192,13 +2194,15 @@ const bounded_child_poll_ns: u64 = 10 * std.time.ns_per_ms;
 
 fn runBoundedChild(argv: []const []const u8, budget: CaptureBudget) !bool {
     const zio = io_mod.getIo();
-    var child = try std.process.spawn(zio, .{
+    const spawned = try process_group.spawn(zio, .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
-    });
+    }, .{});
+    var child = spawned.child;
     defer child_wait.killAndReap(&child, "clipboard image read");
+    defer process_group.release(spawned.slot);
     const pid = child.id orelse return error.ProcessNotFound;
     while (true) {
         var status: c_int = 0;
@@ -5247,4 +5251,43 @@ test "clipboard image bytes reject oversized and unknown data" {
     defer alloc.free(oversized);
     try std.testing.expectError(error.ImageTooLarge, clipboardImageAttachmentFromBytes(alloc, oversized));
     try std.testing.expectError(error.UnsupportedImageType, clipboardImageAttachmentFromBytes(alloc, "not an image"));
+}
+
+test "openVisionRegularFile returns NotRegularFile when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/img.png", .data = "png" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "img.png" });
+    defer alloc.free(missing);
+    try std.testing.expectError(error.FileNotFound, openVisionRegularFile(missing));
+
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "img.png" });
+    defer alloc.free(present);
+    var opened = try openVisionRegularFile(present);
+    opened.close();
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "img.png" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotRegularFile, openVisionRegularFile(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "img.png" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotRegularFile, openVisionRegularFile(ancestor_blocked));
+}
+
+test "the clipboard image export holds at the process door once a close saved" {
+    const Export = struct {
+        fn run() void {
+            _ = runBoundedChild(&.{ "/bin/sh", "-c", "exit 0" }, .{}) catch return;
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Export.run, .{}));
 }

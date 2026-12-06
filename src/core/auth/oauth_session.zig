@@ -118,9 +118,25 @@ pub fn storesInKeychain() bool {
     return storageBackend() == .macos_keychain;
 }
 
+var test_keychain: ?KeychainBackend = null;
+
 fn storageBackend() StorageBackend {
-    if (comptime builtin.is_test) return .profile_file;
+    if (comptime builtin.is_test) return if (test_keychain != null) .macos_keychain else .profile_file;
     return selectStorageBackend(builtin.target.os.tag, native_keychain.isDisabled());
+}
+
+fn keychainBackend() KeychainBackend {
+    if (comptime builtin.is_test) {
+        if (test_keychain) |fake| return fake;
+    }
+    return native_keychain_backend;
+}
+
+fn keychainPresence() native_keychain.Error!host_contract.SecretStorePresence {
+    if (comptime builtin.is_test) {
+        if (test_keychain) |fake| return fake.presence();
+    }
+    return native_keychain.oauthSessionPresence();
 }
 
 pub fn presence() host_contract.SecretStorePresence {
@@ -131,7 +147,7 @@ pub fn presence() host_contract.SecretStorePresence {
     if (storageBackend() == .profile_file or file_presence == .present) {
         return file_presence;
     }
-    const keychain_presence = native_keychain.oauthSessionPresence() catch
+    const keychain_presence = keychainPresence() catch
         return .unavailable;
     if (keychain_presence == .present) return .present;
     if (file_presence == .missing and keychain_presence == .missing) {
@@ -143,7 +159,7 @@ pub fn presence() host_contract.SecretStorePresence {
 pub fn requireSignInStorage() error{CredentialStorageUnavailable}!void {
     if (comptime host_target.is_wasm) return;
     const file_exists = try session_presence.requireWritableProfileFile(auth_file_name, mutation_lock_file_name);
-    try requireSignInDestination(storageBackend(), file_exists, native_keychain_backend);
+    try requireSignInDestination(storageBackend(), file_exists, keychainBackend());
 }
 
 fn requireSignInDestination(backend: StorageBackend, file_exists: bool, keychain: KeychainBackend) error{CredentialStorageUnavailable}!void {
@@ -315,7 +331,7 @@ const KeychainObservation = union(enum) {
 
 fn observeAuthFile(alloc: Allocator, fx_dir: *std.Io.Dir) !FileObservation {
     var current = (session_presence.openCurrent(fx_dir.*, auth_file_name) catch |err| {
-        debug_trace.logf("auth", "session load failed source=file step=open err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "session load failed source=file step=open err={t}", .{err});
         return .unusable;
     }) orelse return .absent;
     defer current.file.close(io_mod.getIo());
@@ -331,7 +347,7 @@ fn observeAuthFile(alloc: Allocator, fx_dir: *std.Io.Dir) !FileObservation {
     const bytes = io_mod.readFileToEnd(wiping.allocator(), &file, max_auth_file_bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            debug_trace.logf("auth", "session load failed source=file step=read err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "session load failed source=file step=read err={t}", .{err});
             return .unusable;
         },
     };
@@ -339,7 +355,7 @@ fn observeAuthFile(alloc: Allocator, fx_dir: *std.Io.Dir) !FileObservation {
     const session = parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            debug_trace.logf("auth", "session load failed source=file step=parse err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "session load failed source=file step=parse err={t}", .{err});
             return .unusable;
         },
     };
@@ -707,11 +723,11 @@ pub fn load(alloc: Allocator) !?Session {
         return null;
     };
     if (storageBackend() == .macos_keychain) {
-        if (try openExistingNativeFxDir()) |fx_dir| return loadKeychainProfile(alloc, fx_dir, native_keychain_backend);
+        if (try openExistingNativeFxDir()) |fx_dir| return loadKeychainProfile(alloc, fx_dir, keychainBackend());
         return loadKeychainWithoutProfile(alloc);
     }
     var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
-        debug_trace.logf("auth", "session load failed step=open_home err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "session load failed step=open_home err={t}", .{err});
         if (err == error.FileNotFound) return null;
         return session_presence.storageError(auth_file_name, err);
     };
@@ -721,7 +737,7 @@ pub fn load(alloc: Allocator) !?Session {
         .iterate = true,
         .follow_symlinks = false,
     }) catch |err| {
-        debug_trace.logf("auth", "session load failed step=open_profile err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "session load failed step=open_profile err={t}", .{err});
         if (err == error.FileNotFound) return null;
         return session_presence.storageError(auth_file_name, err);
     };
@@ -738,7 +754,7 @@ fn loadFromHost(alloc: Allocator, store: js_host_auth.SessionStore) !?Session {
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Session {
     var current = (session_presence.openCurrent(fx_dir.*, auth_file_name) catch |err| {
-        debug_trace.logf("auth", "session load failed step=open_file err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "session load failed step=open_file err={t}", .{err});
         return session_presence.storageError(auth_file_name, err);
     }) orelse return null;
     defer current.file.close(io_mod.getIo());
@@ -759,7 +775,7 @@ fn parseStoredSession(alloc: Allocator, bytes: []const u8) !Session {
     return parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            debug_trace.logf("auth", "session load failed step=parse err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "session load failed step=parse err={t}", .{err});
             return error.InvalidAuthSession;
         },
     };
@@ -834,10 +850,10 @@ fn loadKeychainUnlocked(alloc: Allocator, fx_dir: *std.Io.Dir, keychain: Keychai
 }
 
 fn loadKeychainWithoutProfile(alloc: Allocator) !?Session {
-    var keychain = try observeKeychain(alloc, native_keychain_backend);
+    var keychain = try observeKeychain(alloc, keychainBackend());
     defer keychain.deinit(alloc);
 
-    if (try openExistingNativeFxDir()) |fx_dir| return loadKeychainProfile(alloc, fx_dir, native_keychain_backend);
+    if (try openExistingNativeFxDir()) |fx_dir| return loadKeychainProfile(alloc, fx_dir, keychainBackend());
 
     return switch (selectResolution(.absent, keychain.state())) {
         .missing => null,
@@ -876,7 +892,7 @@ fn lockMutationWithOps(
         wait_ms,
         ops,
         storageBackend(),
-        native_keychain_backend,
+        keychainBackend(),
     );
 }
 
@@ -1306,18 +1322,28 @@ test "OAuth source resolution covers every file and Keychain state" {
 
 const alternate_test_session_json = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"keychain-access\",\"refresh_token\":\"keychain-refresh\",\"expires_at_ms\":2,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}";
 
-const FakeOAuthKeychain = struct {
+pub const FakeOAuthKeychain = struct {
     alloc: Allocator,
     value: ?[]u8 = null,
+    load_calls: usize = 0,
     store_calls: usize = 0,
     delete_calls: usize = 0,
     fail_store: bool = false,
     fail_delete: bool = false,
     unavailable: bool = false,
 
-    fn deinit(self: *FakeOAuthKeychain) void {
+    pub fn deinit(self: *FakeOAuthKeychain) void {
         if (self.value) |value| secret.zeroAndFree(self.alloc, value);
         self.* = undefined;
+    }
+
+    pub fn install(self: *FakeOAuthKeychain) void {
+        comptime std.debug.assert(builtin.is_test);
+        test_keychain = self.backend();
+    }
+
+    pub fn uninstall() void {
+        test_keychain = null;
     }
 
     fn backend(self: *FakeOAuthKeychain) KeychainBackend {
@@ -1338,6 +1364,7 @@ const FakeOAuthKeychain = struct {
 
     fn loadCallback(raw: ?*anyopaque, alloc: Allocator) KeychainError!?[]u8 {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
+        self.load_calls += 1;
         const value = self.value orelse return null;
         return try alloc.dupe(u8, value);
     }

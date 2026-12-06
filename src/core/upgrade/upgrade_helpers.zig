@@ -1,6 +1,9 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
@@ -122,9 +125,9 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
             var client = net_proxy.newClient(alloc);
             defer client.deinit();
             const url = if (isLoopbackE2eUpgradeBase(base_url))
-                try std.fmt.allocPrint(alloc, "{s}/dev.json", .{base_url})
+                try fmt_rt.allocPrint(alloc, "{s}/dev.json", .{base_url})
             else
-                try std.fmt.allocPrint(alloc, "{s}/download/dev/dev.json", .{base_url});
+                try fmt_rt.allocPrint(alloc, "{s}/download/dev/dev.json", .{base_url});
             defer alloc.free(url);
             const manifest = try fetchTextBounded(
                 &client,
@@ -143,9 +146,9 @@ fn fetchLatestVersion(alloc: Allocator, base_url: []const u8, control: TransferC
     var client = net_proxy.newClient(alloc);
     defer client.deinit();
     const url = if (isLoopbackE2eUpgradeBase(base_url))
-        try std.fmt.allocPrint(alloc, "{s}/latest.txt", .{base_url})
+        try fmt_rt.allocPrint(alloc, "{s}/latest.txt", .{base_url})
     else
-        try std.fmt.allocPrint(alloc, "{s}/latest/download/latest.txt", .{base_url});
+        try fmt_rt.allocPrint(alloc, "{s}/latest/download/latest.txt", .{base_url});
     defer alloc.free(url);
 
     const raw = try fetchTextBounded(
@@ -168,7 +171,7 @@ fn trimOwnedVersion(alloc: Allocator, raw: []u8) ![]u8 {
 
 pub fn artifactUrl(alloc: Allocator, base_url: []const u8, target: Target, suffix: []const u8) ![]u8 {
     if (isLoopbackE2eUpgradeBase(base_url)) {
-        return std.fmt.allocPrint(alloc, "{s}/{s}/fx-{s}.tar.gz{s}", .{ base_url, target.artifactRef(), platform, suffix });
+        return fmt_rt.allocPrint(alloc, "{s}/{s}/fx-{s}.tar.gz{s}", .{ base_url, target.artifactRef(), platform, suffix });
     }
     var owned_tag: ?[]u8 = null;
     defer if (owned_tag) |tag| alloc.free(tag);
@@ -177,14 +180,14 @@ pub fn artifactUrl(alloc: Allocator, base_url: []const u8, target: Target, suffi
         .stable => |stable| if (std.mem.startsWith(u8, stable.artifact_ref, "omyfx-v"))
             stable.artifact_ref
         else blk: {
-            const formatted = try std.fmt.allocPrint(alloc, "omyfx-v{s}", .{stable.version});
+            const formatted = try fmt_rt.allocPrint(alloc, "omyfx-v{s}", .{stable.version});
             owned_tag = formatted;
             break :blk formatted;
         },
         .dev => |dev| dev.artifact_ref,
     };
 
-    return std.fmt.allocPrint(alloc, "{s}/download/{s}/fx-{s}.tar.gz{s}", .{ base_url, release_tag, platform, suffix });
+    return fmt_rt.allocPrint(alloc, "{s}/download/{s}/fx-{s}.tar.gz{s}", .{ base_url, release_tag, platform, suffix });
 }
 
 pub fn cancelRequested(cancel: ?*const std.atomic.Value(bool)) bool {
@@ -654,7 +657,7 @@ fn extractChecksumHex(raw: []const u8) ?[]const u8 {
 }
 
 pub fn extractTarGz(alloc: Allocator, archive_path: []const u8, dest_dir: []const u8) !void {
-    const result = std.process.run(alloc, io_mod.getIo(), .{
+    const result = process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &.{ "tar", "-xzf", archive_path, "-C", dest_dir },
     }) catch return error.ExtractionFailed;
     defer alloc.free(result.stdout);
@@ -2118,4 +2121,13 @@ test "a cancel while an upgrade loads its trusted roots is an upgrade cancel" {
 
     var fetching = try io.concurrent(fetchTextBounded, .{ &client, alloc, "https://127.0.0.1:1/latest.txt", 64, TransferControl{} });
     try std.testing.expectError(error.Cancelled, fetching.cancel(io));
+}
+
+test "the archive extract holds at the process door once a close saved" {
+    const Extract = struct {
+        fn run() void {
+            extractTarGz(std.testing.allocator, "/nonexistent/fx-test.tar.gz", "/nonexistent/fx-test") catch return;
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Extract.run, .{}));
 }

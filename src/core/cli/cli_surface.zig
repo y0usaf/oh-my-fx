@@ -14,6 +14,7 @@ const cli_replay = @import("cli_replay.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const cli_flags = @import("cli_flags.zig");
 const completion = @import("completion.zig");
+const experiments = @import("../config/experiments.zig");
 const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const cli_config = @import("cli_config.zig");
@@ -27,6 +28,8 @@ const collections = @import("../shared/collections.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const model_provider = @import("../config/model_provider.zig");
+const team_readiness = @import("../team_readiness/team_readiness.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const profiles = @import("../profiles/profiles.zig");
 const app_profile_runtime = @import("../app/app_profile_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -36,6 +39,7 @@ const mcp_runtime = @import("../mcp_host/runtime.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
+const catalog_failure_text = @import("../gateway/catalog_failure_text.zig");
 const model_catalog_metadata = @import("../gateway/model_catalog_metadata.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_memory = @import("../gateway/token_pass_memory.zig");
@@ -60,6 +64,7 @@ const prompt_policy = @import("../config/prompt_policy.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_store = @import("../session/session_store.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const child_env = @import("../child_env/child_env.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const types = @import("../shared/types.zig");
 const update_target = @import("../upgrade/update_target.zig");
@@ -299,12 +304,12 @@ const LoginArgs = struct {
 };
 
 const LoginFlag = enum { api_key };
-const login_flag_ids = cli_flags.idTable(LoginFlag, &builtin_commands.login_options);
+const login_flag_ids = cli_flags.idTable(LoginFlag, builtin_commands.login_options);
 
 fn parseLoginArgs(rest: []const [:0]const u8) error{ InvalidLoginProviderArgs, ApiKeyNeedsVercelOrGoogle }!LoginArgs {
     var parsed: LoginArgs = .{};
     var provider_arg: ?[]const u8 = null;
-    var parser: cli_flags.Parser = .init(&builtin_commands.login_options, rest);
+    var parser: cli_flags.Parser = .init(builtin_commands.login_options, rest);
     while (parser.next() catch return error.InvalidLoginProviderArgs) |item| switch (item) {
         .positional => |arg| {
             if (provider_arg != null) return error.InvalidLoginProviderArgs;
@@ -350,12 +355,12 @@ const LogoutArgs = struct {
 };
 
 const LogoutFlag = enum { disconnect };
-const logout_flag_ids = cli_flags.idTable(LogoutFlag, &builtin_commands.google_logout_options);
+const logout_flag_ids = cli_flags.idTable(LogoutFlag, builtin_commands.google_logout_options);
 
 fn parseLogoutArgs(rest: []const [:0]const u8) error{ InvalidLogoutArgs, DisconnectNeedsGoogle }!LogoutArgs {
     var parsed: LogoutArgs = .{};
     var provider_arg: ?[]const u8 = null;
-    var parser: cli_flags.Parser = .init(&builtin_commands.google_logout_options, rest);
+    var parser: cli_flags.Parser = .init(builtin_commands.google_logout_options, rest);
     while (parser.next() catch return error.InvalidLogoutArgs) |item| switch (item) {
         .positional => |arg| {
             if (provider_arg != null) return error.InvalidLogoutArgs;
@@ -411,11 +416,12 @@ const WorkspaceOptions = struct {
 
 const SessionDetailTarget = union(enum) {
     last,
+    current,
     id: []u8,
 
     fn deinit(self: *SessionDetailTarget, alloc: Allocator) void {
         switch (self.*) {
-            .last => {},
+            .last, .current => {},
             .id => |value| alloc.free(value),
         }
         self.* = undefined;
@@ -443,9 +449,22 @@ const SessionRecoveryOptions = struct {
     }
 };
 
+const SessionForkTarget = union(enum) {
+    last,
+    id: []u8,
+
+    fn deinit(self: *SessionForkTarget, alloc: Allocator) void {
+        switch (self.*) {
+            .last => {},
+            .id => |value| alloc.free(value),
+        }
+        self.* = undefined;
+    }
+};
+
 const SessionForkOptions = struct {
     format: output_contracts.OutputFormat = .text,
-    target: SessionDetailTarget,
+    target: SessionForkTarget,
 
     fn deinit(self: *SessionForkOptions, alloc: Allocator) void {
         self.target.deinit(alloc);
@@ -479,14 +498,14 @@ fn applyAgentFlag(
     alloc: Allocator,
     agent: *agent_run_flags.Overrides,
     flag: agent_run_flags.Flag,
-    docs: []const command_specs.OptionDoc,
+    docs: command_specs.PackedOptionList,
     match: cli_flags.Match,
     bad: *?BadAgentValue,
 ) !void {
     const value = match.value orelse "";
     agent.apply(alloc, flag, value) catch |err| switch (err) {
         error.InvalidAgentRunValue => {
-            bad.* = .{ .flag = cli_flags.flagName(docs[match.index]), .value = value };
+            bad.* = .{ .flag = cli_flags.flagName(docs.flag(match.index)), .value = value };
             return err;
         },
         else => |other| return other,
@@ -586,7 +605,7 @@ const LaunchFlag = enum {
     instances,
 };
 
-const launch_flag_ids = cli_flags.idTable(LaunchFlag, &builtin_commands.launch_options);
+const launch_flag_ids = cli_flags.idTable(LaunchFlag, builtin_commands.launch_options);
 
 fn parseGlobalLaunchArgs(alloc: Allocator, args: []const [:0]const u8) !GlobalLaunchArgs {
     return parseLaunchFlags(alloc, args, .before_command);
@@ -616,8 +635,8 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
 
     var prompt: ?[]const u8 = null;
     var parser: cli_flags.Parser = switch (mode) {
-        .before_command => .initPrefix(&builtin_commands.launch_options, args),
-        .around_prompt => .init(&builtin_commands.launch_options, args),
+        .before_command => .initPrefix(builtin_commands.launch_options, args),
+        .around_prompt => .init(builtin_commands.launch_options, args),
     };
     while (try parser.next()) |item| {
         const match = switch (item) {
@@ -697,26 +716,26 @@ pub fn commandAfterGlobalLaunchArgs(args: []const [:0]const u8) ?[]const u8 {
 }
 
 fn launchFlagFailure(args: []const [:0]const u8) ?cli_flags.Failure {
-    var parser: cli_flags.Parser = .initPrefix(&builtin_commands.launch_options, args);
+    var parser: cli_flags.Parser = .initPrefix(builtin_commands.launch_options, args);
     while (parser.next() catch return parser.failure) |_| {}
     const rest = args[parser.index..];
     if (rest.len > 0 and isResumeWord(rest[0])) {
-        return cli_flags.firstFailure(&builtin_commands.launch_options, rest[resumeHeadLen(rest, true)..]);
+        return cli_flags.firstFailure(builtin_commands.launch_options, rest[resumeHeadLen(rest, true)..]);
     }
-    return cli_flags.firstFailure(&builtin_commands.launch_options, args);
+    return cli_flags.firstFailure(builtin_commands.launch_options, args);
 }
 
-const launch_suggestion_options = builtin_commands.launch_options ++ [_]command_specs.OptionDoc{
+const launch_suggestion_options = command_specs.packOptions(&(builtin_commands.launch_option_docs ++ [_]command_specs.OptionDoc{
     .{ .flag = "--help", .description = "" },
     .{ .flag = "--version", .description = "" },
     .{ .flag = "--continue", .description = "" },
     .{ .flag = "--resume", .description = "" },
-};
+}));
 
 fn unknownLaunchFlagFailure(args: []const [:0]const u8) ?cli_flags.Failure {
     const remaining = argsAfterGlobalLaunchArgs(args);
     if (remaining.len == 0) return null;
-    return cli_flags.firstFailure(&launch_suggestion_options, remaining[0..1]) orelse
+    return cli_flags.firstFailure(launch_suggestion_options, remaining[0..1]) orelse
         .{ .unknown = .{ .flag = remaining[0], .suggestion = null } };
 }
 
@@ -748,7 +767,7 @@ fn writeLaunchWordProblem(
         error.EmptyLaunchPrompt => try writer.writeAll("fx: the prompt is empty\n"),
         error.UnquotedPrompt => {
             try writer.writeAll("fx: put the prompt in quotes: fx \"");
-            var parser: cli_flags.Parser = .init(&builtin_commands.launch_options, args);
+            var parser: cli_flags.Parser = .init(builtin_commands.launch_options, args);
             var first = true;
             while (parser.next() catch null) |item| switch (item) {
                 .option => {},
@@ -775,7 +794,7 @@ fn printFlagPrompt(remaining: []const [:0]const u8) ?[]const u8 {
 }
 
 pub fn argsAfterGlobalLaunchArgs(args: []const [:0]const u8) []const [:0]const u8 {
-    var parser: cli_flags.Parser = .initPrefix(&builtin_commands.launch_options, args);
+    var parser: cli_flags.Parser = .initPrefix(builtin_commands.launch_options, args);
     while (parser.next() catch return &.{}) |_| {}
     return args[parser.index..];
 }
@@ -1061,12 +1080,15 @@ fn launchWordSuggestion(command_catalog: CommandCatalog, word: []const u8) ?[]co
     }
     var nearest: cli_flags.Nearest = .{ .word = word, .max_edits = if (word.len <= 4) 1 else 2 };
     for (command_catalog.specs) |spec| {
+        if (command_catalog.skipsKind(spec.kind)) continue;
         if (spec.kind == .@"resume") continue;
-        const names = [_][]const []const u8{ &.{spec.token}, spec.aliases };
-        for (names) |group| for (group) |name| {
+        const token = spec.token.slice(command_catalog.blob);
+        if (token.len > 0 and token[0] != '-') nearest.offer(token);
+        var aliases: command_specs.PackedWordIter = .{ .bytes = spec.aliases.slice(command_catalog.blob) };
+        while (aliases.next()) |name| {
             if (name.len == 0 or name[0] == '-') continue;
             nearest.offer(name);
-        };
+        }
     }
     return nearest.best;
 }
@@ -1105,14 +1127,28 @@ const OwnOutput = struct {
     fn commandError(self: *const OwnOutput, err: anyerror) anyerror {
         if (err != error.WriteFailed and err != error.BrokenPipe) return err;
         if (self.reader_gone.load(.acquire)) {
-            debug_trace.logf("core", "command output reader went away err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "command output reader went away err={t}", .{err});
             return error.OutputReaderGone;
         }
         if (err != error.WriteFailed or !self.failed.load(.acquire)) return err;
-        debug_trace.logf("core", "command output write failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "command output write failed err={t}", .{err});
         return error.OutputWriteFailed;
     }
 };
+
+test "the stdout hang-up watch ends as soon as its request returns, and leaves a live request alone" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    var watch: StdoutHangupWatch = .{};
+    watch.start();
+    try std.testing.expect(watch.task != null);
+    watch.stop();
+    try std.testing.expect(watch.task == null);
+    try std.testing.expect(!watch.hung_up.load(.seq_cst));
+    try std.testing.expect(!watch.cancel.load(.seq_cst));
+    watch.stop();
+    var never_started: StdoutHangupWatch = .{};
+    never_started.stop();
+}
 
 test "a command that ends because fx couldn't write its output reports that write" {
     var output: OwnOutput = .{};
@@ -1188,7 +1224,25 @@ const ProviderActivationCaller = enum {
 const CliTeamValidationContext = struct {
     alloc: Allocator,
     cfg: *const Config,
+    gateway_ready: bool = false,
+    unanswered: ?struct { status: u16, slug: []u8 } = null,
+    hangup_watch: *StdoutHangupWatch,
+
+    fn deinit(self: *CliTeamValidationContext) void {
+        if (self.unanswered) |value| self.alloc.free(value.slug);
+        self.unanswered = null;
+    }
 };
+
+fn gatewayReadyForTeams(alloc: Allocator, cfg: Config) bool {
+    const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return false;
+    defer alloc.free(workspace_root);
+    var settings = config_runtime.loadMergedSettings(alloc, workspace_root) catch return false;
+    defer settings.deinit(alloc);
+    const provider: model_provider.ProviderId = settings.provider orelse .gateway;
+    if (!provider.eql(.gateway)) return false;
+    return if (config_runtime.selectProviderModel(cfg.default_model, &settings, .gateway, null)) |_| true else |_| false;
+}
 
 fn validateCliTeamCredential(
     raw: ?*anyopaque,
@@ -1201,10 +1255,26 @@ fn validateCliTeamCredential(
     const fetched = try provider.fetch(context.alloc, .{
         .access = access,
         .endpoint = context.cfg.models_path,
+        .cancel_flag = &context.hangup_watch.cancel,
         .view = .picker,
     });
     return switch (fetched) {
-        .failure => .rejected,
+        .failure => |failure| failed: {
+            debug_trace.logf("auth", "team catalog failed category={t} http_status={d}", .{ failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
+            if (context.hangup_watch.hung_up.load(.seq_cst)) break :failed .rejected;
+            break :failed switch (team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, auth_runtime.answerOfCatalogFailure(failure))) {
+                .settled => |state| switch (state) {
+                    .busy => |busy| result: {
+                        const slug = try context.alloc.dupe(u8, candidate.team_slug orelse candidate.team_id orelse "");
+                        if (context.unanswered) |old| context.alloc.free(old.slug);
+                        context.unanswered = .{ .status = busy.http_status, .slug = slug };
+                        break :result if (context.gateway_ready) .accepted else .unanswered;
+                    },
+                    .usable, .unchecked, .refused, .needs_team_sign_in => .rejected,
+                },
+                .retry_after_ms => .rejected,
+            };
+        },
         .catalog => |catalog_value| result: {
             var catalog = catalog_value;
             defer model_catalog.freeModelCatalog(context.alloc, &catalog);
@@ -1271,8 +1341,8 @@ fn formatLoginProviderSwitchNotice(
         .configured => target.label(),
     };
     return try alloc.print(
-        "New chats now use {s} with {s}. To go back, run fx provider {s}.",
-        .{ display_name, selected_model, previous_provider.label() },
+        "New chats now use {f} with {f}. To go back, run fx provider {f}.",
+        .{ text_utils.terminalSafe(display_name), text_utils.terminalSafe(selected_model), text_utils.terminalSafe(previous_provider.label()) },
     );
 }
 
@@ -1296,6 +1366,38 @@ const CliTeamCreditsTask = struct {
         self.done.store(true, .release);
     }
 };
+
+fn waitForTeamCredits(task: *CliTeamCreditsTask, hung_up: *const std.atomic.Value(bool), wait_ms: i64) void {
+    const deadline = io_mod.awakeMilliTimestamp() + wait_ms;
+    while (!task.done.load(.acquire)) {
+        if (hung_up.load(.seq_cst) or io_mod.awakeMilliTimestamp() >= deadline) {
+            task.cancel.store(true, .seq_cst);
+            return;
+        }
+        io_mod.sleep(team_credits_poll_ms * std.time.ns_per_ms);
+    }
+}
+
+test "the wait for a team's credits ends at once when the terminal hung up" {
+    var task: CliTeamCreditsTask = .{
+        .alloc = std.testing.allocator,
+        .provider = gateway_provider.unavailable_credits_provider,
+        .credential = null,
+        .credential_source = .fx_login,
+        .tenant = null,
+    };
+    const long_wait_ms: i64 = 10_000;
+    var hung_up = std.atomic.Value(bool).init(false);
+    task.done.store(true, .release);
+    waitForTeamCredits(&task, &hung_up, long_wait_ms);
+    try std.testing.expect(!task.cancel.load(.seq_cst));
+    task.done.store(false, .release);
+    hung_up.store(true, .seq_cst);
+    const started_ms = io_mod.awakeMilliTimestamp();
+    waitForTeamCredits(&task, &hung_up, long_wait_ms);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < long_wait_ms);
+    try std.testing.expect(task.cancel.load(.seq_cst));
+}
 
 fn catalogHasTokenPassMarks(entries: []const model_catalog.ModelCatalogEntry) bool {
     for (entries) |entry| {
@@ -1358,7 +1460,6 @@ fn configureCommandTrace(alloc: Allocator) void {
 }
 
 fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId) !void {
-    configureCommandTrace(alloc);
     switch (provider) {
         .gateway => try login_flow.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .codex => try chatgpt_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
@@ -1384,6 +1485,73 @@ fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_pr
         error.TeamRequestFailed => "Vercel teams could not be loaded; the current credential is unchanged",
         else => "failed to sign in",
     });
+}
+
+const StdoutHangupWatch = struct {
+    cancel: std.atomic.Value(bool) = .init(false),
+    hung_up: std.atomic.Value(bool) = .init(false),
+    done: std.Io.Event = .unset,
+    task: ?std.Io.Future(void) = null,
+
+    const check_interval_ms = 50;
+
+    fn start(self: *StdoutHangupWatch) void {
+        if (comptime builtin.single_threaded) return;
+        self.task = io_mod.getIo().concurrent(watchStdout, .{self}) catch |err| {
+            debug_trace.logf("core", "stdout hang-up watch not started err={s}", .{@errorName(err)});
+            return;
+        };
+    }
+
+    fn signInTransport(self: *StdoutHangupWatch, inner: oauth_transport.Provider) oauth_transport.Cancellable {
+        return .{ .inner = inner, .cancel_flag = &self.cancel, .cancel_until_sent = true };
+    }
+
+    fn stop(self: *StdoutHangupWatch) void {
+        if (self.task) |*task| {
+            self.done.set(io_mod.getIo());
+            task.await(io_mod.getIo());
+            self.task = null;
+        }
+    }
+
+    fn watchStdout(self: *StdoutHangupWatch) void {
+        const io = io_mod.getIo();
+        while (true) {
+            login_flow.failIfTerminalHungUp(null, std.posix.STDOUT_FILENO) catch {
+                self.hung_up.store(true, .seq_cst);
+                self.cancel.store(true, .seq_cst);
+                return;
+            };
+            self.done.waitTimeout(io, .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(check_interval_ms),
+            } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return,
+            };
+            return;
+        }
+    }
+};
+
+fn prepareCredentialUnlessHungUp(
+    alloc: Allocator,
+    cfg: Config,
+    sign_in_transport: *oauth_transport.Cancellable,
+    hangup_watch: *const StdoutHangupWatch,
+    target: model_provider.ProviderId,
+    preferred_source: ?credentials.Source,
+) !?credentials.Credential {
+    var prepared = auth_runtime.prepareCredential(alloc, sign_in_transport.provider(), cfg.secret_store, target, preferred_source) catch |err| {
+        if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+        return err;
+    };
+    if (hangup_watch.hung_up.load(.seq_cst)) {
+        if (prepared) |*credential| credential.deinit(alloc);
+        return error.TerminalHungUp;
+    }
+    return prepared;
 }
 
 fn activateProviderSelectionFallible(
@@ -1417,7 +1585,10 @@ fn activateProviderSelectionFallible(
             },
             error.ConfiguredProviderChanged, error.ConfiguredProviderRemoved => return err,
         };
-        const selected_model = settings.models.get(bound) orelse return error.ConfiguredModelNotSelected;
+        const definition = if (settings.providers) |*registry| registry.get(bound.label()) else null;
+        const selected_model = settings.models.get(bound) orelse
+            (if (definition) |found| configured_provider.firstDeclaredModel(found) else null) orelse
+            return error.ConfiguredModelNotSelected;
         var attempt = config_runtime.attemptUserPreferences(alloc, .{
             .provider = bound,
             .model_preference = .{ .provider = bound, .model = selected_model },
@@ -1435,17 +1606,15 @@ fn activateProviderSelectionFallible(
         if (caller == .provider_command) try writeStdout(deps, message);
         return true;
     }
+    var hangup_watch: StdoutHangupWatch = .{};
+    hangup_watch.start();
+    defer hangup_watch.stop();
+    var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
     const preferred_source = exact_source orelse settings.credential_source;
     var prepared_credential = if (cfg.auth_mode == .host_managed)
         null
     else
-        try auth_runtime.prepareCredential(
-            alloc,
-            cfg.gateway_provider.oauth_transport,
-            cfg.secret_store,
-            target,
-            preferred_source,
-        );
+        try prepareCredentialUnlessHungUp(alloc, cfg, &sign_in_transport, &hangup_watch, target, preferred_source);
     defer if (prepared_credential) |*credential| credential.deinit(alloc);
 
     const previous_provider: model_provider.ProviderId = settings.provider orelse .gateway;
@@ -1466,19 +1635,15 @@ fn activateProviderSelectionFallible(
 
     var performed_login: ?model_provider.ProviderId = null;
     if (cfg.auth_mode == .local and prepared_credential == null and provider_catalog.find(target).subscription and caller == .provider_command) {
+        try failIfLoginTerminalHungUp();
+        retryKeptSignOuts(alloc, cfg, deps, target);
         runProviderLogin(alloc, cfg, target) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             try writeProviderLoginFailure(alloc, deps, target, caller, err);
             return false;
         };
         performed_login = target;
-        prepared_credential = try auth_runtime.prepareCredential(
-            alloc,
-            cfg.gateway_provider.oauth_transport,
-            cfg.secret_store,
-            target,
-            preferred_source,
-        );
+        prepared_credential = try prepareCredentialUnlessHungUp(alloc, cfg, &sign_in_transport, &hangup_watch, target, preferred_source);
     }
 
     const credential = if (cfg.auth_mode == .host_managed)
@@ -1541,6 +1706,7 @@ fn activateProviderSelectionFallible(
                 io_mod.milliTimestamp(),
             ).withExplicitAuthority(),
         .endpoint = cfg.models_path,
+        .cancel_flag = &hangup_watch.cancel,
         .view = .picker,
     });
     var loaded = switch (fetch_result) {
@@ -1561,17 +1727,19 @@ fn activateProviderSelectionFallible(
             break :blk loaded;
         },
         .failed => |failure| {
-            debug_trace.logf("catalog", "provider selection catalog failed provider={s} category={s}", .{ @tagName(target), @tagName(failure.failure.category) });
+            const http_status: u16 = if (failure.failure.http_status) |code| @backingInt(code) else 0;
+            debug_trace.logf("catalog", "provider selection catalog failed provider={s} category={s} http_status={d}", .{ @tagName(target), @tagName(failure.failure.category), http_status });
+            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             const detail = if (failure.failure.category == .transport)
                 try alloc.print(
                     "couldn't connect to {s} to load the target model catalog; check your network connection or firewall",
                     .{model_catalog.serviceName(target)},
                 )
             else
-                try alloc.print(
-                    "could not load the target model catalog ({s})",
-                    .{@tagName(failure.failure.category)},
-                );
+                try catalog_failure_text.reason(alloc, target, failure.failure, .{
+                    .surface = .cli,
+                    .source = if (cfg.auth_mode == .host_managed) .host_managed else credential.?.source,
+                });
             defer alloc.free(detail);
             try writeProviderActivationError(alloc, deps, caller, detail);
             return false;
@@ -1607,14 +1775,7 @@ fn activateProviderSelectionFallible(
             var credits_snapshot: ?output_contracts.CreditsSnapshot = null;
             defer if (credits_snapshot) |*snapshot| snapshot.deinit(alloc);
             if (credits_future) |*future| {
-                const deadline = io_mod.awakeMilliTimestamp() + auth_runtime.default_team_credits_wait_ms;
-                while (!credits_task.done.load(.acquire)) {
-                    if (io_mod.awakeMilliTimestamp() >= deadline) {
-                        credits_task.cancel.store(true, .seq_cst);
-                        break;
-                    }
-                    io_mod.sleep(team_credits_poll_ms * std.time.ns_per_ms);
-                }
+                waitForTeamCredits(&credits_task, &hangup_watch.hung_up, auth_runtime.default_team_credits_wait_ms);
                 const finished_in_time = credits_task.done.load(.acquire);
                 future.await(io_mod.getIo());
                 credits_future = null;
@@ -1624,6 +1785,7 @@ fn activateProviderSelectionFallible(
                     credits_task.snapshot.deinit(alloc);
                 }
             }
+            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             const catalog_has_marks = catalogHasTokenPassMarks(loaded.catalog.items);
             const credits_answer = if (credits_snapshot) |snapshot| token_pass_check.answerOf(snapshot) else null;
             const remaining = if (credits_snapshot) |snapshot|
@@ -1640,6 +1802,7 @@ fn activateProviderSelectionFallible(
             };
         }
     }
+    if (performed_login) |provider| retryKeptSignOuts(alloc, cfg, deps, provider);
     if (performed_login) |provider| switch (provider) {
         .codex => try writeStdout(deps, "Signed in with Codex.\n"),
         .grok => try writeStdout(deps, "Signed in with Grok.\n"),
@@ -1872,6 +2035,9 @@ fn runNonInteractiveWithDeps(
                     try runPasteSetup(alloc, cfg.secret_store, deps, "fx login");
                 return if (saved) .handled_success else .handled_failure;
             }
+            try failIfLoginTerminalHungUp();
+            configureCommandTrace(alloc);
+            retryKeptSignOuts(alloc, cfg, deps, login_provider);
             if (login_provider == .google) {
                 return runGooglePlanLogin(alloc, cfg, deps);
             }
@@ -2008,8 +2174,8 @@ fn runNonInteractiveWithDeps(
                     .failure => |failure| {
                         debug_trace.logf(
                             "auth",
-                            "logout credential preference clear failed err={s}",
-                            .{@errorName(failure.err)},
+                            "logout credential preference clear failed err={t}",
+                            .{failure.err},
                         );
                         try writeStderr(deps, "fx logout: signed out, but failed to clear the saved fx login selection\n");
                         return .handled_failure;
@@ -2042,28 +2208,73 @@ fn runNonInteractiveWithDeps(
                 return .handled_success;
             }
             configureCommandTrace(alloc);
-            var validation_context = CliTeamValidationContext{ .alloc = alloc, .cfg = &cfg };
-            login_flow.runTeams(
+            var hangup_watch: StdoutHangupWatch = .{};
+            var validation_context = CliTeamValidationContext{
+                .alloc = alloc,
+                .cfg = &cfg,
+                .gateway_ready = gatewayReadyForTeams(alloc, cfg),
+                .hangup_watch = &hangup_watch,
+            };
+            defer validation_context.deinit();
+            const team_check: ?auth_runtime.GatewayTeamCheck = if (cfg.provider_set.gateway.model_catalog) |provider|
+                .{ .catalog_provider = provider, .models_path = cfg.models_path }
+            else
+                null;
+            hangup_watch.start();
+            const teams_result = login_flow.runTeams(
                 alloc,
                 cfg.gateway_provider.oauth_transport,
                 .{
                     .context = &validation_context,
                     .validate_fn = validateCliTeamCredential,
                 },
-            ) catch |err| {
+                if (team_check) |*check| check.checker() else null,
+                &hangup_watch.cancel,
+            );
+            hangup_watch.stop();
+            teams_result catch |err| {
+                if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
                 if (isTerminalOrOutputGone(err)) return err;
                 const message = switch (err) {
                     error.NoSession => "fx teams: run fx login first\n",
+                    error.TeamNeedsSignIn => "fx teams: the selected team needs its own sign-in, such as SAML single sign-on; choose it with /login in fx\n",
                     error.SessionChanged => "fx teams: authentication changed; try again\n",
                     error.TeamRequestFailed => "fx teams: failed to list Vercel teams\n",
                     error.InvalidTeamSelection => "fx teams: no team selected\n",
                     error.AccessDenied => "fx teams: authorization denied\n",
                     error.TeamValidationFailed => "fx teams: selected team could not access AI Gateway\n",
+                    error.TeamUnanswered => {
+                        const unanswered = validation_context.unanswered.?;
+                        const reason = try login_flow.teamUnansweredSwitchText(alloc, unanswered.slug, unanswered.status);
+                        defer alloc.free(reason);
+                        const text = try alloc.print("fx teams: {s}\n", .{reason});
+                        defer alloc.free(text);
+                        try writeStderr(deps, text);
+                        return .handled_failure;
+                    },
                     else => "fx teams: failed to switch team\n",
                 };
                 try writeStderr(deps, message);
                 return .handled_failure;
             };
+            if (validation_context.unanswered) |unanswered| {
+                var attempt = config_runtime.attemptUserPreferences(alloc, .{ .credential_source = .fx_login });
+                defer attempt.deinit(alloc);
+                switch (attempt) {
+                    .failure => |failure| {
+                        debug_trace.logf("config", "teams credential source save failed err={t}", .{failure.err});
+                        try writeStderr(deps, "fx teams: changed the team, but failed to save the fx login as the credential\n");
+                        return .handled_failure;
+                    },
+                    .outcome => {},
+                }
+                const reason = try login_flow.teamUnansweredText(alloc, unanswered.slug, unanswered.status);
+                defer alloc.free(reason);
+                const warning = try alloc.print("{s}\n", .{reason});
+                defer alloc.free(warning);
+                try writeStderr(deps, warning);
+                return .handled_success;
+            }
             var token_pass_notice: TokenPassLoginNotice = .{};
             defer token_pass_notice.deinit(alloc);
             var switch_notice: ProviderSwitchLoginNotice = .{};
@@ -2094,6 +2305,7 @@ fn runNonInteractiveWithDeps(
                 try writeStderr(deps, "fx provider: expected " ++ provider_catalog.provider_name_list ++ ", or a configured name\n");
                 return usage_failure;
             };
+            configureCommandTrace(alloc);
             const activated = activateProviderSelection(alloc, cfg, deps, target, .provider_command, null, null, null) catch |err| switch (err) {
                 error.UnknownConfiguredProvider => return usage_failure,
                 else => return err,
@@ -2214,8 +2426,12 @@ fn runNonInteractiveWithDeps(
                 return usage_failure;
             };
 
-            var startup = if (cfg.auth_mode == .host_managed)
-                try deps.load_catalog_startup_state_with_auth_mode(
+            var hangup_watch: StdoutHangupWatch = .{};
+            hangup_watch.start();
+            defer hangup_watch.stop();
+            var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
+            const startup_result = if (cfg.auth_mode == .host_managed)
+                deps.load_catalog_startup_state_with_auth_mode(
                     alloc,
                     cfg.secret_store,
                     cfg.default_model,
@@ -2225,14 +2441,19 @@ fn runNonInteractiveWithDeps(
                     null,
                 )
             else
-                try deps.load_startup_state(
+                deps.load_startup_state(
                     alloc,
-                    cfg.gateway_provider.oauth_transport,
+                    sign_in_transport.provider(),
                     cfg.secret_store,
                     cfg.default_model,
                     cfg.default_agent_step_limit,
                 );
+            var startup = startup_result catch |err| {
+                if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+                return err;
+            };
             defer startup.deinit(alloc);
+            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
 
             const catalog_access = startup.modelCatalogAccess();
@@ -2248,12 +2469,16 @@ fn runNonInteractiveWithDeps(
                 });
                 return .handled_failure;
             };
-            const loaded = switch (catalog_provider.fetch(alloc, .{
+            const fetch_result = catalog_provider.fetch(alloc, .{
                 .access = catalog_access,
                 .endpoint = cfg.models_path,
-            })) {
+                .cancel_flag = &hangup_watch.cancel,
+            });
+            hangup_watch.stop();
+            const loaded = switch (fetch_result) {
                 .loaded => |loaded| loaded,
                 .failure => |failure| {
+                    if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
                     const error_name = @errorName(failure.failure.asError());
                     const message = try modelListFailureMessage(alloc, failure.failure, startup.provider);
                     defer alloc.free(message);
@@ -2292,12 +2517,26 @@ fn runNonInteractiveWithDeps(
             );
             defer alloc.free(details);
 
+            var connections: std.ArrayList(output_contracts.ConnectionModels) = .empty;
+            defer {
+                for (connections.items) |connection| alloc.free(connection.ids);
+                connections.deinit(alloc);
+            }
+            for (startup.configured_providers.definitions) |definition| {
+                if (startup.provider == .configured and std.mem.eql(u8, startup.provider.label(), definition.id)) continue;
+                const declared = try alloc.alloc([]const u8, definition.model_metadata.len);
+                errdefer alloc.free(declared);
+                for (definition.model_metadata, declared) |metadata, *id| id.* = metadata.id;
+                try connections.append(alloc, .{ .name = definition.id, .mod_name = definition.mod_name, .ids = declared });
+            }
+
             const text = try (output_contracts.ModelListSnapshot{
                 .ids = ids.items,
                 .details = details,
                 .provider = startup.provider,
                 .private_models_hidden = loaded.provenance.access.private_models_may_be_hidden,
                 .public_only_reason = loaded.provenance.access.public_only_reason,
+                .connections = connections.items,
             }).render(alloc, opts.format);
             defer alloc.free(text);
             try writeFormattedOutput(deps, text, opts.format);
@@ -2432,24 +2671,33 @@ fn runNonInteractiveWithDeps(
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .credits, "credits", err, rest);
                 return usage_failure;
             };
-            var startup = if (cfg.auth_mode == .host_managed)
-                try deps.load_startup_state_with_auth_mode(
+            var hangup_watch: StdoutHangupWatch = .{};
+            hangup_watch.start();
+            defer hangup_watch.stop();
+            var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
+            const startup_result = if (cfg.auth_mode == .host_managed)
+                deps.load_startup_state_with_auth_mode(
                     alloc,
-                    cfg.gateway_provider.oauth_transport,
+                    sign_in_transport.provider(),
                     cfg.secret_store,
                     cfg.default_model,
                     cfg.default_agent_step_limit,
                     cfg.auth_mode,
                 )
             else
-                try deps.load_startup_state(
+                deps.load_startup_state(
                     alloc,
-                    cfg.gateway_provider.oauth_transport,
+                    sign_in_transport.provider(),
                     cfg.secret_store,
                     cfg.default_model,
                     cfg.default_agent_step_limit,
                 );
+            var startup = startup_result catch |err| {
+                if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+                return err;
+            };
             defer startup.deinit(alloc);
+            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
 
             const credits = cfg.provider_set.select(startup.provider).credits orelse
@@ -2463,8 +2711,11 @@ fn runNonInteractiveWithDeps(
                 else
                     null,
                 .tenant = startup.gatewayTeam(),
+                .cancel_flag = &hangup_watch.cancel,
             });
+            hangup_watch.stop();
             defer snapshot.deinit(alloc);
+            if (snapshot.err_message != null and hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             const text = try snapshot.render(alloc, opts.format);
             defer alloc.free(text);
             if (snapshot.err_message != null) {
@@ -2487,10 +2738,14 @@ fn runNonInteractiveWithDeps(
                 try writeUsageCommandFailure(alloc, deps, error.HomeNotSet, opts.format);
                 return .handled_failure;
             };
+            var hangup_watch: StdoutHangupWatch = .{};
+            hangup_watch.start();
+            defer hangup_watch.stop();
+            var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
             var startup = (if (cfg.auth_mode == .host_managed)
                 deps.load_startup_state_with_auth_mode(
                     alloc,
-                    cfg.gateway_provider.oauth_transport,
+                    sign_in_transport.provider(),
                     cfg.secret_store,
                     cfg.default_model,
                     cfg.default_agent_step_limit,
@@ -2499,15 +2754,17 @@ fn runNonInteractiveWithDeps(
             else
                 deps.load_startup_state(
                     alloc,
-                    cfg.gateway_provider.oauth_transport,
+                    sign_in_transport.provider(),
                     cfg.secret_store,
                     cfg.default_model,
                     cfg.default_agent_step_limit,
                 )) catch |err| {
+                if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
                 try writeUsageCommandFailure(alloc, deps, err, opts.format);
                 return .handled_failure;
             };
             defer startup.deinit(alloc);
+            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
 
             var dashboard = usage.Dashboard.init(alloc, usage_host.host(home));
             defer dashboard.deinit();
@@ -2521,7 +2778,9 @@ fn runNonInteractiveWithDeps(
             } else {
                 dashboard.openUnavailable(.no_gateway_sign_in);
             }
-            dashboard.waitForFetch();
+            dashboard.waitForFetchUnless(&hangup_watch.hung_up);
+            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+            hangup_watch.stop();
             var snapshot = try dashboard.snapshot(alloc);
             defer snapshot.deinit();
             const text = try (output_contracts.UsageSnapshot{ .snapshot = &snapshot, .period = opts.period }).render(alloc, opts.format);
@@ -2614,7 +2873,7 @@ fn runNonInteractiveWithDeps(
             }
             var out: std.Io.Writer.Allocating = .init(alloc);
             defer out.deinit();
-            try completion.writeScript(alloc, &out.writer, shell.?, cfg.command_catalog, &builtin_commands.launch_options);
+            try completion.writeScript(alloc, &out.writer, shell.?, cfg.command_catalog, builtin_commands.launch_options);
             try writeStdout(deps, out.written());
             return .handled_success;
         },
@@ -2831,7 +3090,6 @@ fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, probl
 }
 
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
-    configureCommandTrace(alloc);
     const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
         error.GoogleScopeMissing => blk: {
             try writeStderr(deps, "Google did not grant permission to run Gemini models on your Google AI Ultra plan.\n");
@@ -3022,6 +3280,7 @@ fn runGoogleLogout(alloc: Allocator, cfg: Config, deps: RunDeps, disconnect: boo
             }
             return .handled_success;
         }
+        retryKeptSignOuts(alloc, cfg, deps, .google);
         if (!key_deleted) try writeStdout(deps, "No Google Account session found.\n");
         return .handled_success;
     }
@@ -3034,6 +3293,7 @@ fn runGoogleLogout(alloc: Allocator, cfg: Config, deps: RunDeps, disconnect: boo
         try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
         return .handled_failure;
     };
+    retryKeptSignOuts(alloc, cfg, deps, .google);
     if (plan_deleted) try writeStdout(deps, "Signed out of Google AI Ultra plan on this device.\n");
     if (key_deleted) try writeStdout(deps, "Signed out of Google.\n");
     if (!plan_deleted and !key_deleted) try writeStdout(deps, "No Google API key found.\n");
@@ -3531,6 +3791,7 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
         .home = home,
         .workspace_root = workspace_root,
         .hosts = .{ .context = &hosts, .get = CliMcpHosts.get, .release = CliMcpHosts.release, .changed = CliMcpHosts.changed },
+        .agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT")),
         .kept_sign_outs = .{ .transport = cfg.gateway_provider.oauth_transport, .notice = wait_line.notice() },
     }, args);
     if (out.hungUp() or err.hungUp()) return error.TerminalHungUp;
@@ -3573,6 +3834,7 @@ const DepsWriter = struct {
 
     fn hungUpProbe(ctx: *const anyopaque) bool {
         const self: *const DepsWriter = @ptrCast(@alignCast(ctx));
+        if (self.quiet_after) |other| if (other.hungUp()) return true;
         return self.hungUp();
     }
 
@@ -3598,8 +3860,9 @@ const DepsWriter = struct {
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *DepsWriter = @alignCast(@fieldParentPtr("interface", w));
-        try self.emit(w.buffered());
+        const buffered = w.buffered();
         w.end = 0;
+        try self.emit(buffered);
         var n: usize = 0;
         for (data[0 .. data.len - 1]) |d| {
             try self.emit(d);
@@ -3674,6 +3937,32 @@ test "a deps writer whose pipe broke is not a hang-up" {
     try std.testing.expect(!writer.hungUp());
 }
 
+const BytesSeenBrokenPipe = struct {
+    bytes: usize = 0,
+
+    fn write(ctx: ?*anyopaque, bytes: []const u8) anyerror!void {
+        const self: *BytesSeenBrokenPipe = @ptrCast(@alignCast(ctx.?));
+        self.bytes += bytes.len;
+        return error.BrokenPipe;
+    }
+};
+
+test "a stdout deps writer whose flush failed keeps no bytes, so its next flush writes only new bytes" {
+    var seen: BytesSeenBrokenPipe = .{};
+    var out_buffer: [64]u8 = undefined;
+    const deps: RunDeps = .{ .stdout_ctx = &seen, .write_stdout = BytesSeenBrokenPipe.write };
+    var out: DepsWriter = .init(deps, .stdout, &out_buffer);
+
+    try out.interface.writeAll("hello");
+    try std.testing.expectError(error.WriteFailed, out.interface.flush());
+    try std.testing.expectEqual(@as(usize, 5), seen.bytes);
+    try std.testing.expectEqual(@as(usize, 0), out.interface.buffered().len);
+
+    try out.interface.writeAll("again");
+    try std.testing.expectError(error.WriteFailed, out.interface.flush());
+    try std.testing.expectEqual(@as(usize, 10), seen.bytes);
+}
+
 var deps_writer_calls: usize = 0;
 
 fn writeStdoutHangUpThenBrokenPipe(_: ?*anyopaque, _: []const u8) anyerror!void {
@@ -3690,6 +3979,36 @@ test "a deps writer keeps a hang-up when a later write breaks" {
     try std.testing.expectError(error.WriteFailed, writer.emit("again"));
     try std.testing.expectEqual(@as(usize, 2), deps_writer_calls);
     try std.testing.expect(writer.hungUp());
+}
+
+test "a stderr deps writer whose quiet_after partner hung up reports the hang-up to its caller" {
+    var recorder: StderrRecorder = .{};
+    var out_buffer: [64]u8 = undefined;
+    var err_buffer: [64]u8 = undefined;
+    const deps: RunDeps = .{ .write_stdout = writeStdoutHungUp, .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write };
+    var out: DepsWriter = .init(deps, .stdout, &out_buffer);
+    var err: DepsWriter = .init(deps, .stderr, &err_buffer);
+    err.quiet_after = &out;
+
+    try std.testing.expectError(error.WriteFailed, out.emit("listing"));
+    try std.testing.expect(!err.hungUp());
+    try std.testing.expect(DepsWriter.hungUpProbe(&err));
+    try err.emit("fx mod: something went wrong\n");
+    try std.testing.expectEqual(@as(usize, 0), recorder.bytes);
+    try std.testing.expect(DepsWriter.hungUpProbe(&err));
+}
+
+test "a stderr deps writer whose partner broke with a broken pipe does not report a hang-up" {
+    var recorder: StderrRecorder = .{};
+    var out_buffer: [64]u8 = undefined;
+    var err_buffer: [64]u8 = undefined;
+    const deps: RunDeps = .{ .write_stdout = writeStdoutBrokenPipe, .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write };
+    var out: DepsWriter = .init(deps, .stdout, &out_buffer);
+    var err: DepsWriter = .init(deps, .stderr, &err_buffer);
+    err.quiet_after = &out;
+
+    try std.testing.expectError(error.WriteFailed, out.emit("listing"));
+    try std.testing.expect(!DepsWriter.hungUpProbe(&err));
 }
 
 const McpCliAuthorization = struct {
@@ -3771,22 +4090,22 @@ fn writeUsageOrJsonError(
     }
 }
 
-fn parsedOptions(kind: TopLevelKind) ?[]const command_specs.OptionDoc {
+fn parsedOptions(kind: TopLevelKind) ?command_specs.PackedOptionList {
     return switch (kind) {
-        .status, .models, .permissions, .credits => &builtin_commands.json_only_options,
-        .doctor => &builtin_commands.doctor_options,
-        .slack => &command_specs.slack_options,
-        .sessions => &builtin_commands.sessions_options,
-        .login => &builtin_commands.login_options,
-        .logout => &builtin_commands.google_logout_options,
-        .usage => &builtin_commands.usage_options,
-        .upgrade => &builtin_commands.upgrade_options,
-        .workspace => &builtin_commands.workspace_options,
-        .hook => &builtin_commands.hook_parse_options,
-        .config => &builtin_commands.config_parse_options,
-        .session => &builtin_commands.session_options,
-        .acp => &builtin_commands.acp_options,
-        .pr, .issue => &builtin_commands.pr_options,
+        .status, .models, .permissions, .credits => builtin_commands.json_only_options,
+        .doctor => builtin_commands.doctor_options,
+        .slack => command_specs.packed_slack_options,
+        .sessions => builtin_commands.sessions_options,
+        .login => builtin_commands.login_options,
+        .logout => builtin_commands.google_logout_options,
+        .usage => builtin_commands.usage_options,
+        .upgrade => builtin_commands.upgrade_options,
+        .workspace => builtin_commands.workspace_options,
+        .hook => builtin_commands.hook_parse_options,
+        .config => builtin_commands.config_parse_options,
+        .session => builtin_commands.session_options,
+        .acp => builtin_commands.acp_options,
+        .pr, .issue => builtin_commands.pr_options,
         else => null,
     };
 }
@@ -4232,11 +4551,11 @@ fn writeLivePagingError(
 }
 
 const SessionConvertFlag = enum { json };
-const session_convert_flag_ids = cli_flags.idTable(SessionConvertFlag, &builtin_commands.sessions_convert_options);
+const session_convert_flag_ids = cli_flags.idTable(SessionConvertFlag, builtin_commands.sessions_convert_options);
 
 fn parseSessionConvertArgs(args: []const [:0]const u8) !output_contracts.OutputFormat {
     var format: output_contracts.OutputFormat = .text;
-    var parser: cli_flags.Parser = .init(&builtin_commands.sessions_convert_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.sessions_convert_options, args);
     while (parser.next() catch return error.InvalidLocalSurfaceArgs) |item| switch (item) {
         .positional => return error.InvalidLocalSurfaceArgs,
         .option => |match| switch (session_convert_flag_ids[match.index].?) {
@@ -4329,19 +4648,47 @@ fn runSessionDetail(
             if (tail == null) return writeSessionSummary(alloc, deps, page.summaries.items[0], format);
             return writeRootDetail(alloc, deps, &store, page.summaries.items[0].id, format, tail);
         },
-        .id => |id| {
-            const parsed = session_adapter.parseSessionTarget(id) catch |err| {
-                try writeLookupFailure(alloc, deps, "session", err, format);
-                return .handled_failure;
+        .current => {
+            const identity: child_env.Identity = .{
+                .session_id = io_mod.getenv(child_env.session_id_name),
+                .agent = io_mod.getenv(child_env.agent_name),
             };
-            switch (parsed) {
-                .session => return writeRootDetail(alloc, deps, &store, id, format, tail),
-                .agent => |address| return writeAgentDetail(alloc, deps, &store, id, address, format, tail),
-                .invalid => |problem| {
-                    try writeAgentAddressInvalid(alloc, deps, id, problem, format);
+            const named = child_env.sessionTarget(alloc, identity) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidSessionId => {
+                    try writeLookupFailure(alloc, deps, "session", err, format);
                     return .handled_failure;
                 },
-            }
+            };
+            const id = named orelse {
+                try writeLookupFailure(alloc, deps, "session", error.NotInFxSession, format);
+                return .handled_failure;
+            };
+            defer alloc.free(id);
+            return writeTargetDetail(alloc, deps, &store, id, format, tail);
+        },
+        .id => |id| return writeTargetDetail(alloc, deps, &store, id, format, tail),
+    }
+}
+
+fn writeTargetDetail(
+    alloc: Allocator,
+    deps: RunDeps,
+    store: *session_adapter.Store,
+    id: []const u8,
+    format: output_contracts.OutputFormat,
+    tail: ?usize,
+) !RunResult {
+    const parsed = session_adapter.parseSessionTarget(id) catch |err| {
+        try writeLookupFailure(alloc, deps, "session", err, format);
+        return .handled_failure;
+    };
+    switch (parsed) {
+        .session => return writeRootDetail(alloc, deps, store, id, format, tail),
+        .agent => |address| return writeAgentDetail(alloc, deps, store, id, address, format, tail),
+        .invalid => |problem| {
+            try writeAgentAddressInvalid(alloc, deps, id, problem, format);
+            return .handled_failure;
         },
     }
 }
@@ -4502,7 +4849,7 @@ fn resolveForkSource(
     alloc: Allocator,
     deps: RunDeps,
     store: *session_adapter.Store,
-    target: SessionDetailTarget,
+    target: SessionForkTarget,
     format: output_contracts.OutputFormat,
 ) !?[]u8 {
     switch (target) {
@@ -4559,6 +4906,9 @@ fn writeLookupFailure(
         },
         error.InvalidSessionId => {
             try writeStderr(deps, "fx session: invalid session id\n");
+        },
+        error.NotInFxSession => {
+            try writeStderr(deps, "fx session: " ++ not_in_fx_session_message ++ "\n");
         },
         error.SessionRecoveryNotNeeded => {
             try writeStderr(
@@ -4667,6 +5017,8 @@ fn commandFailureMessage(err: anyerror) ?[]const u8 {
     };
 }
 
+const not_in_fx_session_message = "FX_SESSION_ID is not set, so this command does not run in an fx session; use fx session last or fx session <id>";
+
 fn lookupFailureMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.NoSavedSessions => "no saved sessions for this workspace",
@@ -4675,6 +5027,7 @@ fn lookupFailureMessage(err: anyerror) ?[]const u8 {
         error.InvalidSessionFormat => "record is corrupt; run `fx doctor` for recovery guidance",
         error.UnsupportedSessionSchema => "record uses an unsupported session version",
         error.InvalidSessionId => "invalid session id",
+        error.NotInFxSession => not_in_fx_session_message,
         error.SessionRecoveryNotNeeded => "recovery was refused because the session has a valid commit boundary; resume it normally",
         error.SessionRecoveryBoundaryInvalid => "no exact trustworthy recovery boundary was found; the source was left unchanged",
         error.SessionBusy => "session is busy or the filesystem cannot provide the required lock",
@@ -4946,18 +5299,18 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
 }
 
 const AcpFlag = enum { permission_mode, ask, auto, full_access, yolo, provider, model, effort, fast, no_fast, ultrafast, no_ultrafast, log_file };
-const acp_flag_ids = cli_flags.idTable(AcpFlag, &builtin_commands.acp_options);
+const acp_flag_ids = cli_flags.idTable(AcpFlag, builtin_commands.acp_options);
 
 fn parseAcpArgs(alloc: Allocator, args: []const [:0]const u8, bad: *?BadAgentValue) !AcpOptions {
     var opts = AcpOptions{};
     errdefer opts.deinit(alloc);
-    var parser: cli_flags.Parser = .init(&builtin_commands.acp_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.acp_options, args);
     while (parser.next() catch return error.InvalidAcpArgs) |item| switch (item) {
         .positional => return error.InvalidAcpArgs,
         .option => |match| {
             const id = acp_flag_ids[match.index].?;
             if (agent_run_flags.fromId(id)) |flag| {
-                try applyAgentFlag(alloc, &opts.agent, flag, &builtin_commands.acp_options, match, bad);
+                try applyAgentFlag(alloc, &opts.agent, flag, builtin_commands.acp_options, match, bad);
                 continue;
             }
             switch (id) {
@@ -5128,6 +5481,15 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
         }
         return usage_failure;
     };
+    if (try cli_config.checkThemeValue(alloc, planned.patch)) |message| {
+        defer alloc.free(message);
+        if (opts.format == .json) {
+            try writeJsonCommandFailure(alloc, deps, "config", error.InvalidConfigValue, message);
+        } else {
+            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+        }
+        return usage_failure;
+    }
 
     var outcome = config_runtime.setUserPreferences(alloc, planned.patch) catch |err| {
         const message = try alloc.print("failed to save {s}/settings.json: {s}", .{ profile_paths.displayRoot(), cli_config.saveFailureReason(err) });
@@ -5166,7 +5528,7 @@ fn modelsListArgs(rest: []const [:0]const u8) []const [:0]const u8 {
 
 fn parseLocalSurfaceArgs(args: []const [:0]const u8) !LocalSurfaceOptions {
     var options = LocalSurfaceOptions{};
-    var parser: cli_flags.Parser = .init(&builtin_commands.json_only_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.json_only_options, args);
     while (parser.next() catch return error.InvalidLocalSurfaceArgs) |item| switch (item) {
         .positional => return error.InvalidLocalSurfaceArgs,
         .option => options.format = .json,
@@ -5180,11 +5542,11 @@ const DoctorOptions = struct {
     deep: bool = false,
 };
 const DoctorFlag = enum { json, fix, deep };
-const doctor_flag_ids = cli_flags.idTable(DoctorFlag, &builtin_commands.doctor_options);
+const doctor_flag_ids = cli_flags.idTable(DoctorFlag, builtin_commands.doctor_options);
 
 fn parseDoctorArgs(args: []const [:0]const u8) !DoctorOptions {
     var options = DoctorOptions{};
-    var parser: cli_flags.Parser = .init(&builtin_commands.doctor_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.doctor_options, args);
     while (parser.next() catch return error.InvalidLocalSurfaceArgs) |item| switch (item) {
         .positional => return error.InvalidLocalSurfaceArgs,
         .option => |match| switch (doctor_flag_ids[match.index].?) {
@@ -5207,6 +5569,7 @@ const DoctorProbes = struct {
     waiters: std.Io.Group = .init,
     mcp_statuses: []const mcp_runtime.Status = &.{},
     mcp_checked: bool = false,
+    hangup_watch: *StdoutHangupWatch,
 
     fn start(self: *DoctorProbes, cfg: Config, deps: RunDeps, snapshot: *const doctor_runtime.Snapshot, workspace_root: []const u8) !void {
         const probe_alloc = std.heap.c_allocator;
@@ -5222,25 +5585,28 @@ const DoctorProbes = struct {
                 self.mcp_statuses = try loaded_host.runtime.statuses(probe_alloc);
                 const exe_path = try self_exe.pathForReexec(probe_alloc);
                 defer self.server_children = self.processes.items.len;
-                self.servers = try doctor_probes.startServerChildren(probe_alloc, &self.waiters, &self.processes, self.mcp_statuses, exe_path, self.deadline, self.limit_ms, doctor_probes.serverCap());
+                self.servers = try doctor_probes.startServerChildren(probe_alloc, &self.waiters, &self.processes, self.mcp_statuses, exe_path, self.deadline, self.limit_ms, doctor_probes.serverCap(), &self.hangup_watch.hung_up);
                 self.mcp_checked = true;
             }
         }
         if (snapshot.in_git_repository and !builtin.is_test) {
-            self.gh = try doctor_probes.startGh(probe_alloc, &self.waiters, &self.processes);
+            self.gh = try doctor_probes.startGh(probe_alloc, &self.waiters, &self.processes, &self.hangup_watch.hung_up);
         }
     }
 
     fn startCatalog(self: *DoctorProbes, cfg: Config, deps: RunDeps, model: []const u8) !void {
         const probe_alloc = std.heap.c_allocator;
         const startup = try probe_alloc.create(startup_state.StartupState);
+        var sign_in_transport = self.hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
         startup.* = (if (cfg.auth_mode == .host_managed)
             deps.load_catalog_startup_state_with_auth_mode(probe_alloc, cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit, cfg.auth_mode, null, null)
         else
-            deps.load_startup_state(probe_alloc, cfg.gateway_provider.oauth_transport, cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit)) catch |err| {
+            deps.load_startup_state(probe_alloc, sign_in_transport.provider(), cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit)) catch |err| {
+            if (self.hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             debug_trace.logf("doctor", "provider check skipped: startup state failed err={s}", .{@errorName(err)});
             return;
         };
+        if (self.hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
         var available = cfg.provider_set;
         available.definitions = startup.configured_providers.definitions;
         const catalog = available.select(startup.provider).cli_model_catalog orelse return;
@@ -5256,7 +5622,7 @@ const DoctorProbes = struct {
     }
 
     fn wait(self: *DoctorProbes) ?std.posix.SIG {
-        return doctor_probes.wait(self.deadline, self.catalog, self.processes.items, &self.waiters, &self.servers);
+        return doctor_probes.wait(self.deadline, self.catalog, self.processes.items, &self.waiters, &self.servers, &self.hangup_watch.hung_up);
     }
 
     fn writeWaitNotice(self: *const DoctorProbes, alloc: Allocator, progress: *DoctorProgress, provider: model_provider.ProviderId, deadline_ms: i64) !void {
@@ -5319,27 +5685,44 @@ const LogoutWaitLine = struct {
     }
 };
 
+fn failIfLoginTerminalHungUp() error{TerminalHungUp}!void {
+    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+}
+
 fn retryKeptSignOuts(alloc: Allocator, cfg: Config, deps: RunDeps, provider: model_provider.ProviderId) void {
     const transport = cfg.gateway_provider.oauth_transport;
     switch (provider) {
         .codex => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.codex_kept };
-            _ = chatgpt_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Codex", chatgpt_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         .grok => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.grok_kept };
-            _ = grok_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Grok", grok_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         .google => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.google_kept };
-            _ = google_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Google", google_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         .gateway => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.fx_login_kept };
-            _ = login_flow.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Vercel", login_flow.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         else => {},
     }
+}
+
+fn writeDroppedKeptSignOuts(alloc: Allocator, deps: RunDeps, provider: []const u8, outcome: pending_revocation.RetryOutcome) void {
+    if (outcome.dropped == 0) return;
+    const notice: pending_revocation.DroppedNotice = .{ .count = outcome.dropped, .provider = provider };
+    const line = alloc.print("fx: {f}\n", .{notice}) catch |err| {
+        debug_trace.logf("auth", "dropped kept sign-outs not reported provider={s} count={d} err={s}", .{ provider, outcome.dropped, @errorName(err) });
+        return;
+    };
+    defer alloc.free(line);
+    writeStderr(deps, line) catch |err| {
+        debug_trace.logf("auth", "dropped kept sign-outs not reported provider={s} count={d} err={s}", .{ provider, outcome.dropped, @errorName(err) });
+    };
 }
 
 fn stderrIsTerminal() bool {
@@ -5400,8 +5783,11 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     defer snapshot.deinit(alloc);
     progress.clear();
 
+    var hangup_watch: StdoutHangupWatch = .{};
+    hangup_watch.start();
+    defer hangup_watch.stop();
     const deadline_ms = doctor_probes.deadlineMs();
-    var probes: DoctorProbes = .{ .deadline = io_mod.milliTimestamp() + deadline_ms, .limit_ms = deadline_ms };
+    var probes: DoctorProbes = .{ .deadline = io_mod.milliTimestamp() + deadline_ms, .limit_ms = deadline_ms, .hangup_watch = &hangup_watch };
     const started = probes.start(cfg, deps, &snapshot, workspace_root);
     probes.writeWaitNotice(alloc, &progress, snapshot.provider, deadline_ms) catch |err| {
         debug_trace.logf("doctor", "wait notice not written err={s}", .{@errorName(err)});
@@ -5412,7 +5798,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
         for (state_checks.items) |*entry| entry.deinit(alloc);
         state_checks.deinit(alloc);
     }
-    var stop: DoctorSessionStop = .{ .deadline = if (opts.deep) null else probes.deadline, .probes = if (opts.deep) null else &probes };
+    var stop: DoctorSessionStop = .{ .deadline = if (opts.deep) null else probes.deadline, .probes = if (opts.deep) null else &probes, .hung_up = &hangup_watch.hung_up };
     const state_options: doctor_runtime.StateOptions = .{
         .orphans = if (opts.fix) .remove else .count,
         .blobs = if (opts.deep) .hash else .exists,
@@ -5422,9 +5808,12 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     };
     const state_result: anyerror!void = if (opts.deep) {} else doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
     if (probes.wait()) |sig| doctor_probes.endBySignal(sig);
+    if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
     try started;
     try state_result;
     if (opts.deep) try doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
+    if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+    hangup_watch.stop();
     progress.clear();
 
     var probe_checks: std.ArrayList(doctor_runtime.Check) = .empty;
@@ -5464,11 +5853,12 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
 const DoctorSessionStop = struct {
     deadline: ?i64,
     probes: ?*DoctorProbes,
+    hung_up: *const std.atomic.Value(bool),
 
     fn requested(context: *anyopaque) bool {
         const self: *DoctorSessionStop = @ptrCast(@alignCast(context));
         if (self.probes) |probes| probes.servers.startMore(&probes.waiters, probes.deadline);
-        if (doctor_probes.stopRequested()) return true;
+        if (doctor_probes.stopRequested() or self.hung_up.load(.seq_cst)) return true;
         const deadline = self.deadline orelse return false;
         return io_mod.milliTimestamp() >= deadline;
     }
@@ -5544,11 +5934,11 @@ fn writeDoctorReport(alloc: Allocator, deps: RunDeps, snapshot: output_contracts
 }
 
 const UpgradeFlag = enum { channel, json };
-const upgrade_flag_ids = cli_flags.idTable(UpgradeFlag, &builtin_commands.upgrade_options);
+const upgrade_flag_ids = cli_flags.idTable(UpgradeFlag, builtin_commands.upgrade_options);
 
 fn parseUpgradeArgs(args: []const [:0]const u8, rejected_channel: *?[]const u8) !UpgradeOptions {
     var options = UpgradeOptions{};
-    var parser: cli_flags.Parser = .init(&builtin_commands.upgrade_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.upgrade_options, args);
     while (parser.next() catch return error.InvalidUpgradeArgs) |item| switch (item) {
         .positional => return error.InvalidUpgradeArgs,
         .option => |match| switch (upgrade_flag_ids[match.index].?) {
@@ -5574,7 +5964,7 @@ fn channelSavedLine(
 }
 
 const SessionListFlag = enum { live, all, limit, cursor, json };
-const session_list_flag_ids = cli_flags.idTable(SessionListFlag, &builtin_commands.sessions_options);
+const session_list_flag_ids = cli_flags.idTable(SessionListFlag, builtin_commands.sessions_options);
 
 fn sessionListArgs(rest: []const [:0]const u8) []const [:0]const u8 {
     if (rest.len > 0 and std.mem.eql(u8, rest[0], "ls")) return rest[1..];
@@ -5583,7 +5973,7 @@ fn sessionListArgs(rest: []const [:0]const u8) []const [:0]const u8 {
 
 fn parseSessionListArgs(args: []const [:0]const u8) !SessionListOptions {
     var options = SessionListOptions{};
-    var parser: cli_flags.Parser = .init(&builtin_commands.sessions_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.sessions_options, args);
     while (parser.next() catch return error.InvalidLocalSurfaceArgs) |item| switch (item) {
         .positional => return error.InvalidLocalSurfaceArgs,
         .option => |match| switch (session_list_flag_ids[match.index].?) {
@@ -5631,11 +6021,11 @@ test "fx sessions --live reads through the shared parser and names the paging fl
 }
 
 const UsageFlag = enum { period, json };
-const usage_flag_ids = cli_flags.idTable(UsageFlag, &builtin_commands.usage_options);
+const usage_flag_ids = cli_flags.idTable(UsageFlag, builtin_commands.usage_options);
 
 fn parseUsageArgs(args: []const [:0]const u8) !UsageOptions {
     var options = UsageOptions{};
-    var parser: cli_flags.Parser = .init(&builtin_commands.usage_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.usage_options, args);
     while (parser.next() catch return error.InvalidUsageArgs) |item| switch (item) {
         .positional => return error.InvalidUsageArgs,
         .option => |match| switch (usage_flag_ids[match.index].?) {
@@ -5692,7 +6082,7 @@ fn parseWorkspaceArgs(args: []const [:0]const u8) !WorkspaceOptions {
     var positional: [2][]const u8 = undefined;
     var positional_len: usize = 0;
     var options = WorkspaceOptions{};
-    var parser: cli_flags.Parser = .init(&builtin_commands.workspace_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.workspace_options, args);
     while (parser.next() catch return error.InvalidWorkspaceArgs) |item| switch (item) {
         .option => options.format = .json,
         .positional => |arg| {
@@ -5726,7 +6116,7 @@ fn parseWorkspaceArgs(args: []const [:0]const u8) !WorkspaceOptions {
 }
 
 const SessionFlag = enum { id, tail, json };
-const session_flag_ids = cli_flags.idTable(SessionFlag, &builtin_commands.session_options);
+const session_flag_ids = cli_flags.idTable(SessionFlag, builtin_commands.session_options);
 
 const session_tail_max = 1000;
 
@@ -5741,7 +6131,7 @@ fn parseSessionTargetArgs(args: []const [:0]const u8) error{InvalidSessionArgs}!
     var parsed: SessionTargetArgs = .{};
     var positional: ?[]const u8 = null;
     var id_flag: ?[]const u8 = null;
-    var parser: cli_flags.Parser = .initDashOperands(&builtin_commands.session_options, args);
+    var parser: cli_flags.Parser = .initDashOperands(builtin_commands.session_options, args);
     while (parser.next() catch return error.InvalidSessionArgs) |item| switch (item) {
         .positional => |arg| {
             if (positional != null) return error.InvalidSessionArgs;
@@ -5775,6 +6165,8 @@ fn parseSessionDetailArgs(
     const target = parsed.target orelse return options;
     options.target = if (!parsed.exact_id and std.mem.eql(u8, target, "last"))
         .last
+    else if (!parsed.exact_id and std.mem.eql(u8, target, "current"))
+        .current
     else
         .{ .id = try alloc.dupe(u8, target) };
     return options;
@@ -5877,16 +6269,16 @@ fn removedSpellingHint(err: anyerror) ?[]const u8 {
 }
 
 const WorkflowFlag = enum { permission_mode, ask, auto, full_access, yolo, provider, model, effort, fast, no_fast, ultrafast, no_ultrafast, provider_order, provider_strict, no_provider_strict, create };
-const workflow_flag_ids = cli_flags.idTable(WorkflowFlag, &builtin_commands.pr_options);
+const workflow_flag_ids = cli_flags.idTable(WorkflowFlag, builtin_commands.pr_options);
 
 fn parseWorkflowArgs(alloc: Allocator, args: []const [:0]const u8, bad: *?BadAgentValue) !WorkflowOptions {
     var opts: WorkflowOptions = .{};
     errdefer opts.agent.deinit(alloc);
-    var parser: cli_flags.Parser = .initPrefix(&builtin_commands.pr_options, args);
+    var parser: cli_flags.Parser = .initPrefix(builtin_commands.pr_options, args);
     while (parser.next() catch return error.InvalidWorkflowArgs) |item| {
         const id = workflow_flag_ids[item.option.index].?;
         if (agent_run_flags.fromId(id)) |flag| {
-            try applyAgentFlag(alloc, &opts.agent, flag, &builtin_commands.pr_options, item.option, bad);
+            try applyAgentFlag(alloc, &opts.agent, flag, builtin_commands.pr_options, item.option, bad);
             continue;
         }
         switch (id) {
@@ -6621,6 +7013,21 @@ test "parse session detail args owns string ids and frees through deinit" {
     try std.testing.expectError(error.InvalidSessionDetailArgs, parseSessionDetailArgs(std.testing.allocator, &.{@constCast("")}));
 }
 
+test "session detail args read current as this session, and --id current as an id" {
+    var current = try parseSessionDetailArgs(std.testing.allocator, &.{ "current", "--tail", "2", "--json" });
+    defer current.deinit(std.testing.allocator);
+    try std.testing.expectEqual(SessionDetailTarget.current, current.target.?);
+    try std.testing.expectEqual(@as(?usize, 2), current.tail);
+    try std.testing.expectEqual(output_contracts.OutputFormat.json, current.format);
+
+    var exact = try parseSessionDetailArgs(std.testing.allocator, &.{ "--id", "current" });
+    defer exact.deinit(std.testing.allocator);
+    switch (exact.target.?) {
+        .id => |value| try std.testing.expectEqualStrings("current", value),
+        else => return error.TestExpectedExactId,
+    }
+}
+
 test "session target flags keep the last --id and reject two targets" {
     var repeated = try parseSessionDetailArgs(std.testing.allocator, &.{ "--id=a", "--id", "last", "--json" });
     defer repeated.deinit(std.testing.allocator);
@@ -6660,7 +7067,7 @@ test "parse session detail args accepts explicit id flag" {
 
     try std.testing.expectEqual(output_contracts.OutputFormat.json, specific.format);
     switch (specific.target.?) {
-        .last => return error.TestExpectedExactResumeId,
+        .last, .current => return error.TestExpectedExactResumeId,
         .id => |id| try std.testing.expectEqualStrings("release.2026.06", id),
     }
 }
@@ -6673,7 +7080,7 @@ test "parse session detail args treats last after id flag as exact id" {
     defer specific.deinit(std.testing.allocator);
 
     switch (specific.target.?) {
-        .last => return error.TestExpectedExactResumeId,
+        .last, .current => return error.TestExpectedExactResumeId,
         .id => |id| try std.testing.expectEqualStrings("last", id),
     }
 }
@@ -7762,12 +8169,12 @@ test "CLI surface uses the supplied command catalog for parsing usage and help" 
             .{ .kind = .help, .usage = "guide" },
         } },
     };
-    const command_catalog = CommandCatalog{
+    const command_catalog = CommandCatalog.fromSpec(.{
         .specs = &specs,
         .description = "Injected command catalog.",
         .interactive_hint = "Injected interactive hint.",
         .help_groups = &help_groups,
-    };
+    });
 
     try std.testing.expectEqual(Command.help, parse(command_catalog, &.{@constCast("-?")}));
     switch (parse(command_catalog, &.{@constCast("start")})) {
@@ -8139,6 +8546,44 @@ test "runIfRequested explains a first argument that is neither a command nor a p
         try std.testing.expectEqual(usage_failure, result);
         try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
         try std.testing.expectEqualStrings("", capture.stdout.written());
+    }
+}
+
+test "with experimental.mods off, mod and mods are unknown words to parsing, help, and completion" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(Command.mod, std.meta.activeTag(parse(builtin_commands.topLevelRegistry(), &.{ @constCast("mod"), @constCast("list") })));
+
+    experiments.forceForTest(.mods, false);
+    defer experiments.forceForTest(.mods, true);
+    const dark = builtin_commands.topLevelRegistry();
+    for ([_][:0]const u8{ "mod", "mods" }) |word| {
+        try std.testing.expect(std.meta.activeTag(parse(dark, &.{ word, @constCast("list") })) != .mod);
+    }
+
+    var cfg = testConfig();
+    cfg.command_catalog = dark;
+    for ([_]struct { args: []const [:0]const u8, stderr: []const u8 }{
+        .{ .args = &.{ @constCast("mod"), @constCast("list") }, .stderr = "fx: put the prompt in quotes: fx \"mod list\"\n" },
+        .{ .args = &.{ @constCast("zzz"), @constCast("list") }, .stderr = "fx: put the prompt in quotes: fx \"zzz list\"\n" },
+        .{ .args = &.{ @constCast("mods"), @constCast("add"), @constCast("./x") }, .stderr = "fx: put the prompt in quotes: fx \"mods add ./x\"\n" },
+    }) |case| {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        try std.testing.expectEqual(usage_failure, try runIfRequestedWithDeps(alloc, case.args, cfg, capture.deps()));
+        try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
+    }
+
+    const help = try command_specs.renderTopLevelHelp(alloc, dark, 100, "0.0.0");
+    defer alloc.free(help);
+    try std.testing.expect(std.mem.find(u8, help, "mcp <command>") != null);
+    try std.testing.expect(std.mem.find(u8, help, "mod|mods") == null);
+
+    for ([_]completion.Shell{ .bash, .zsh, .fish }) |shell| {
+        var script: std.Io.Writer.Allocating = .init(alloc);
+        defer script.deinit();
+        try completion.writeScript(alloc, &script.writer, shell, dark, builtin_commands.launch_options);
+        try std.testing.expect(std.mem.find(u8, script.written(), "mcp") != null);
+        try std.testing.expect(std.mem.find(u8, script.written(), "mods") == null);
     }
 }
 
@@ -8896,7 +9341,7 @@ const ModelFetchProbe = struct {
             !std.mem.eql(u8, input.access.teamContext() orelse "", "team_123") or
             input.access.credentialSource() != .ai_gateway_api_key or
             !std.mem.eql(u8, input.endpoint, "/v1/models") or
-            input.cancel_flag != null)
+            input.cancel_flag == null or input.cancel_flag.?.load(.seq_cst))
         {
             return failure(input, .runtime);
         }
@@ -9029,6 +9474,27 @@ test "formatLoginProviderSwitchNotice formats cross-provider switches and return
 
     try std.testing.expectEqual(@as(?[]u8, null), try formatLoginProviderSwitchNotice(alloc, .google, .google, "gemini-4-hydrogen"));
     try std.testing.expectEqual(@as(?[]u8, null), try formatLoginProviderSwitchNotice(alloc, .gateway, .gateway, "spacexai/grok-4.7"));
+}
+
+test "formatLoginProviderSwitchNotice draws escapes in the model and provider names as text" {
+    const alloc = std.testing.allocator;
+    var named: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
+    const name = "lab\x1b]0;t\x07";
+    @memcpy(named.configured.bytes[0..name.len], name);
+    named.configured.len = name.len;
+
+    const to_named = (try formatLoginProviderSwitchNotice(alloc, .gateway, named, "acme/\x1b[31mred")).?;
+    defer alloc.free(to_named);
+    try std.testing.expectEqualStrings(
+        "New chats now use lab\\x1b]0;t\\x07 with acme/\\x1b[31mred. To go back, run fx provider gateway.",
+        to_named,
+    );
+    const from_named = (try formatLoginProviderSwitchNotice(alloc, named, .gateway, "acme/plain")).?;
+    defer alloc.free(from_named);
+    try std.testing.expectEqualStrings(
+        "New chats now use Vercel AI Gateway with acme/plain. To go back, run fx provider lab\\x1b]0;t\\x07.",
+        from_named,
+    );
 }
 
 test "activateProviderSelection reports switch notice when switching back to gateway from google and omits when unchanged" {

@@ -738,7 +738,7 @@ pub fn clearTranscript(self: anytype, alloc: Allocator) void {
         if (self.transcript_window) |*window| window.reset(alloc);
         if (comptime @hasDecl(@TypeOf(self.*), "discardTranscriptArchive")) self.discardTranscriptArchive();
     }
-    if (comptime @hasField(@TypeOf(self.*), "unpainted_resume_hold")) self.unpainted_resume_hold = false;
+    if (comptime @hasField(@TypeOf(self.*), "installed_flow_unwritten")) self.installed_flow_unwritten = false;
     for (self.notebook.folded_command_blocks.items) |*block| block.deinit(alloc);
     self.notebook.folded_command_blocks.clearRetainingCapacity();
     for (self.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
@@ -2936,6 +2936,8 @@ test "rewrite publication compatible append and same geometry status retain fast
         var source = try source_preparation.prepareRetentionSource(&runtime, alloc);
         defer source.deinit(alloc);
         runtime.transcript_commit_state = .{ .stable = .{
+            .history_catchup_pending = false,
+            .normal_buffer_recovery_pending = false,
             .flow = try alloc.dupe(u8, source.bytes),
             .retention_identity = try source_preparation.RetentionIdentity.capture(&runtime, alloc, &source),
             .visual_offset = 50,
@@ -3004,6 +3006,8 @@ fn checkRewritePublicationContinuation(command: bool, retire: bool) !void {
     var before = try source_preparation.prepareRetentionSource(&runtime, alloc);
     defer before.deinit(alloc);
     runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, before.bytes),
         .retention_identity = try source_preparation.RetentionIdentity.capture(&runtime, alloc, &before),
         .visual_offset = 0,
@@ -3078,7 +3082,7 @@ fn checkRewritePublicationContinuation(command: bool, retire: bool) !void {
 pub fn settleTranscriptPublication(self: anytype, alloc: Allocator, checkpoint: ?*build_checkpoint.BuildCheckpoint) !bool {
     try build_checkpoint.poll(checkpoint);
     const identity = self.committedRetentionIdentity() orelse return false;
-    if (identity.publication_entries.len == 0 or self.fullTranscriptActive() or self.notebook.pending_resume_source != null) return false;
+    if (identity.publication_entries.len == 0 or self.fullTranscriptActive()) return false;
     if (self.transcriptCommitDiagnostic().history_visual_offset < identity.publication_release_floor) return false;
     var before = (try self.prepareCommittedRetentionSourceInterruptible(alloc, checkpoint)) orelse return false;
     defer before.deinit(alloc);
@@ -3258,12 +3262,10 @@ pub fn retintEntriesForTheme(
     from: shared_theme.Theme,
     to: shared_theme.Theme,
 ) !void {
-    if (from.light == to.light) return;
-    try self.assertCanMutateTranscript();
-
     var token_buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
     const tokens = theme_retint.tokens(from, to, &token_buf);
     if (tokens.len == 0) return;
+    try self.assertCanMutateTranscript();
 
     var shadow = try cloneMutationState(self, alloc);
     defer shadow.deinit(alloc);

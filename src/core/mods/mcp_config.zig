@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const manifest = @import("manifest.zig");
 const mod_pins = @import("mod_pins.zig");
 const store = @import("store.zig");
@@ -72,7 +73,7 @@ pub fn writtenCommand(config: *const McpServerConfig) ?[]const u8 {
 }
 
 pub fn variableNames(alloc: Allocator, config: *const McpServerConfig) Allocator.Error![]const []const u8 {
-    var names: std.ArrayList([]const u8) = .empty;
+    var names: collections.List([]const u8) = .empty;
     if (writtenCommand(config)) |command| try templateNames(alloc, &names, command);
     for (config.args) |argument| try templateNames(alloc, &names, argument);
     for (config.env) |entry| try templateNames(alloc, &names, entry.value);
@@ -83,7 +84,7 @@ pub fn variableNames(alloc: Allocator, config: *const McpServerConfig) Allocator
     return names.items;
 }
 
-fn templateNames(alloc: Allocator, names: *std.ArrayList([]const u8), input: []const u8) Allocator.Error!void {
+fn templateNames(alloc: Allocator, names: *collections.List([]const u8), input: []const u8) Allocator.Error!void {
     var cursor: usize = 0;
     while (cursor < input.len) {
         const relative_start = std.mem.find(u8, input[cursor..], "${") orelse return;
@@ -101,7 +102,7 @@ fn templateNames(alloc: Allocator, names: *std.ArrayList([]const u8), input: []c
     }
 }
 
-fn addName(alloc: Allocator, names: *std.ArrayList([]const u8), name: []const u8) Allocator.Error!void {
+fn addName(alloc: Allocator, names: *collections.List([]const u8), name: []const u8) Allocator.Error!void {
     for (names.items) |existing| {
         if (std.mem.eql(u8, existing, name)) return;
     }
@@ -262,7 +263,7 @@ pub fn loadFromPinned(
     defer alloc.free(keep);
     @memset(keep, false);
 
-    var clashes: std.ArrayList(ModMcpClash) = .empty;
+    var clashes: collections.List(ModMcpClash) = .empty;
     errdefer {
         for (clashes.items) |*clash| clash.deinit(alloc);
         clashes.deinit(alloc);
@@ -286,7 +287,7 @@ pub fn loadFromPinned(
             if (std.mem.eql(u8, later.name, name)) clash_count += 1;
         }
         if (clash_count > 1) {
-            var mods_list: std.ArrayList([]u8) = .empty;
+            var mods_list: collections.List([]u8) = .empty;
             errdefer {
                 for (mods_list.items) |m| alloc.free(m);
                 mods_list.deinit(alloc);

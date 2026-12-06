@@ -9,7 +9,7 @@ pub const Store = struct {
     context: *anyopaque,
     vtable: *const VTable,
 
-    pub const Error = error{ FileNotFound, StoreFailed, OutOfMemory };
+    pub const Error = error{ FileNotFound, StoreFailed, SessionPersistenceUncertain, OutOfMemory };
 
     pub const VTable = struct {
         write: *const fn (context: *anyopaque, alloc: Allocator, name: []const u8, content: []const u8) Error!void,

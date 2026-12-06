@@ -1,8 +1,10 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const observation = @import("../agent/runtime/observation.zig");
 const mcp = @import("../../mcp/mcp.zig");
+const process_door = @import("process_door.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
@@ -204,7 +206,16 @@ const PendingLogout = struct {
     server: usize,
     request: *Request,
     deadline_ms: i64,
-    kept_token: ?[]u8 = null,
+    kept: ?KeptSignOut = null,
+};
+
+const KeptSignOut = struct {
+    token: []u8,
+    lease: kept_sign_outs.Lease,
+
+    fn deinit(k: KeptSignOut, gpa: Allocator) void {
+        secret.zeroAndFree(gpa, k.token);
+    }
 };
 
 const Request = struct {
@@ -222,6 +233,7 @@ const Request = struct {
     logout_kept: ?anyerror = null,
     logout_revocation: Logout.Revocation = .none,
     logout_retry_later: bool = false,
+    logout_failed_lease: kept_sign_outs.FailedLease = .hold,
     declined: bool = false,
     urls: std.ArrayList(UrlNeed) = .empty,
     url_phase: enum { none, consent, waiting } = .none,
@@ -691,7 +703,7 @@ pub const Runtime = struct {
         try r.pin_tracker.prepare(gpa, io, options.mod_pins, options.mods_root, local_engine.items, r.resolved.engine_server, r.resolved.servers, null);
         errdefer r.pin_tracker.deinit(gpa);
         const proxies = net_proxy.proxies();
-        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open } }, .{
+        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open }, .spawner = process_door.spawner }, .{
             .client = .{ .info = .{ .name = "fx", .version = options.client_version }, .capabilities = declaredCapabilities(options.questions) },
             .gate = mcp.core.engine.limitsFor(options.idle_ms),
             .judge = dropped_tools.judge(&r.gpa),
@@ -725,7 +737,7 @@ pub const Runtime = struct {
         r.calls.deinit(r.gpa);
         r.tool_waiters.deinit(r.gpa);
         r.logins.deinit(r.gpa);
-        for (r.logouts.items) |l| if (l.kept_token) |token| secret.zeroAndFree(r.gpa, token);
+        for (r.logouts.items) |l| if (l.kept) |kept| kept.deinit(r.gpa);
         r.logouts.deinit(r.gpa);
         r.refreshes.deinit(r.gpa);
         for (r.url_questions.items) |q| r.gpa.free(q.id);
@@ -880,8 +892,8 @@ pub const Runtime = struct {
         try r.submitOk(&req);
     }
 
-    pub fn logout(r: *Runtime, server: []const u8) Error!Logout {
-        var req: Request = .{ .kind = .{ .logout = server }, .alloc = r.gpa };
+    pub fn logout(r: *Runtime, server: []const u8, failed_lease: kept_sign_outs.FailedLease) Error!Logout {
+        var req: Request = .{ .kind = .{ .logout = server }, .alloc = r.gpa, .logout_failed_lease = failed_lease };
         try r.submitOk(&req);
         return .{ .kept = req.logout_kept, .revocation = req.logout_revocation, .retry_later = req.logout_retry_later };
     }
@@ -1165,7 +1177,7 @@ pub const Runtime = struct {
                 };
                 for (r.logouts.items, 0..) |l, k| if (l.request == target) {
                     _ = r.logouts.swapRemove(k);
-                    r.endLogout(l, false);
+                    r.endLogout(l, .unanswered);
                     break;
                 };
                 r.finish(req, .ok);
@@ -1255,14 +1267,14 @@ pub const Runtime = struct {
                 };
                 defer if (saved) |c| secret.zeroAndFree(r.gpa, c);
                 var held_token = try r.keepHeldSignOut(i);
-                defer if (held_token) |t| secret.zeroAndFree(r.gpa, t);
+                defer if (held_token) |kept| kept.deinit(r.gpa);
                 const revokes_saved = if (saved) |c| !r.holds(i, c) else false;
                 var saved_token = if (revokes_saved) r.keepSignOut(saved.?, s.url.?) else null;
-                defer if (saved_token) |t| secret.zeroAndFree(r.gpa, t);
+                defer if (saved_token) |kept| kept.deinit(r.gpa);
                 if (r.ensureCredentialStore().remove(r.gpa, s.credentialKey())) |_| {} else |err| switch (err) {
                     error.CredentialStoreUnreadable => {
-                        if (held_token) |t| kept_sign_outs.forget(r.gpa, r.ensureCredentialStore(), t);
-                        if (saved_token) |t| kept_sign_outs.forget(r.gpa, r.ensureCredentialStore(), t);
+                        if (held_token) |kept| kept_sign_outs.forget(r.gpa, r.ensureCredentialStore(), kept.token);
+                        if (saved_token) |kept| kept_sign_outs.forget(r.gpa, r.ensureCredentialStore(), kept.token);
                         return r.finish(req, .{ .failed = error.CredentialStoreUnreadable });
                     },
                     else => {
@@ -1284,14 +1296,15 @@ pub const Runtime = struct {
                 }
                 r.flags[i] = .{};
                 if (!r.engine.revoking(s.name)) {
-                    if (last.* != null) {
+                    if (last.*) |kept| {
                         req.logout_revocation = .unconfirmed;
                         req.logout_retry_later = true;
+                        kept_sign_outs.endSent(r.gpa, r.ensureCredentialStore(), kept.token, kept.lease, .refused, req.logout_failed_lease);
                     }
                     return r.finish(req, .ok);
                 }
                 req.logout_revocation = .unconfirmed;
-                try r.logouts.append(r.gpa, .{ .server = i, .request = req, .deadline_ms = r.nowMs() + revoke_wait_ms, .kept_token = last.* });
+                try r.logouts.append(r.gpa, .{ .server = i, .request = req, .deadline_ms = r.nowMs() + revoke_wait_ms, .kept = last.* });
                 last.* = null;
             },
         }
@@ -1384,7 +1397,7 @@ pub const Runtime = struct {
                 defer arena.deinit();
                 const words = (login_words.refusal(arena.allocator(), name, reason, .new) catch null) orelse "the server refused the new login";
                 var buffer: [login_words.max_failure_bytes]u8 = undefined;
-                const text = std.mem.print(&buffer, "{s}", .{words}) catch words[0..@min(words.len, buffer.len)];
+                const text = fmt_rt.bufPrint(&buffer, "{s}", .{words}) catch words[0..@min(words.len, buffer.len)];
                 r.engine.discardLogin(name) catch |err| debug_trace.logf("mcp", "MCP new login not forgotten server={s} err={s}", .{ name, @errorName(err) });
                 r.flags[i] = .{ .needs_login = true, .refused_new_ms = r.nowMs() };
                 r.endLogin(i);
@@ -1479,22 +1492,28 @@ pub const Runtime = struct {
         var k: usize = 0;
         while (k < r.logouts.items.len) {
             const l = r.logouts.items[k];
-            if (l.deadline_ms > now and r.engine.revoking(r.resolved.servers[l.server].name)) {
+            const name = r.resolved.servers[l.server].name;
+            const on_its_way = r.engine.revoking(name);
+            if (l.deadline_ms > now and on_its_way) {
                 k += 1;
                 continue;
             }
             _ = r.logouts.swapRemove(k);
-            const confirmed = if (r.engine.revocationAnswer(r.resolved.servers[l.server].name)) |status| status >= 200 and status < 300 else false;
-            r.endLogout(l, confirmed);
+            r.endLogout(l, sentEnd(r.engine.revocationAnswer(name), on_its_way));
         }
     }
 
-    fn endLogout(r: *Runtime, l: PendingLogout, confirmed: bool) void {
-        if (confirmed) l.request.logout_revocation = .confirmed;
-        if (l.kept_token) |token| {
-            if (confirmed) kept_sign_outs.forget(r.gpa, r.ensureCredentialStore(), token);
-            l.request.logout_retry_later = !confirmed;
-            secret.zeroAndFree(r.gpa, token);
+    fn sentEnd(answer: ?u16, on_its_way: bool) kept_sign_outs.SentEnd {
+        if (answer) |status| if (status >= 200 and status < 300) return .confirmed;
+        return if (on_its_way) .unanswered else .refused;
+    }
+
+    fn endLogout(r: *Runtime, l: PendingLogout, end: kept_sign_outs.SentEnd) void {
+        if (end == .confirmed) l.request.logout_revocation = .confirmed;
+        if (l.kept) |kept| {
+            kept_sign_outs.endSent(r.gpa, r.ensureCredentialStore(), kept.token, kept.lease, end, l.request.logout_failed_lease);
+            l.request.logout_retry_later = end != .confirmed;
+            kept.deinit(r.gpa);
         }
         r.finish(l.request, .ok);
     }
@@ -1693,7 +1712,7 @@ pub const Runtime = struct {
                         debug_trace.logf("mcp", "MCP elicitation answered cancel server={s} reason=no call can ask", .{name});
                         return r.answerOn(name, x.id, cancel);
                     };
-                    const json = try r.gpa.print("{{\"elicitation\":{{\"method\":\"elicitation/create\",\"params\":{s}}}}}", .{x.params});
+                    const json = try fmt_rt.allocPrint(r.gpa, "{{\"elicitation\":{{\"method\":\"elicitation/create\",\"params\":{s}}}}}", .{x.params});
                     var pending: Pending = .{ .name = r.resolved.servers[i].name, .server = r.ids[i], .json = json, .version = r.versionCopy(i), .reply = .{ .elicit = x.id } };
                     if (!r.offer(req, pending)) {
                         pending.deinit(r.gpa);
@@ -2095,7 +2114,7 @@ pub const Runtime = struct {
         if (r.loginFor(i) != null) {
             var buf: [320]u8 = undefined;
             const reason = if (successor != null and successor.?.held == null)
-                std.mem.print(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch "the MCP config changed before the browser came back"
+                fmt_rt.bufPrint(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch "the MCP config changed before the browser came back"
             else
                 "the MCP config changed before the browser came back";
             r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
@@ -2109,7 +2128,7 @@ pub const Runtime = struct {
                 continue;
             }
             _ = r.logouts.swapRemove(k);
-            r.endLogout(l, false);
+            r.endLogout(l, .unanswered);
         }
         r.endRefresh(i);
         r.endServerQuestions(i);
@@ -2192,7 +2211,7 @@ pub const Runtime = struct {
             const server = r.logins.items[0].server;
             const name = r.resolved.servers[server].name;
             var buf: [320]u8 = undefined;
-            const reason = std.mem.print(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch
+            const reason = fmt_rt.bufPrint(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch
                 "the MCP config changed before the browser came back; sign in again";
             r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
             r.endLogin(server);
@@ -2209,7 +2228,7 @@ pub const Runtime = struct {
         r.required.clearRetainingCapacity();
         for (r.tool_waiters.items) |w| r.finish(w.request, .{ .failed = error.Stopped });
         r.tool_waiters.clearRetainingCapacity();
-        for (r.logouts.items) |l| r.endLogout(l, false);
+        for (r.logouts.items) |l| r.endLogout(l, .unanswered);
         r.logouts.clearRetainingCapacity();
         for (r.refreshes.items) |*f| if (f.lock) |*l| l.release();
         r.refreshes.clearRetainingCapacity();
@@ -2553,8 +2572,8 @@ pub const Runtime = struct {
                 "HTTP+SSE servers are not supported"
             else
                 "servers of \"type\": \"acp\" are not supported: ACP v1 defines stdio, HTTP, and SSE"),
-            .missing_env => alloc.print("{s} is not set", .{s.missing orelse "a variable"}),
-            .invalid_env => alloc.print("{s} holds a line break or another character a header can't carry", .{s.missing orelse "a variable"}),
+            .missing_env => fmt_rt.allocPrint(alloc, "{s} is not set", .{s.missing orelse "a variable"}),
+            .invalid_env => fmt_rt.allocPrint(alloc, "{s} holds a line break or another character a header can't carry", .{s.missing orelse "a variable"}),
         };
     }
 
@@ -2639,7 +2658,7 @@ pub const Runtime = struct {
         try r.engine.refresh(r.resolved.servers[f.server].name);
     }
 
-    fn keepHeldSignOut(r: *Runtime, i: usize) !?[]u8 {
+    fn keepHeldSignOut(r: *Runtime, i: usize) !?KeptSignOut {
         const s = r.resolved.servers[i];
         var out: std.Io.Writer.Allocating = .init(r.gpa);
         defer {
@@ -2650,7 +2669,7 @@ pub const Runtime = struct {
         return r.keepSignOut(out.written(), s.url.?);
     }
 
-    fn keepSignOut(r: *Runtime, saved: []const u8, url: []const u8) ?[]u8 {
+    fn keepSignOut(r: *Runtime, saved: []const u8, url: []const u8) ?KeptSignOut {
         var arena: std.heap.ArenaAllocator = .init(r.gpa);
         defer arena.deinit();
         const found = kept_sign_outs.tokensOf(arena.allocator(), saved, url) catch |err| {
@@ -2661,11 +2680,12 @@ pub const Runtime = struct {
             debug_trace.logf("mcp", "MCP sign-out not kept reason=its login has no revocation endpoint fx may use", .{});
             return null;
         };
-        if (!kept_sign_outs.keep(r.gpa, r.ensureCredentialStore(), tokens)) return null;
-        return r.gpa.dupe(u8, tokens.refresh_token) catch {
+        const lease = kept_sign_outs.keep(r.gpa, r.ensureCredentialStore(), tokens) orelse return null;
+        const token = r.gpa.dupe(u8, tokens.refresh_token) catch {
             debug_trace.logf("mcp", "MCP kept sign-out not tracked reason=out of memory", .{});
             return null;
         };
+        return .{ .token = token, .lease = lease };
     }
 
     fn holds(r: *const Runtime, i: usize, saved: []const u8) bool {
@@ -2822,7 +2842,7 @@ fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u
         said = std.mem.trimEnd(u8, said[0..end], ends);
     }
     if (said.len == 0) return what;
-    return std.mem.print(buffer, "{s} ({s})", .{ what, said }) catch what;
+    return fmt_rt.bufPrint(buffer, "{s} ({s})", .{ what, said }) catch what;
 }
 
 test "a saved login taken back counts as the one from before a refusal only for a moment after it" {
@@ -4692,7 +4712,16 @@ test "held servers say why, and unknown names and stdio logins are refused" {
     try testing.expect((try r.tools(a, "nope", null)) == .unknown_server);
     try testing.expectError(error.Held, r.call(a, "off", "echo", null, null, null));
     try testing.expectError(error.NotHttp, r.login("fake", false));
-    try testing.expectError(error.UnknownServer, r.logout("nope"));
+    try testing.expectError(error.UnknownServer, r.logout("nope", .hold));
+}
+
+test "a logout's revocation is confirmed by a 2xx, refused once nothing sends it, and unanswered while it is on its way" {
+    try testing.expectEqual(kept_sign_outs.SentEnd.confirmed, Runtime.sentEnd(204, false));
+    try testing.expectEqual(kept_sign_outs.SentEnd.confirmed, Runtime.sentEnd(200, true));
+    try testing.expectEqual(kept_sign_outs.SentEnd.refused, Runtime.sentEnd(503, false));
+    try testing.expectEqual(kept_sign_outs.SentEnd.refused, Runtime.sentEnd(null, false));
+    try testing.expectEqual(kept_sign_outs.SentEnd.unanswered, Runtime.sentEnd(null, true));
+    try testing.expectEqual(kept_sign_outs.SentEnd.unanswered, Runtime.sentEnd(503, true));
 }
 
 test "a held call's URLs are opened only when the user accepted every one" {

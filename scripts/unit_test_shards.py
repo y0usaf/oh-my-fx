@@ -6,7 +6,8 @@ import re
 import sys
 from collections import defaultdict
 
-from scripts.zig_imports import display, import_paths
+from scripts import zig_facts, zig_text
+from scripts.zig_imports import WHITESPACE, display, string_value
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -69,21 +70,71 @@ OUTSIDE_FX_TESTS = {
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }
 
-_NAMED_TEST = re.compile(r'^[ \t]*test\s+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
+_NAMED_TEST = re.compile(rf'\n[ \t]*test{WHITESPACE}+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))')
+_TEST_LINE_STARTS = (" ", "\t", "t")
 
 
 def _named_tests(path: pathlib.Path) -> list[str]:
-    text = path.read_text(encoding="utf-8", errors="replace")
-    return [described or identifier for described, identifier in _NAMED_TEST.findall(text)]
+    return _named_tests_in(zig_text.read(path))
 
 
-def test_names(src: pathlib.Path = SRC) -> dict[str, list[str]]:
+def _named_tests_in(text: str) -> list[str]:
+    searched = "\n" + text if text[:1] in _TEST_LINE_STARTS else text
+    return [string_value(described) if "\\" in described else described or identifier for described, identifier in _NAMED_TEST.findall(searched)]
+
+
+_NOT_ZIG_LINE_BREAKS = {
+    "\u0085": "a next line character (U+0085)",
+    "\u2028": "a line separator (U+2028)",
+    "\u2029": "a paragraph separator (U+2029)",
+}
+_LONE_CARRIAGE_RETURN = re.compile(r"\r(?!\n)")
+
+
+def _line_breaks(shown: str, text: str) -> list[str]:
+    places = []
+    if not text.isascii():
+        places += [(at, name) for needle, name in _NOT_ZIG_LINE_BREAKS.items() if needle in text for at in _offsets(text, needle)]
+    if "\r" in text:
+        places += [(match.start(), "a carriage return that no line feed follows") for match in _LONE_CARRIAGE_RETURN.finditer(text)]
+    found = []
+    line, counted = 1, 0
+    for at, name in sorted(places):
+        line += text.count("\n", counted, at)
+        counted = at
+        found.append(
+            f"{shown}:{line}: holds {name}, which Python takes as a line break and Zig does not, "
+            "so a reader of src/ that used str.splitlines() or read_text() would misnumber the lines after it; remove it"
+        )
+    return found
+
+
+def _offsets(text: str, needle: str) -> list[int]:
+    places = []
+    at = text.find(needle)
+    while at != -1:
+        places.append(at)
+        at = text.find(needle, at + 1)
+    return places
+
+
+def _file_tests(path: pathlib.Path, shown: str, line_breaks: list[str] | None) -> list[str]:
+    text = zig_text.read(path)
+    if line_breaks is not None:
+        line_breaks += _line_breaks(shown, text)
+    return _named_tests_in(text)
+
+
+def test_names(src: pathlib.Path = SRC, line_breaks: list[str] | None = None) -> dict[str, list[str]]:
     names = {}
     for path in sorted(src.rglob("*.zig")):
         namespace = path.relative_to(src).with_suffix("").as_posix()
+        shown = f"src/{path.relative_to(src).as_posix()}"
         if namespace in OUTSIDE_FX_TESTS:
+            if line_breaks is not None:
+                line_breaks += _line_breaks(shown, zig_text.read(path))
             continue
-        found = _named_tests(path)
+        found = _file_tests(path, shown, line_breaks)
         if found:
             names[namespace] = found
     return names
@@ -152,12 +203,13 @@ def filters(files: dict[str, int], index: int, count: int) -> list[str]:
 
 def problems(files: dict[str, int], count: int, names: dict[str, list[str]] | None = None) -> list[str]:
     shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count)]
+    non_empty = [(i, shard) for i, shard in enumerate(shard_filters) if shard]
     found = []
     for namespace in files:
         prefix = test_name_prefix(namespace)
         for description in (names or {}).get(namespace, [""]):
             name = prefix + description
-            selecting = [i for i, shard in enumerate(shard_filters) if any(f in name for f in shard)]
+            selecting = [i for i, shard in non_empty if any(f in name for f in shard)]
             if len(selecting) != 1:
                 found.append(f"src/{namespace}.zig: test {name!r} is selected by shards {selecting}")
     for index, shard in enumerate(shard_filters):
@@ -191,11 +243,11 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
     path = src / IMPORTS_FILE
     if not path.is_file():
         return [f"src/{IMPORTS_FILE} is missing"]
-    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    text = zig_text.read(path)
     fix = f"run python3 -m scripts.unit_test_shards imports > src/{IMPORTS_FILE}"
     listed = _IMPORT_LINE.findall(text)
     found = []
-    bad_lines = [number for number, line in enumerate(text.splitlines(), 1) if not _ALLOWED_LINE.match(line)]
+    bad_lines = [number for number, line in enumerate(zig_text.lines(text), 1) if not _ALLOWED_LINE.match(line)]
     if bad_lines or len(_ANY_IMPORT.findall(text)) != len(listed):
         where = f" (line {bad_lines[0]})" if bad_lines else ""
         found.append(f"src/{IMPORTS_FILE} has an import or a line outside its list{where}: {fix}")
@@ -205,6 +257,9 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
             found.append(f"src/{IMPORTS_FILE} imports src/{name}, which is gone: {fix}")
         elif name not in test_paths:
             found.append(f"src/{IMPORTS_FILE} imports src/{name}, which has no named tests: {fix}")
+    left_out = sorted(test_paths - set(listed))
+    if left_out:
+        found.append(f"src/{IMPORTS_FILE} leaves out {len(left_out)} file(s) with named tests, such as src/{left_out[0]}: {fix}")
     return found
 
 
@@ -229,28 +284,29 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
     if not root_path.is_file():
         return set()
     src_resolved = src.resolve()
-    seen: set[pathlib.Path] = set()
-    queue = [root_path]
+    seen: set[pathlib.Path] = {root_path}
+    level = [root_path]
     reachable: set[str] = set()
-    while queue:
-        current = queue.pop()
-        if current in seen or not current.is_file():
-            continue
-        seen.add(current)
-        try:
-            reachable.add(current.relative_to(src_resolved).as_posix())
-        except ValueError:
-            continue
-        for _, rel in import_paths(current.read_text(encoding="utf-8", errors="replace")):
-            if not rel.endswith(".zig"):
-                continue
+    while level:
+        facts = zig_facts.read(src_resolved, [str(path) for path in level])
+        following = []
+        for current in level:
             try:
-                target = (current.parent / rel).resolve()
-                found = target not in seen and target.is_file()
-            except (OSError, ValueError):
+                reachable.add(current.relative_to(src_resolved).as_posix())
+            except ValueError:
                 continue
-            if found:
-                queue.append(target)
+            for _, rel in facts[str(current)].imports:
+                if not rel.endswith(".zig"):
+                    continue
+                try:
+                    target = (current.parent / rel).resolve()
+                    found = target not in seen and target.is_file()
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if found:
+                    seen.add(target)
+                    following.append(target)
+        level = following
     return reachable
 
 
@@ -261,7 +317,7 @@ def outside_problems(
     build_zig_text: str | None = None,
     ci_yml_text: str | None = None,
 ) -> list[str]:
-    build_text = BUILD_ZIG.read_text(encoding="utf-8") if build_zig_text is None else build_zig_text
+    build_text = zig_text.read(BUILD_ZIG) if build_zig_text is None else build_zig_text
     ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
     normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())
     ci_text = _without_comments(ci_text, _YAML_COMMENT)
@@ -307,10 +363,25 @@ def outside_problems(
     return found
 
 
+MAX_SHARD_DIGITS = 4
+MAX_SHARD_ERROR_PREVIEW = 40
+
+
+def error_preview(text: str) -> str:
+    if len(text) <= MAX_SHARD_ERROR_PREVIEW:
+        return text
+    return f"{text[:MAX_SHARD_ERROR_PREVIEW - 3]}..."
+
+
 def usage_error(argv: list[str]) -> str | None:
     numbers = argv[2:]
     if not all(re.fullmatch(r"-?[0-9]+", value) for value in numbers):
-        return f"the shard index and count must be whole numbers, not {' '.join(numbers)}"
+        return f"the shard index and count must be whole numbers, not {error_preview(' '.join(numbers))}"
+    if any(len(value.removeprefix("-")) > MAX_SHARD_DIGITS for value in numbers):
+        return (
+            f"the shard index and count must be at most {MAX_SHARD_DIGITS} digits, "
+            f"not {error_preview(' '.join(numbers))}"
+        )
     count = int(numbers[-1])
     if count < 1:
         return "the shard count must be at least 1"
@@ -335,9 +406,15 @@ def run(argv: list[str]) -> int:
             print(f"-Dtest-filter={value}")
         return 0
     if len(argv) == 3 and argv[1] == "check":
-        names = test_names()
+        line_breaks: list[str] = []
+        names = test_names(SRC, line_breaks)
         files = {namespace: len(found) for namespace, found in names.items()}
-        found = imports_problems(SRC, files) + outside_problems() + problems(files, int(argv[2]), names)
+        try:
+            outside = outside_problems()
+        except zig_facts.FactsError as error:
+            print(f"error: {display(str(error))}", file=sys.stderr)
+            return 2
+        found = line_breaks + imports_problems(SRC, files) + outside + problems(files, int(argv[2]), names)
         for line in found:
             print(display(line), file=sys.stderr)
         return 1 if found else 0

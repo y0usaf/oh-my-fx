@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const json_depth = @import("../shared/json_depth.zig");
@@ -44,8 +45,7 @@ pub fn call(
     token: mcp_call.Token,
     operation: wire.Operation,
 ) (CallError || std.Io.net.UnixAddress.ConnectError || std.Io.net.UnixAddress.InitError)!Reply {
-    const address = try std.Io.net.UnixAddress.init(socket_path);
-    const stream = try connect(io, &address, capability_mod.roomWaitMs());
+    const stream = try connect(io, socket_path, capability_mod.roomWaitMs());
     defer stream.close(io);
     var write_buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &write_buffer);
@@ -68,19 +68,33 @@ pub fn call(
 
 const full_queue_refuses = builtin.target.os.tag.isDarwin();
 
-fn connect(io: std.Io, address: *const std.Io.net.UnixAddress, wait_ms: u32) (std.Io.net.UnixAddress.ConnectError || error{FxBusy})!std.Io.net.Stream {
+const connect_pause_ms: u64 = 20;
+const max_connect_pause_ms: u64 = 500;
+
+fn connect(io: std.Io, socket_path: []const u8, wait_ms: u32) (std.Io.net.UnixAddress.ConnectError || std.Io.net.UnixAddress.InitError || error{FxBusy})!std.Io.net.Stream {
+    const address = try std.Io.net.UnixAddress.init(socket_path);
     if (comptime !full_queue_refuses) return address.connect(io);
     const started_ms = io_mod.awakeMilliTimestamp();
-    var pause_ms: u64 = 20;
+    var pause_ms = connect_pause_ms;
     while (true) {
         return address.connect(io) catch |err| {
             if (err != error.ConnectionRefused) return err;
-            if (io_mod.awakeMilliTimestamp() - started_ms >= wait_ms) return error.FxBusy;
-            io_mod.sleep(pause_ms * std.time.ns_per_ms);
-            pause_ms = @min(pause_ms * 2, 500);
+            if (!bridgeRuns(io, socket_path)) return err;
+            const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
+            if (waited_ms >= wait_ms) return error.FxBusy;
+            io_mod.sleep(@min(pause_ms, @as(u64, @intCast(@as(i64, wait_ms) - waited_ms))) * std.time.ns_per_ms);
+            pause_ms = @min(pause_ms * 2, max_connect_pause_ms);
             continue;
         };
     }
+}
+
+fn bridgeRuns(io: std.Io, socket_path: []const u8) bool {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const live_path = wire.livePath(&buffer, socket_path) orelse return true;
+    const live = std.Io.Dir.cwd().openFile(io, live_path, .{}) catch |err| return err != error.FileNotFound;
+    defer live.close(io);
+    return !(live.tryLock(io, .shared) catch return true);
 }
 
 fn readStdinArguments(arena: Allocator, file: std.Io.File) ![]const u8 {
@@ -103,14 +117,14 @@ fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]con
         if (!std.mem.eql(u8, raw, "-")) break :blk raw;
         break :blk readStdinArguments(arena, std.Io.File.stdin()) catch |e| switch (e) {
             error.StreamTooLong => {
-                try err.print("fx mcp call: the arguments on stdin are larger than {d} bytes.\n", .{wire.max_request_bytes});
+                try fmt_rt.print(err, "fx mcp call: the arguments on stdin are larger than {d} bytes.\n", .{wire.max_request_bytes});
                 return null;
             },
             else => return e,
         };
     };
     if (json_depth.exceedsDepth(arguments_json, wire.max_arguments_depth)) {
-        try err.print("fx mcp call: the arguments nest deeper than {d} levels.\n", .{wire.max_arguments_depth});
+        try fmt_rt.print(err, "fx mcp call: the arguments nest deeper than {d} levels.\n", .{wire.max_arguments_depth});
         return null;
     }
     if (!(try isJsonObject(arena, arguments_json))) {
@@ -391,7 +405,7 @@ fn repeatedValues(items: []const std.json.Value, key: []const u8, out: *[max_hin
 }
 
 fn unavailable(err: *Writer) !u8 {
-    try err.writeAll("fx mcp call: no running fx shell call to reach. It works only in a command that fx's shell tool runs, until that command ends.\n");
+    try err.writeAll("fx mcp call: no running fx shell command to reach. It works only in a command that fx's shell tool runs, until that command ends.\n");
     return exit.unavailable;
 }
 
@@ -419,7 +433,7 @@ fn isJsonObject(arena: Allocator, text: []const u8) Allocator.Error!bool {
     return value == .object;
 }
 
-test "fx mcp call outside a shell call reports it is unavailable" {
+test "fx mcp call outside a shell command reports it is unavailable" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var out: std.Io.Writer.Allocating = .init(arena_state.allocator());
@@ -427,7 +441,7 @@ test "fx mcp call outside a shell call reports it is unavailable" {
     if (io_mod.getenv(wire.socket_env) != null) return error.SkipZigTest;
     try std.testing.expectEqual(exit.unavailable, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .call = .{ .tool = "mcp_s_t", .arguments = null } }));
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
-    try std.testing.expect(std.mem.find(u8, err.written(), "no running fx shell call") != null);
+    try std.testing.expect(std.mem.find(u8, err.written(), "no running fx shell command") != null);
     try std.testing.expectEqual(exit.usage, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .call = .{ .tool = "mcp_s_t", .arguments = "[1]" } }));
     try std.testing.expectEqual(exit.unavailable, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .list = "linear" }));
 }
@@ -705,15 +719,55 @@ test "a shape summary of a million nested arrays says so, parses nothing, and al
     try std.testing.expect(counting.requested_bytes < 64 * 1024);
 }
 
+const TestBridgeDir = struct {
+    dir: []u8,
+    socket: []u8,
+    live: []u8,
+
+    fn make(io: std.Io) !TestBridgeDir {
+        var suffix: [8]u8 = undefined;
+        io.random(&suffix);
+        const dir = try std.testing.allocator.print("/tmp/fxmc-{s}", .{std.fmt.bytesToHex(suffix, .lower)});
+        errdefer std.testing.allocator.free(dir);
+        try std.Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+        const socket = try std.testing.allocator.print("{s}/s", .{dir});
+        errdefer std.testing.allocator.free(socket);
+        const live = try std.testing.allocator.print("{s}/{s}", .{ dir, wire.live_file });
+        return .{ .dir = dir, .socket = socket, .live = live };
+    }
+
+    fn remove(self: TestBridgeDir, io: std.Io) void {
+        std.Io.Dir.cwd().deleteTree(io, self.dir) catch {};
+        std.testing.allocator.free(self.live);
+        std.testing.allocator.free(self.socket);
+        std.testing.allocator.free(self.dir);
+    }
+};
+
+test "a socket that a killed fx left behind fails at once as unavailable, not busy after the wait" {
+    const io = std.testing.io;
+    const paths = try TestBridgeDir.make(io);
+    defer paths.remove(io);
+    {
+        const address = try std.Io.net.UnixAddress.init(paths.socket);
+        var listener = try address.listen(io, .{});
+        listener.deinit(io);
+    }
+    (try std.Io.Dir.cwd().createFile(io, paths.live, .{})).close(io);
+
+    const started_ms = io_mod.awakeMilliTimestamp();
+    try std.testing.expectError(error.ConnectionRefused, connect(io, paths.socket, 5_000));
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < 1_000);
+}
+
 test "where a full listen queue refuses a connection, the client connects again until there is room, or fails busy" {
     if (comptime !full_queue_refuses) return error.SkipZigTest;
     const io = std.testing.io;
-    var suffix: [8]u8 = undefined;
-    io.random(&suffix);
-    const path = try std.testing.allocator.print("/tmp/fxmc-{s}.sock", .{std.fmt.bytesToHex(suffix, .lower)});
-    defer std.testing.allocator.free(path);
-    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
-    const address = try std.Io.net.UnixAddress.init(path);
+    const paths = try TestBridgeDir.make(io);
+    defer paths.remove(io);
+    const live = try std.Io.Dir.cwd().createFile(io, paths.live, .{ .lock = .exclusive });
+    defer live.close(io);
+    const address = try std.Io.net.UnixAddress.init(paths.socket);
     var listener = try address.listen(io, .{ .kernel_backlog = 1 });
     defer listener.deinit(io);
     var queued: [8]?std.Io.net.Stream = @splat(null);
@@ -721,7 +775,7 @@ test "where a full listen queue refuses a connection, the client connects again 
     for (&queued) |*slot| slot.* = address.connect(io) catch break;
     try std.testing.expectError(error.ConnectionRefused, address.connect(io));
 
-    try std.testing.expectError(error.FxBusy, connect(io, &address, 100));
+    try std.testing.expectError(error.FxBusy, connect(io, paths.socket, 100));
 
     const Accepter = struct {
         fn run(server: *std.Io.net.Server) void {
@@ -732,6 +786,6 @@ test "where a full listen queue refuses a connection, the client connects again 
     };
     const accepter = try std.Thread.spawn(.{}, Accepter.run, .{&listener});
     defer accepter.join();
-    const stream = try connect(io, &address, 5_000);
+    const stream = try connect(io, paths.socket, 5_000);
     stream.close(io);
 }

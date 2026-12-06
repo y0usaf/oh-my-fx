@@ -841,8 +841,6 @@ fn expectConsistentSearchPage(
         var line_buffer: [64]u8 = undefined;
         const line = try std.mem.print(&line_buffer, "MCP description for \"{s}\"", .{name});
         const in_notice = if (result.notice) |notice| std.mem.find(u8, notice, line) != null else false;
-        const encoded = try encodeScalarAlloc(alloc, tool.description);
-        defer alloc.free(encoded);
         if (object.get("schema_loaded")) |flag| {
             try std.testing.expect(flag.bool);
             try std.testing.expect(object.get("context_limit") == null);
@@ -859,6 +857,8 @@ fn expectConsistentSearchPage(
             schema_bytes += selected.schema_json.len;
             loaded += 1;
         } else {
+            const encoded = try encodeScalarAlloc(alloc, tool.description);
+            defer alloc.free(encoded);
             const truncated = encoded.len > limits.mcp_description_bytes.effectiveBytes();
             try std.testing.expectEqual(truncated, object.get("context_limit") != null);
             try std.testing.expectEqual(truncated, in_notice);
@@ -868,14 +868,31 @@ fn expectConsistentSearchPage(
     try std.testing.expect(schema_bytes <= limits.mcp_selected_schema_bytes.effectiveBytes());
 }
 
+fn fuzzTextSeed(comptime piece: []const u8, comptime repeats: u16) [3]@import("fuzz_seed").Read {
+    const at = for (fuzz_text_pieces, 0..) |known, i| {
+        if (std.mem.eql(u8, known, piece)) break i;
+    } else @compileError("not a fuzz text piece: " ++ piece);
+    return .{ .{ .int = piece.len * repeats }, .{ .int = at }, .{ .int = repeats } };
+}
+
 test "MCP search pages agree with the schemas they load under fuzzed tools and limits" {
-    try std.testing.fuzz({}, fuzzSearchPage, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "\x03\x01\x08\x00\x00\x08\x00\x00\x08\x00\x00",
-            "\x06\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-        }) ++ @import("fuzz_corpus").mcp_search_page.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const Read = fuzz_seed.Read;
+    const default_limit = [_]Read{.{ .int = 1 }};
+    const wide_tool = comptime [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("\x01", 1);
+    const seeds = [_][]const u8{
+        "",
+        fuzz_seed.encode(&([_]Read{ .{ .int = 3 }, .{ .int = 1 } } ++ fuzzTextSeed("</tool>", 3) ++
+            [_]Read{.{ .int = 0 }} ++ fuzzTextSeed("\u{1f600}", 30) ++
+            [_]Read{.{ .int = 500 }} ++ fuzzTextSeed("word ", 40) ++
+            [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("&amp;", 200) ++
+            [_]Read{ .{ .int = 3 }, .{ .int = 64 } } ++ default_limit ++ [_]Read{ .{ .int = 3 }, .{ .int = 300 }, .{ .int = 0 }, .{ .int = 3 } })),
+        fuzz_seed.encode(&([_]Read{ .{ .int = 6 }, .{ .int = 0 } } ++
+            wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++
+            [_]Read{ .{ .int = 3 }, .{ .int = 5 }, .{ .int = 3 }, .{ .int = 2000 }, .{ .int = 3 }, .{ .int = 0 } } ++ default_limit ++ [_]Read{.{ .int = 20 }})),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzSearchPage, &seeds);
+    try std.testing.fuzz({}, fuzzSearchPage, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_search_page.*) });
 }
 
 fn searchWithArguments(f: *const SearchFixture, alloc: Allocator, limits: context_limits.Values) !tool_mcp_runtime.SearchResult {

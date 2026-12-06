@@ -76,6 +76,15 @@ pub fn holdStart(child_id: []const u8, cancel: *const std.atomic.Value(bool)) vo
     }
 }
 
+pub var test_start_wait_begins: if (builtin.is_test) ?*const fn (child_id: []const u8) void else void = if (builtin.is_test) null else {};
+
+pub fn startWaitBegins(child_id: []const u8) void {
+    if (comptime build_options.libfx) return;
+    if (builtin.is_test) {
+        if (test_start_wait_begins) |hook| hook(child_id);
+    }
+}
+
 pub fn waitLimitMs() u64 {
     if (comptime build_options.libfx) return default_wait_limit_ms;
     if (builtin.is_test) return test_wait_limit_ms orelse default_wait_limit_ms;

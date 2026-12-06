@@ -11,6 +11,9 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const host_mod = @import("../hosts/host.zig");
 const command_contract = @import("../execution/command_contract.zig");
 const command_environment = @import("../execution/command_environment.zig");
+const child_env = @import("../child_env/child_env.zig");
+const session_layout = @import("../session/session_layout.zig");
+const self_exe = @import("../shared/self_exe.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -228,6 +231,7 @@ pub const Context = struct {
     mcp_review_schema_json: ?[]const u8 = null,
     mcp_access: tool_mcp_runtime.Access = .unrestricted,
     mcp_input_responder: ?tool_mcp_runtime.InputResponder = null,
+    mcp_call_agent: ?mcp_call_capability.AgentCapability = null,
     mcp_progress_ctx: ?*anyopaque = null,
     on_mcp_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
     tool_progress_ctx: ?*anyopaque = null,
@@ -262,6 +266,15 @@ pub const Context = struct {
         .kind = .interactive,
         .workspace_root = "",
     },
+    program_identity: ?child_env.Identity = null,
+    agent_trace: ?agent_stream_provider.AgentTrace = null,
+
+    pub fn programIdentity(self: Context) child_env.Identity {
+        var identity = self.program_identity orelse child_env.Identity{ .session_id = self.lifecycle_scope.session_id };
+        identity.parent_session_id = session_layout.outerChat();
+        identity.executable = self_exe.programPath();
+        return identity;
+    }
 
     pub fn admissionInput(self: Context) tool_admission.Input {
         const observer = self.observer orelse if (self.permission_review_turn) |review| review.observer else null;
@@ -341,17 +354,22 @@ pub const Context = struct {
 
     fn admissionAutoClassifier(self: Context) permission_auto_classifier.Classifier {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
-        const provider = self.permission_reviewer_provider orelse
+        const reviewer = self.permission_reviewer_provider orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
+        return permission_auto_classifier.Classifier.withProvider(self.provider, reviewer, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
             .tenant = self.gateway_team,
             .endpoint = self.gateway_chat_url,
             .reviewer_model = self.reviewer_model,
+            .gateway_routing = self.gatewayRouting(),
             .cancel_flag = self.cancel_flag,
         });
+    }
+
+    pub fn gatewayRouting(self: *const Context) model_capabilities.GatewayRouting {
+        return .on(self.provider, self.provider_order, self.provider_strict);
     }
 };
 
@@ -922,6 +940,12 @@ fn executeRegisteredTool(
     };
     if (ctx.mcp_ctx != null and ctx.mcp_call_tool != null) {
         dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
+        dispatch_ctx.mcp_call_agent = ctx.mcp_call_agent;
+        dispatch_ctx.mcp_call_root_user_intent_context = ctx.root_user_intent_context;
+        dispatch_ctx.mcp_call_row = if (ctx.output_chunk_lifecycle_id) |id|
+            .{ .shell_call = id, .group = ctx.output_chunk_presentation_group_id }
+        else
+            null;
     }
     if (builtin_tools_built) dispatch_ctx.toolbox_run = toolbox_run.capability();
     const runtime_provider = if (registry.lookup(call.name)) |tool|
@@ -991,11 +1015,11 @@ fn executeRegisteredTool(
 
 const McpCallBridgeState = struct {
     runtime: Context,
+    prompt_later: bool = false,
 
     fn capability(self: *McpCallBridgeState) mcp_call_capability.Capability {
         return .{
             .context = @ptrCast(self),
-            .agent = bridgeAgent(self.runtime.lifecycle_scope),
             .authorize_fn = authorizeBridgeCall,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
@@ -1003,9 +1027,18 @@ const McpCallBridgeState = struct {
     }
 };
 
-fn bridgeAgent(scope: hooks.Scope) []const u8 {
-    if (scope.kind != .subagent) return "";
-    return scope.session_id orelse "subagent";
+pub const BridgeContext = struct {
+    ctx: Context,
+    prompt_later: bool = false,
+};
+
+pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_call_capability.Opening) Allocator.Error!mcp_call_capability.Capability {
+    const state = try arena.create(McpCallBridgeState);
+    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later };
+    state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
+    state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
+    state.runtime.root_user_intent_context = opening.root_user_intent_context;
+    return state.capability();
 }
 
 fn authorizeBridgeCall(
@@ -1028,6 +1061,7 @@ fn authorizeBridgeCall(
     return switch (try checkNestedCall(ctx, arena, call, resolved)) {
         .allow => .{ .allow = .{ .binding = resolved.mcp_binding } },
         .deny => |why| .{ .deny = why },
+        .needs_person => |why| if (state.prompt_later) .needs_turn else .{ .deny = why },
     };
 }
 
@@ -1054,6 +1088,7 @@ fn noMcpToolText(arena: Allocator, tool: []const u8) Allocator.Error![]const u8 
 const NestedCheck = union(enum) {
     allow: Context,
     deny: []const u8,
+    needs_person: []const u8,
 };
 
 fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mcp_runtime.SelectedTool) !NestedCheck {
@@ -1083,6 +1118,13 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         return .{ .allow = check };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
+    if (outcome.decision == .permission_required) return .{ .needs_person = try tool_result_errors.permissionDenialText(
+        arena,
+        call.name,
+        .permission_required,
+        if (outcome.auto_review_result) |result| result.rationale else null,
+        outcome.auto_review_failure,
+    ) };
     const reason = outcome.denial_reason orelse outcome.decision.denialReason() orelse .user_denied;
     return .{ .deny = try tool_result_errors.permissionDenialText(
         arena,
@@ -1250,6 +1292,7 @@ fn runBridgeCall(
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
+    if (cancel.load(.acquire)) return bridge_call_cancelled;
     const row = BridgeCallRow.start(state.runtime, arena, request_id, tool, arguments_json);
     const outcome = callBridgeTool(state.runtime, arena, request_id, tool, arguments_json, allowed, cancel) catch |err| {
         if (row) |value| value.finish(arena, if (cancel.load(.acquire)) .cancelled else .failed);
@@ -1319,6 +1362,8 @@ const BridgeCallRow = struct {
     }
 };
 
+const bridge_call_cancelled: mcp_call_capability.CallOutcome = .{ .status = .failed, .bytes = "The call was cancelled before it was sent. Nothing ran." };
+
 const server_room_pause_ms: u32 = 250;
 const max_server_room_pause_ms: u32 = 2000;
 
@@ -1349,6 +1394,7 @@ fn callBridgeToolWithin(
     const started_ms = io_mod.awakeMilliTimestamp();
     var pause_ms = server_room_pause_ms;
     const answer = while (true) {
+        if (cancel.load(.acquire)) return bridge_call_cancelled;
         break call_tool(runtime, arena, tool, arguments_json, mcp_call_capability.max_result_bytes, .{
             .observer = ctx.observer,
             .call_id = request_id,
@@ -1496,31 +1542,45 @@ test "a bridge call its MCP server has no room for goes again once there is room
     try std.testing.expect(std.mem.find(u8, busy.bytes, "waited 600 ms for room. Nothing ran") != null);
     try std.testing.expect(always.sends >= 2 and always.sends <= 4);
 
+    const sends_before_cancel = always.sends;
     cancel.store(true, .release);
     const cancelled = try callBridgeToolWithin(full_runtime.context(), arena, "fx-mcp-call-3", "mcp_fs_read", "{}", .{}, &cancel, 60_000);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, cancelled.status);
+    try std.testing.expectEqual(sends_before_cancel, always.sends);
 }
 
-test "a subagent's bridge capability names the same agent on each of its turns, and never its parent or another subagent" {
-    var runtime = TestRuntime{};
-    defer runtime.deinit(std.testing.allocator);
-    const workspace = runtime.workspace_root;
-    var first_turn = McpCallBridgeState{ .runtime = runtime.context() };
-    first_turn.runtime.lifecycle_scope = .{ .kind = .subagent, .workspace_root = workspace, .session_id = "child-a", .subagent_id = 1 };
-    var later_turn = first_turn;
-    later_turn.runtime.lifecycle_scope.subagent_id = 2;
-    var other = first_turn;
-    other.runtime.lifecycle_scope.session_id = "child-b";
-    var parent = McpCallBridgeState{ .runtime = runtime.context() };
-    parent.runtime.lifecycle_scope = .{ .kind = .ask, .workspace_root = workspace, .session_id = "parent" };
+test "a bridge call cancelled before it starts sends nothing and shows no row" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Rows = struct {
+        events: usize = 0,
 
-    try std.testing.expectEqualStrings(first_turn.capability().agent, later_turn.capability().agent);
-    try std.testing.expect(!std.mem.eql(u8, first_turn.capability().agent, other.capability().agent));
-    try std.testing.expect(!std.mem.eql(u8, first_turn.capability().agent, parent.capability().agent));
-    try std.testing.expectEqualStrings("", parent.capability().agent);
-    var unnamed = first_turn;
-    unnamed.runtime.lifecycle_scope.session_id = null;
-    try std.testing.expect(!std.mem.eql(u8, unnamed.capability().agent, parent.capability().agent));
+        fn push(raw: *anyopaque, _: types.ToolLifecycleEvent) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.events += 1;
+        }
+
+        fn save(raw: *anyopaque, _: types.BridgeCallRecord) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.events += 1;
+        }
+    };
+    var rows: Rows = .{};
+    var room: McpFixture.FullContext = .{ .full_sends = 0 };
+    var runtime = TestRuntime{ .mcp_ctx = @ptrCast(&room), .mcp_call_tool = McpFixture.callWhenRoom };
+    defer runtime.deinit(std.testing.allocator);
+    var ctx = runtime.context();
+    ctx.nested_tool_lifecycle = .{ .context = @ptrCast(&rows), .push_fn = Rows.push, .save_bridge_call_fn = Rows.save };
+    ctx.output_chunk_lifecycle_id = .{ .turn_id = 4, .call_id = "shell-call-1" };
+    var state = McpCallBridgeState{ .runtime = ctx };
+    var cancel: std.atomic.Value(bool) = .init(true);
+
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-1", "mcp_fs_read", "{}", .{}, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "Nothing ran.") != null);
+    try std.testing.expectEqual(@as(usize, 0), room.sends);
+    try std.testing.expectEqual(@as(usize, 0), rows.events);
 }
 
 fn expectBridgeNameQuoted(message: []const u8) !void {
@@ -2081,6 +2141,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .monitors = ctx.monitors,
         .command_artifact_dir = ctx.command_artifact_dir,
         .terminal_owner_session_id = ctx.lifecycle_scope.session_id,
+        .program_identity = ctx.programIdentity(),
         .terminal_transport_role = switch (ctx.lifecycle_scope.kind) {
             .interactive, .subagent => .interactive,
             .ask => .headless,
@@ -2214,6 +2275,7 @@ fn executeVisionProvider(
     const execution = executeVisionRequest(
         state,
         dispatch_ctx.allocator,
+        dispatch_ctx.scratch_allocator,
         request.*,
         dispatch_ctx.execution_authority orelse {
             state.execution_error = error.InvalidVisionExecutionAuthority;
@@ -2233,10 +2295,12 @@ fn executeVisionProvider(
 fn executeVisionRequest(
     state: *VisionProviderState,
     alloc: Allocator,
+    scratch: Allocator,
     request: tool_contracts.vision.VisionRequest,
     authority: command_admission.ToolExecutionAuthority,
 ) !ToolExecutionResult {
     const config: vision_executor.Config = .{
+        .scratch_allocator = scratch,
         .observer = state.runtime.observer,
         .parent_call_id = if (state.runtime.output_chunk_lifecycle_id) |id| id.call_id else null,
         .stream_provider = state.runtime.agent_stream_provider,
@@ -2244,10 +2308,12 @@ fn executeVisionRequest(
         .credential_source = state.runtime.credential_source,
         .gateway_team = state.runtime.gateway_team,
         .session_id = state.runtime.lifecycle_scope.session_id,
+        .agent_trace = state.runtime.agent_trace,
         .retry_count = state.runtime.gateway_retry_count,
         .cancel_flag = state.runtime.cancel_flag,
         .trace_ctx = .{},
         .output_limit = state.runtime.context_limits.image_adapter_output_bytes,
+        .gateway_routing = state.runtime.gatewayRouting(),
         .model = if (state.runtime.provider == .gateway)
             token_pass_team.modelForSideCall(.vision, state.runtime.model, image_provider.default_model)
         else
@@ -2628,6 +2694,7 @@ fn toolRunCommand(
         .timeout_started_ms = timeout.started_ms,
         .command_artifact_capability = ctx.session_child_capability,
         .command_artifact_dir = ctx.command_artifact_dir,
+        .identity = ctx.programIdentity(),
     }, arena, route) catch |err| {
         if (err == error.TimeoutExpired) {
             return finishCommandToolResult(
@@ -3101,7 +3168,7 @@ const SubagentApprovalCheck = struct {
         };
         return switch (try checkNestedCall(ctx, arena, check_call, null)) {
             .allow => null,
-            .deny => |message| message,
+            .deny, .needs_person => |message| message,
         };
     }
 };
@@ -3850,6 +3917,31 @@ test "admission input represents prompt capability directly" {
     ctx.permission_prompter = .{ .context = &rt, .request_fn = unexpectedTestPrompt };
     const admission = ctx.admissionInput();
     try std.testing.expect(admission.permission_prompter != null);
+}
+
+fn unexpectedTestReview(
+    _: ?*anyopaque,
+    _: Allocator,
+    _: permission_auto_classifier.ProviderInput,
+    _: permission_auto_classifier.ReviewRequest,
+) anyerror!permission_auto_classifier.ParseOutcome {
+    return error.TestUnexpectedReview;
+}
+
+test "a safety review never gets a sign-in its provider does not take" {
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    var ctx = rt.context();
+    ctx.permission_reviewer_provider = .{ .review_fn = unexpectedTestReview };
+    ctx.credential_source = .chatgpt_subscription;
+
+    ctx.provider = .gateway;
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn != unexpectedTestReview);
+    const refused = try ctx.admissionInput().auto_classifier.review(std.testing.allocator, undefined);
+    try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing }, refused);
+
+    ctx.provider = .codex;
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn == unexpectedTestReview);
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
@@ -8775,8 +8867,9 @@ fn visionProviderParseAllocationCount(provider_json: []const u8) !usize {
         .{ .resize_fail_index = 0 },
     );
     const alloc = probe.allocator();
-    const parsed = try tool_contracts.vision.parse_vision_provider_result(
+    const parsed = try tool_contracts.vision.parse_vision_provider_result_with_scratch(
         alloc,
+        std.testing.allocator,
         provider_json,
         provider_json.len,
     );
@@ -9526,7 +9619,24 @@ const HeldShellCall = struct {
     }
 };
 
-fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: []const u8) !mcp_call_wire.Status {
+const TestBridgeAgent = struct {
+    rt: *TestRuntime,
+    grants: []const PermissionGrant,
+
+    fn capability(self: *TestBridgeAgent) mcp_call_capability.AgentCapability {
+        return .{ .context = @ptrCast(self), .id = 900, .open_fn = open };
+    }
+
+    fn open(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
+        const self: *TestBridgeAgent = @ptrCast(@alignCast(raw));
+        var ctx = self.rt.context();
+        ctx.permission_grants = self.grants;
+        ctx.session_grants = self.grants;
+        return openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+    }
+};
+
+fn nestedBridgeStatus(rt: *TestRuntime, start_grants: []const PermissionGrant, call_grants: []const PermissionGrant, tool: []const u8) !mcp_call_wire.Status {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9553,6 +9663,8 @@ fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: [
     defer managed.deinit();
     var ctx = rt.context();
     ctx.managed_executions = &managed;
+    var agent: TestBridgeAgent = .{ .rt = rt, .grants = start_grants };
+    ctx.mcp_call_agent = agent.capability();
     const command_ctx = try tool_admission.runCommandContext(ctx.admissionInput(), arena, call);
     var held = HeldShellCall{
         .ctx = ctx,
@@ -9561,7 +9673,7 @@ fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: [
             .result_allocator = call_arena.allocator(),
             .call = call,
             .authority = .{ .run_command = .{ .shell_allowed = .{ .fingerprint = .init(command_ctx), .source = .configured_rule } } },
-            .session_grants = grants,
+            .session_grants = start_grants,
             .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
             .max_tool_result_bytes = ctx.max_tool_result_bytes,
         },
@@ -9582,6 +9694,7 @@ fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: [
         socket_path = lines.next() orelse continue;
         token = mcp_call_wire.parseToken(lines.next() orelse continue);
     }
+    agent.grants = call_grants;
     const reply = try mcp_call_client.call(arena, std.testing.io, socket_path, token.?, .{ .call = .{ .tool = tool, .arguments_json = "{}" } });
     return reply.header.status;
 }
@@ -9594,7 +9707,7 @@ const mcp_call = @import("../mcp_host/mcp_call.zig");
 const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
 const mcp_call_wire = @import("../mcp_host/mcp_call_wire.zig");
 
-test "a command's fx mcp call is checked against the approvals its tool call began with" {
+test "a command's fx mcp call is checked against the approvals its agent has when the call comes" {
     if (comptime !mcp_call_capability.supported) return error.SkipZigTest;
     const echo = [_]PermissionGrant{.{ .tool_name = @constCast("mcp_fixture_echo"), .target_path = @constCast("mcp_fixture_echo"), .shell_epoch = 0 }};
     const other = [_]PermissionGrant{.{ .tool_name = @constCast("mcp_fixture_other"), .target_path = @constCast("mcp_fixture_other"), .shell_epoch = 0 }};
@@ -9610,23 +9723,26 @@ test "a command's fx mcp call is checked against the approvals its tool call beg
     };
     defer rt.deinit(std.testing.allocator);
 
-    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, "mcp_fixture_echo") != .denied);
+    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, &echo, "mcp_fixture_echo") != .denied);
     try std.testing.expectEqual(@as(usize, 1), counting.calls);
+    try std.testing.expect(try nestedBridgeStatus(&rt, &.{}, &echo, "mcp_fixture_echo") != .denied);
+    try std.testing.expectEqual(@as(usize, 2), counting.calls);
 
-    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &.{}, "mcp_fixture_echo"));
-    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &other, "mcp_fixture_echo"));
-    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &.{}, &.{}, "mcp_fixture_echo"));
+    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &echo, &.{}, "mcp_fixture_echo"));
+    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &other, &other, "mcp_fixture_echo"));
+    try std.testing.expectEqual(@as(usize, 2), counting.calls);
 
     var deny_rules = [_]types.PermissionRule{
         .{ .permission = @constCast("mcp_fixture_echo"), .pattern = @constCast("mcp_fixture_echo"), .action = .deny },
     };
     rt.permission_rules = .{ .rules = &deny_rules };
-    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &echo, "mcp_fixture_echo"));
+    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &echo, &echo, "mcp_fixture_echo"));
     rt.permission_rules = .{};
 
     rt.mcp_tool_schema = goneMcpSchema;
-    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &echo, "mcp_fixture_echo"));
-    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &echo, &echo, "mcp_fixture_echo"));
+    try std.testing.expectEqual(@as(usize, 2), counting.calls);
 }
 
 test "in auto mode a command's fx mcp call skips the safety check for the approved tool only" {
@@ -9646,13 +9762,13 @@ test "in auto mode a command's fx mcp call skips the safety check for the approv
     };
     defer rt.deinit(std.testing.allocator);
 
-    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, "mcp_fixture_echo") != .denied);
+    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, &echo, "mcp_fixture_echo") != .denied);
     try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
     try std.testing.expectEqual(@as(usize, 1), counting.calls);
 
-    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, "mcp_fixture_other") != .denied);
+    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, &echo, "mcp_fixture_other") != .denied);
     try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
-    try std.testing.expect(try nestedBridgeStatus(&rt, &.{}, "mcp_fixture_echo") != .denied);
+    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, &.{}, "mcp_fixture_echo") != .denied);
     try std.testing.expectEqual(@as(usize, 2), reviewer.calls);
 }
 
@@ -9741,7 +9857,7 @@ test "2019_T3: checkNestedCall with allow_always on shell interact and stop stor
     };
     switch (try checkNestedCall(ctx, arena, interact_call, null)) {
         .allow => {},
-        .deny => return error.TestExpectedAllowed,
+        .deny, .needs_person => return error.TestExpectedAllowed,
     }
     try std.testing.expectEqual(@as(usize, 1), recorder.grants.items.len);
     try std.testing.expectEqualStrings("terminal", recorder.grants.items[0].tool_name);

@@ -275,6 +275,17 @@ const assertNoGateway = (log) => assert.equal(log.some((entry) => entry.url.incl
   assert.equal(body.temperature, 0.2);
 }
 
+{
+  const servedBy = (text) => sse(
+    { id: "chat-1", model: "llama3", choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+  );
+  const world = server({ answer: () => servedBy("hello there") });
+  const { result, text } = await runTurn({ fetch: world.fetch, credentials: () => ({ apiKey: "sk-provider" }) });
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(text, 'hello there\n\nrequested model "local-model", but the server answered with "llama3"');
+}
+
 const base = { ...backendOptions, model: "local-model" };
 for (const name of ["gateway", "google", "codex", "grok", "Google"]) {
   await assert.rejects(createFxEngine({ ...base, provider: { ...provider, name } }), /provider\.name must be .* and not gateway, google, codex or grok$/);

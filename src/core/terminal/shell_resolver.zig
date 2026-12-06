@@ -1,10 +1,12 @@
 const std = @import("std");
+const cold_blob = @import("../shared/cold_blob.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const contracts = @import("contracts.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const io_mod = @import("../shared/io.zig");
 const self_exe = @import("../shared/self_exe.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -263,72 +265,16 @@ pub fn snapshotScript(
 
 pub const snapshot_marker_prefix = "FXSNAP:";
 
-const zsh_capture_script =
-    \\{
-    \\\builtin zmodload zsh/parameter 2>/dev/null
-    \\\builtin printf 'FXSNAP:@NONCE@:ENV\0'
-    \\/usr/bin/env -0
-    \\\builtin printf 'FXSNAP:@NONCE@:NAMES\0'
-    \\\builtin printf '%s\0' ${(k)aliases} ${(k)galiases} ${(k)saliases} ${(k)functions}
-    \\\builtin printf 'FXSNAP:@NONCE@:REPLAY\0'
-    \\\builtin print -r -- '\builtin unalias -a; \builtin unalias -as'
-    \\\builtin typeset -p fpath
-    \\for __fx_snapshot_name in ${(ko)functions}; do
-    \\  case $__fx_snapshot_name in (prompt_*|__fx_snapshot_*) continue;; esac
-    \\  if [[ $__fx_snapshot_name == _* ]]; then
-    \\    __fx_snapshot_file=${functions_source[$__fx_snapshot_name]-}
-    \\    if [[ -z $__fx_snapshot_file || ${__fx_snapshot_file:t} == "$__fx_snapshot_name" ]]; then continue; fi
-    \\  fi
-    \\  \builtin functions -- $__fx_snapshot_name
-    \\done
-    \\\builtin alias -L
-    \\\builtin alias -sL
-    \\for __fx_snapshot_name in extendedglob globdots nullglob nomatch kshglob shglob globstarshort bareglobqual caseglob numericglobsort rcexpandparam shwordsplit ksharrays magicequalsubst braceccl rcquotes shortloops cshnullglob globsubst; do
-    \\  if [[ -o $__fx_snapshot_name ]]; then
-    \\    \builtin print -r -- "\\builtin setopt $__fx_snapshot_name"
-    \\  else
-    \\    \builtin print -r -- "\\builtin unsetopt $__fx_snapshot_name"
-    \\  fi
-    \\done
-    \\\builtin printf '\0FXSNAP:@NONCE@:END\0'
-    \\} 2>/dev/null
-;
-
-const bash_capture_script =
-    \\{
-    \\\unset -f builtin
-    \\\builtin printf 'FXSNAP:@NONCE@:ENV\0'
-    \\/usr/bin/env -0
-    \\\builtin printf 'FXSNAP:@NONCE@:NAMES\0'
-    \\\builtin printf '%s\0' $(\builtin compgen -a) $(\builtin compgen -A function)
-    \\\builtin printf 'FXSNAP:@NONCE@:REPLAY\0'
-    \\for __fx_snapshot_name in extglob nullglob dotglob globstar nocaseglob failglob nocasematch globasciiranges; do
-    \\  \builtin shopt -p "$__fx_snapshot_name" 2>/dev/null
-    \\done
-    \\\builtin trap - DEBUG
-    \\\builtin shopt -s extdebug
-    \\__fx_snapshot_sources=$(\builtin declare -F $(\builtin compgen -A function))
-    \\\builtin shopt -u extdebug
-    \\while \builtin read -r __fx_snapshot_name __fx_snapshot_line __fx_snapshot_file; do
-    \\  case $__fx_snapshot_name in __fx_snapshot_*|'') continue;; esac
-    \\  case $__fx_snapshot_name in _*) case $__fx_snapshot_file in *completion*) continue;; esac;; esac
-    \\  \builtin declare -f -- "$__fx_snapshot_name"
-    \\done <<< "$__fx_snapshot_sources"
-    \\\builtin alias -p
-    \\\builtin printf '\0FXSNAP:@NONCE@:END\0'
-    \\} 2>/dev/null
-;
-
 pub fn snapshotCaptureScript(
     alloc: Allocator,
     kind: ShellKind,
     nonce: []const u8,
 ) Allocator.Error![]u8 {
     for (nonce) |byte| std.debug.assert(std.ascii.isHex(byte));
-    const template = switch (kind) {
-        .zsh => zsh_capture_script,
-        .bash => bash_capture_script,
-    };
+    const template = cold_blob.shell_capture.slice(switch (kind) {
+        .zsh => 0,
+        .bash => 1,
+    });
     return std.mem.replaceOwned(u8, alloc, template, "@NONCE@", nonce);
 }
 
@@ -358,11 +304,24 @@ pub fn buildBootstrap(
     control_path: []const u8,
     nonce: []const u8,
     command_path: ?[]const u8,
+    identity: child_env.Identity,
 ) Allocator.Error![]u8 {
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(alloc);
 
-    try output.appendSlice(alloc, "set +x; export AI_AGENT=fx; ");
+    try output.appendSlice(alloc, "set +x; ");
+    for (child_env.variables(identity)) |variable| {
+        if (variable.value) |value| {
+            try output.appendSlice(alloc, "export ");
+            try output.appendSlice(alloc, variable.name);
+            try output.append(alloc, '=');
+            try appendShellWord(&output, alloc, value);
+        } else {
+            try output.appendSlice(alloc, "unset ");
+            try output.appendSlice(alloc, variable.name);
+        }
+        try output.appendSlice(alloc, "; ");
+    }
     if (command_path) |path| {
         try output.appendSlice(alloc, "fx_terminal_command=$(< ");
         try appendShellWord(&output, alloc, path);
@@ -492,12 +451,46 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         null,
+        .{},
     );
     defer std.testing.allocator.free(commandless);
     try std.testing.expectEqualStrings(
-        "set +x; export AI_AGENT=fx; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
+        "set +x; export AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         commandless,
+    );
+
+    const empty_session = try buildBootstrap(
+        std.testing.allocator,
+        .bash,
+        "/tmp/fx",
+        "/tmp/control",
+        "nonce",
+        null,
+        .{ .session_id = "" },
+    );
+    defer std.testing.allocator.free(empty_session);
+    try std.testing.expectEqualStrings(
+        "set +x; export AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; '/tmp/fx' '--fx-internal-terminal-control' " ++
+            "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
+        empty_session,
+    );
+
+    const with_session = try buildBootstrap(
+        std.testing.allocator,
+        .zsh,
+        "/tmp/fx",
+        "/tmp/control",
+        "nonce",
+        null,
+        .{ .session_id = "chat'1", .agent = "reviewer/helper", .parent_session_id = "outer'chat", .executable = "/opt/fx'bin" },
+    );
+    defer std.testing.allocator.free(with_session);
+    try std.testing.expectEqualStrings(
+        "set +x; export AI_AGENT='fx'; export FX_SESSION_ID='chat'\"'\"'1'; export FX_AGENT='reviewer/helper'; " ++
+            "export FX_PARENT_SESSION_ID='outer'\"'\"'chat'; export FX_BIN='/opt/fx'\"'\"'bin'; '/tmp/fx' '--fx-internal-terminal-control' " ++
+            "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
+        with_session,
     );
 
     const command = try buildBootstrap(
@@ -507,6 +500,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         "/tmp/command",
+        .{},
     );
     defer std.testing.allocator.free(command);
     try std.testing.expect(
@@ -526,6 +520,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         "/tmp/command",
+        .{},
     );
     defer std.testing.allocator.free(bash_command);
     try std.testing.expect(
@@ -551,6 +546,7 @@ fn checkBootstrapAllocationFailures(alloc: Allocator) !void {
         "/tmp/control",
         "nonce",
         "/tmp/command",
+        .{ .session_id = "child-session-1" },
     );
     defer alloc.free(bootstrap);
     const source = try buildSourceCommand(alloc, "/tmp/bootstrap");
@@ -575,4 +571,9 @@ test "the runner launch is /bin/sh -c with the exec text unchanged, without a lo
     try std.testing.expectEqualStrings("-c", argv[1]);
     try std.testing.expectEqualStrings(text, argv[2]);
     for (argv) |word| try std.testing.expect(!std.mem.eql(u8, word, "-l"));
+}
+
+test "shell_resolver capture scripts inflate byte for byte" {
+    try std.testing.expectEqualStrings(@embedFile("capture_zsh_script.txt"), cold_blob.shell_capture.slice(0));
+    try std.testing.expectEqualStrings(@embedFile("capture_bash_script.txt"), cold_blob.shell_capture.slice(1));
 }

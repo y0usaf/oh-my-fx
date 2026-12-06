@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const config = @import("config.zig");
 const io_mod = @import("../shared/io.zig");
@@ -8,7 +9,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const cli_flags = @import("../cli/cli_flags.zig");
 const flags = @import("flags.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const OptionDoc = @import("../slash_commands/command_specs.zig").OptionDoc;
+const command_specs = @import("../slash_commands/command_specs.zig");
 
 pub const subcommand = "__fx_runner__";
 pub const contract_version = "1";
@@ -20,7 +21,7 @@ const repo_key_bytes: usize = 16;
 
 const Allocator = std.mem.Allocator;
 
-const runner_options = [_]OptionDoc{
+const runner_options = command_specs.packOptions(&.{
     .{ .flag = "--contract <version>", .description = "the contract version the host speaks" },
     .{ .flag = "--mode <mode>", .description = "remote or isolated" },
     .{ .flag = "--root <path>", .description = "the workspace root" },
@@ -39,7 +40,7 @@ const runner_options = [_]OptionDoc{
     .{ .flag = "--profile <name>", .description = "the isolated profile; its arguments follow" },
     .{ .flag = "--include <path>", .description = "a path to send" },
     .{ .flag = "--bring-back <path>", .description = "a path to bring back" },
-};
+});
 
 const Flag = enum {
     contract,
@@ -62,7 +63,7 @@ const Flag = enum {
     bring_back,
 };
 
-const flag_ids = cli_flags.idTable(Flag, &runner_options);
+const flag_ids = cli_flags.idTable(Flag, runner_options);
 const flag_count = @typeInfo(Flag).@"enum".field_names.len;
 
 const required_flags = [_]Flag{
@@ -71,7 +72,7 @@ const required_flags = [_]Flag{
 
 fn nameOf(flag: Flag) []const u8 {
     for (flag_ids, 0..) |id, index| {
-        if (id == flag) return cli_flags.flagName(runner_options[index]);
+        if (id == flag) return cli_flags.flagName(runner_options.flag(index));
     }
     unreachable;
 }
@@ -137,7 +138,7 @@ pub fn parse(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed 
     var bring_back: std.ArrayList([]const u8) = .empty;
     var profile: ?Profile = null;
     var command: ?[]const u8 = null;
-    var parser = cli_flags.Parser.init(&runner_options, words[1..]);
+    var parser = cli_flags.Parser.init(runner_options, words[1..]);
     while (true) {
         const before = parser.index;
         const item = parser.next() catch return parseFailure(arena, parser.failure.?);
@@ -150,7 +151,7 @@ pub fn parse(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed 
             },
             .option => |match| {
                 const flag = flag_ids[match.index].?;
-                const name = cli_flags.flagName(runner_options[match.index]);
+                const name = cli_flags.flagName(runner_options.flag(match.index));
                 if (parser.index - before == 1) return badArguments("an unknown flag is given");
                 const text = match.value.?;
                 switch (flag) {
@@ -305,7 +306,7 @@ pub fn decide(arena: Allocator, args: []const []const u8, inputs: Inputs) !Decis
 fn refusalLine(arena: Allocator, refusal: Refusal) Allocator.Error![]const u8 {
     return switch (refusal) {
         .contract => "fx: did not run: fx was updated while this session ran. Run the command again.\n",
-        .bad_arguments => |detail| try arena.print("fx: did not run: the runner arguments are wrong: {s}\n", .{detail}),
+        .bad_arguments => |detail| try fmt_rt.allocPrint(arena, "fx: did not run: the runner arguments are wrong: {s}\n", .{detail}),
         .login_changed => "fx: did not run: the Vercel login changed during the call\n",
     };
 }
@@ -352,7 +353,7 @@ fn bringBack(arena: Allocator, context: *vercel.SandboxContext, session_id: []co
     const input: vercel.BringBackInput = .{ .run_id = run_id, .roots = command.bring_back, .own_baseline = baseline };
     switch (vercel.bringBack(arena, context, session_id, input)) {
         .failed => |detail| {
-            const line = arena.print("fx: did not bring back the files: {s}\n", .{detail}) catch return true;
+            const line = fmt_rt.allocPrint(arena, "fx: did not bring back the files: {s}\n", .{detail}) catch return true;
             writeNote(stderr, line);
             return true;
         },
@@ -371,7 +372,7 @@ fn noteSize(arena: Allocator, stderr: *std.Io.Writer, note: vercel.SizeNote) voi
 fn sizeNoteLine(arena: Allocator, note: vercel.SizeNote) Allocator.Error!?[]const u8 {
     return switch (note) {
         .none => null,
-        .applies_next_session => |size| try arena.print("fx: vcpus {d} applies from the next session of this repository's sandbox; it now has {d}\n", .{ size.wanted, size.now }),
+        .applies_next_session => |size| try fmt_rt.allocPrint(arena, "fx: vcpus {d} applies from the next session of this repository's sandbox; it now has {d}\n", .{ size.wanted, size.now }),
         .failed => |rejected| try arena.print("fx: could not change the sandbox size to {d}: {f}\n", .{ rejected.wanted, text_utils.terminalSafe(rejected.detail) }),
     };
 }
@@ -898,7 +899,7 @@ fn exitFor(arena: Allocator, stderr: *std.Io.Writer, outcome: vercel.ExecOutcome
 }
 
 fn contractIsSupported(words: []const [:0]const u8) bool {
-    var parser = cli_flags.Parser.init(&runner_options, words);
+    var parser = cli_flags.Parser.init(runner_options, words);
     while (true) {
         const before = parser.index;
         const item = parser.next() catch continue;

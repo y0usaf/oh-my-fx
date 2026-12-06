@@ -150,7 +150,7 @@ test "the MCP tool a call runs is its own name or the one its toolbox run carrie
 
 pub fn shownBuiltinRun(arena: Allocator, registry: tool_dispatch.Registry, call: core_types.ToolCall) Allocator.Error!?core_types.ToolCall {
     const run = (try carriedCall(arena, call.name, call.arguments_json)) orelse return null;
-    if (std.mem.eql(u8, run.name, tool_name) or core_types.isMcpToolName(run.name)) return null;
+    if (isCall(run.name) or core_types.isMcpToolName(run.name)) return null;
     const tool = registry.lookup(run.name) orelse return null;
     if (!runs(tool.*)) return null;
     var shown = call;
@@ -395,7 +395,7 @@ pub fn render(alloc: Allocator, entries: []const Entry, limits: Limits) Allocato
 }
 
 pub const mcp_call_hint = if (mcp_call_capability.supported)
-    "When an MCP tool's result would be large or needs filtering, run it from a shell command instead: fx mcp call TOOL_NAME '<JSON arguments>' > FILE. Only what the command prints returns to you. It works until that command ends. If the shell call returns while the command still runs, its fx mcp call commands wait until you check on it with shell interact.\n"
+    "When an MCP tool's result would be large or needs filtering, run it from a shell command instead: fx mcp call TOOL_NAME '<JSON arguments>' > FILE. Only what the command prints returns to you. It works until that command ends, also after the shell call returns.\n"
 else
     "";
 
@@ -534,7 +534,9 @@ pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
     const sentence = trimmed[0..end];
     if (sentence.len <= max_bytes) return .{ .text = sentence, .cut = false };
     const prefix = text_utils.utf8PrefixByBytes(sentence, max_bytes);
-    const at_word = if (std.mem.findScalarLast(u8, prefix, ' ')) |space|
+    const at_word = if (std.ascii.isWhitespace(sentence[prefix.len]))
+        prefix
+    else if (std.mem.findLastAny(u8, prefix, &std.ascii.whitespace)) |space|
         if (space > prefix.len / 2) prefix[0..space] else prefix
     else
         prefix;
@@ -713,6 +715,17 @@ test "a short line keeps the first sentence and cuts long ones at a word" {
     try std.testing.expect(!std.mem.endsWith(u8, long.text, " "));
     const unicode = shortLine("Ünïcödé ünïcödé ünïcödé ünïcödé", 9);
     try std.testing.expect(std.unicode.utf8ValidateSlice(unicode.text));
+}
+
+test "a short line cut that falls right on whitespace keeps the word before it" {
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long file name here", 12).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\tfile name here", 12).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\nfile name here", 12).text);
+}
+
+test "a short line cut ends a word at any ASCII whitespace, not only a space" {
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\tfile name here", 13).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\nfile name here", 13).text);
 }
 
 test "a short line cut after a vertical tab or form feed drops it, and the punctuation before it" {

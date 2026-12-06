@@ -469,20 +469,12 @@ fn fuzzCore(_: void, smith: *std.testing.Smith) !void {
     try driveCore(FuzzDraws{ .smith = smith });
 }
 
-fn corpusOf(comptime values: []const u64) []const u8 {
-    comptime {
-        var bytes: [values.len * 8]u8 = undefined;
-        for (values, 0..) |value, index| std.mem.writeInt(u64, bytes[index * 8 ..][0..8], value, .little);
-        const final = bytes;
-        return &final;
-    }
-}
-
 test "the core keeps the model's laws on arbitrary event sequences" {
+    const fuzz_seed = @import("fuzz_seed");
     try std.testing.fuzz({}, fuzzCore, .{
         .corpus = &(.{
-            comptime corpusOf(&.{ 2, 0, 0, 1, 0, 1, 0, 1, 1, 2, 0 }),
-            comptime corpusOf(&.{ 2, 0, 0, 1, 1, 1, 1, 0, 1, 1, 2, 0 }),
+            comptime fuzz_seed.sequence(.{ 2, 0, 0, 1, 0, 1, 0, 1, 1, 2, 0 }),
+            comptime fuzz_seed.sequence(.{ 2, 0, 0, 1, 1, 1, 1, 0, 1, 1, 2, 0 }),
         } ++ @import("fuzz_corpus").image_route.*),
     });
 }

@@ -8,6 +8,9 @@ const debug_trace = @import("../../shared/debug_trace.zig");
 const io_mod = @import("../../shared/io.zig");
 const hold_marker = @import("../../shared/hold_marker.zig");
 const test_markers = @import("../../shared/test_markers.zig");
+const close_latch = @import("../../shared/close_latch.zig");
+
+pub const signal_exit_base = 128;
 
 pub const Finish = std.posix.Sigaction.handler_fn;
 
@@ -35,6 +38,10 @@ pub fn handler(sig: std.posix.SIG) callconv(.c) void {
     }
 }
 
+pub fn closeTaken() bool {
+    return end_claim.load(.seq_cst) > open;
+}
+
 pub fn claimExit() void {
     claimOrHold(exit_claimed);
 }
@@ -52,11 +59,19 @@ fn claimOrHold(claim: i32) void {
 }
 
 pub fn saveAndStop() usize {
+    close_latch.enterClose();
     const saved = request_recovery.RequestRecovery.closeActive();
+    close_latch.beginMarks();
     const marked = session_adapter.closeOpenTurns();
     debug_trace.logf("app", "event=closing_turns_marked turns_marked={d}", .{marked});
-    process_group.stopAll();
+    stopEveryProcess();
     return saved;
+}
+
+fn stopEveryProcess() void {
+    close_latch.stopProcesses();
+    const left = process_group.stopEvery(process_group.stop_every_wait_ms, .{});
+    if (left != 0) debug_trace.logf("app", "event=close_children_left count={d} reason=stop_wait_ended", .{left});
 }
 
 pub fn start(finish: Finish) bool {
@@ -122,7 +137,7 @@ fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
     debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ sig_number, saved });
     holdBeforeFinish();
     finish(sig);
-    if (!builtin.is_test) std.c._exit(128 + sig_number);
+    if (!builtin.is_test) std.c._exit(signal_exit_base + sig_number);
 }
 
 fn holdBeforeFinish() void {
@@ -251,6 +266,7 @@ test "installAll hands the closer each close signal, leaves one that starts igno
     var saved: [all_close_signals.len]std.posix.Sigaction = undefined;
     for (all_close_signals, starts, &saved) |sig, start_action, *old| std.posix.sigaction(sig, &start_action, old);
     defer for (all_close_signals, &saved) |sig, *old| std.posix.sigaction(sig, old, null);
+    defer resetForTest();
 
     var installed = installAll(testFinish);
     var during: [all_close_signals.len]std.posix.Sigaction = undefined;

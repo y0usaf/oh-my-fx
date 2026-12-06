@@ -1,5 +1,4 @@
 const std = @import("std");
-const live_groups = @import("live_groups.zig");
 const process_group = @import("../shared/process_group.zig");
 
 pub const surface_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
@@ -12,7 +11,6 @@ fn slotOf(sig: std.posix.SIG) usize {
 
 pub fn exitBySignal(sig: std.posix.SIG) callconv(.c) void {
     process_group.killLive();
-    live_groups.killAll();
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),

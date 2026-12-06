@@ -135,18 +135,16 @@ fn stop(state: *State, reason: Stop) Plan {
 pub const Candidate = struct {
     gateway_with_direct_credential: bool,
     model: []const u8,
-    root_turn: bool,
     prompt_caching: bool,
     reasoning: bool,
     model_has_efforts: bool,
 };
 
-pub const Skip = enum { not_claude, not_gateway, subagent, no_prompt_caching, budget_thinking };
+pub const Skip = enum { not_claude, not_gateway, no_prompt_caching, budget_thinking };
 
 pub fn skipReason(candidate: Candidate) ?Skip {
     if (!std.mem.startsWith(u8, candidate.model, "anthropic/")) return .not_claude;
     if (!candidate.gateway_with_direct_credential) return .not_gateway;
-    if (!candidate.root_turn) return .subagent;
     if (!candidate.prompt_caching) return .no_prompt_caching;
     if (candidate.reasoning and !candidate.model_has_efforts) return .budget_thinking;
     return null;
@@ -277,7 +275,6 @@ test "only Claude requests through AI Gateway with fx's credential are kept warm
     const base: Candidate = .{
         .gateway_with_direct_credential = true,
         .model = "anthropic/claude-opus-5.5",
-        .root_turn = true,
         .prompt_caching = true,
         .reasoning = true,
         .model_has_efforts = true,
@@ -289,9 +286,6 @@ test "only Claude requests through AI Gateway with fx's credential are kept warm
     other = base;
     other.gateway_with_direct_credential = false;
     try testing.expectEqual(@as(?Skip, .not_gateway), skipReason(other));
-    other = base;
-    other.root_turn = false;
-    try testing.expectEqual(@as(?Skip, .subagent), skipReason(other));
     other = base;
     other.prompt_caching = false;
     try testing.expectEqual(@as(?Skip, .no_prompt_caching), skipReason(other));

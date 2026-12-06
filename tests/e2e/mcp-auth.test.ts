@@ -17,6 +17,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./trace-report";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
@@ -48,7 +49,7 @@ const inheritedKeychainDisable = process.env.FX_DISABLE_KEYCHAIN;
 
 type AuthFixture = ReturnType<typeof startAuthFixture>;
 
-let cleanupRoot: string | null = null;
+const cleanupRoots: string[] = [];
 let upstream: ReturnType<typeof startModernMcpHttpFixture> | null = null;
 let legacyStreamable:
   | ReturnType<typeof startLegacyStreamableHttpFixture>
@@ -167,14 +168,13 @@ afterEach(async () => {
   const activeUpstream = upstream;
   const activeLegacyStreamable = legacyStreamable;
   const activeTokenProxy = tokenProxy;
-  const activeCleanupRoot = cleanupRoot;
+  const activeCleanupRoots = cleanupRoots.splice(0);
   tui = null;
   gateway = null;
   auth = null;
   upstream = null;
   legacyStreamable = null;
   tokenProxy = null;
-  cleanupRoot = null;
 
   if (activeTui) await activeTui.kill();
   activeGateway?.stop();
@@ -182,8 +182,8 @@ afterEach(async () => {
   activeAuth?.stop();
   activeUpstream?.stop();
   activeLegacyStreamable?.stop();
-  if (activeCleanupRoot) {
-    rmSync(activeCleanupRoot, { recursive: true, force: true });
+  for (const dir of activeCleanupRoots) {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -570,8 +570,8 @@ function createRoot(
   clientId = "fx-mcp-auth-test",
   startupMs = 5_000,
 ) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mcp-auth-")));
-  cleanupRoot = root;
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-auth-")));
+  cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const bin = join(root, "bin");
@@ -1079,6 +1079,25 @@ describe("MCP login", () => {
     expect(await statusOf(root)).toBe("not_started");
   }, 60_000);
 
+  test("a saved login whose server name, address or credential is a list of bytes is never read, and the store stays", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const path = seedV2Credential(root, auth);
+    expect(await statusOf(root)).toBe("saved_login");
+    const saved = readFileSync(path, "utf8");
+    const store = JSON.parse(saved);
+    for (const key of ["name", "url", "credential"]) {
+      const server = store.servers[0];
+      const damaged = JSON.stringify({ ...store, servers: [{ ...server, [key]: [...Buffer.from(server[key])] }] });
+      writeFileSync(path, damaged, { mode: 0o600 });
+      expect(await statusOf(root)).toBe("not_started");
+      expect(readFileSync(path, "utf8")).toBe(damaged);
+    }
+    writeFileSync(path, saved, { mode: 0o600 });
+    expect(await statusOf(root)).toBe("saved_login");
+  }, 60_000);
+
   const unconfirmedLogout =
     "Signed out of fixture here, but its server didn't confirm the revocation, so its tokens may stay valid for now. fx will try again later.\n";
   const keptSignOuts = (root: { home: string }) => join(root.home, ".fx", "mcp-revocations.json");
@@ -1147,6 +1166,32 @@ describe("MCP login", () => {
     expect(auth.revocations).toBe(2);
   }, 60_000);
 
+  test.skipIf(!tmuxAvailable())("a sign-out a shell's logout kept is sent by another fx's logout while the shell stays open", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { revokeStatus?: number } = { revokeStatus: 503 };
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    seedV2Credential(root, auth);
+    gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 110, height: 34,
+      env: { ...v2Env(root), FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp logout fixture");
+    await tui.waitForText("fx will try again later.", 15_000);
+    expect(auth.revocations).toBe(1);
+    expect(existsSync(keptSignOuts(root))).toBe(true);
+
+    delete options.revokeStatus;
+    const other = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(other.stdout).toBe("fixture wasn't signed in.\n");
+    expect(other.stderr).toBe("");
+    expect(other.code).toBe(0);
+    expect(revokedTokens(auth)).toEqual([REFRESH_INITIAL, REFRESH_INITIAL]);
+    expect(existsSync(keptSignOuts(root))).toBe(false);
+  }, 60_000);
+
   test("a kept sign-out its server confirms with a 204 is forgotten", async () => {
     upstream = startModernMcpHttpFixture("json");
     const options: { revokeStatus?: number } = { revokeStatus: 503 };
@@ -1165,6 +1210,28 @@ describe("MCP login", () => {
     const third = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expectExit0(third);
     expect(auth.revocations).toBe(2);
+  }, 60_000);
+
+  test("a kept MCP sign-out record fx cannot read is reported once, at the next fx mcp logout", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    writeFileSync(keptSignOuts(root), "{invalid-json", { mode: 0o600 });
+    chmodSync(keptSignOuts(root), 0o600);
+    const env = v2Env(root);
+    const first = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(first.stdout).toBe("fixture wasn't signed in.\n");
+    expect(first.stderr).toBe(
+      "fx: 1 earlier MCP sign-out was dropped before fx could revoke it; it may stay active until it expires.\n",
+    );
+    expect(first.code).toBe(0);
+    expect(auth.revocations).toBe(0);
+    expect(existsSync(keptSignOuts(root))).toBe(false);
+
+    const second = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(second.stdout).toBe("fixture wasn't signed in.\n");
+    expect(second.stderr).toBe("");
+    expect(second.code).toBe(0);
   }, 60_000);
 
   test("FXC-2568: fx mcp login exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
@@ -1276,7 +1343,7 @@ describe("MCP login", () => {
     expect(await statusOf(root)).toBe("saved_login");
   }, 60_000);
 
-  test("an fx mcp login that fails sends no kept sign-out and keeps it", async () => {
+  test("an fx mcp login sends the kept sign-outs before it signs in, also when the sign-in then fails", async () => {
     upstream = startModernMcpHttpFixture("json");
     const options: { revokeStatus?: number; rejectCodeExchange?: boolean } = { revokeStatus: 503 };
     auth = startAuthFixture(upstream.url, options);
@@ -1291,9 +1358,33 @@ describe("MCP login", () => {
     const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expect(login.code).toBe(1);
     expect(login.stderr).toContain("Couldn't sign in to fixture");
-    expect(auth.revocations).toBe(1);
-    expect(readFileSync(keptSignOuts(root), "utf8")).toContain(`"refresh_token":"${REFRESH_INITIAL}"`);
+    expect(revokedTokens(auth)).toEqual([REFRESH_INITIAL, REFRESH_INITIAL]);
+    const paths = auth.requests.map((request) => request.path);
+    expect(paths.lastIndexOf("/revoke")).toBeLessThan(paths.indexOf("/authorize"));
+    expect(existsSync(keptSignOuts(root))).toBe(false);
   }, 60_000);
+
+  test("fx mcp add sends the kept sign-outs before it signs in to the new server", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { revokeStatus?: number; registration: boolean } = { revokeStatus: 503, registration: true };
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    seedV2Credential(root, auth);
+    const env = v2Env(root);
+    const logout = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(logout.stdout).toBe(unconfirmedLogout);
+
+    delete options.revokeStatus;
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp: {} }));
+    const added = await runFx(["mcp", "add", "web", auth.url], { cwd: root.workspace, env, timeoutMs: 30_000 });
+    expect(added.stderr).toBe("");
+    expectExit0(added);
+    expect(added.stdout).toEndWith("Signed in to web.\n");
+    expect(revokedTokens(auth)).toEqual([REFRESH_INITIAL, REFRESH_INITIAL]);
+    const paths = auth.requests.map((request) => request.path);
+    expect(paths.lastIndexOf("/revoke")).toBeLessThan(paths.indexOf("/authorize"));
+    expect(existsSync(keptSignOuts(root))).toBe(false);
+  }, 90_000);
 
   test("a confirmed logout keeps nothing", async () => {
     upstream = startModernMcpHttpFixture("json");
@@ -2918,10 +3009,10 @@ describe("MCP login", () => {
     await tui.waitForText("fixture needs login · /mcp", 15_000);
     expect(await tui.captureFullScrollback()).not.toContain("needs login: /mcp login fixture");
     await tui.sendText("/mcp");
-    await tui.waitForText("MCP servers  1", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
-    await tui.waitForText("Its tools show here once you log in.", 15_000);
-    await tui.waitForText("› Log in        /mcp login fixture", 5_000);
+    await tui.waitForText("its tools show here once you log in.", 15_000);
+    await tui.waitForText("  Log in        /mcp login fixture", 5_000);
 
     await tui.sendKeys("C-c");
     await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("esc back"), 5_000);
@@ -2931,12 +3022,12 @@ describe("MCP login", () => {
     expect(waiting.one("mcp_server")).toMatchObject({ name: "fixture", transport: "http", tools: 0, signed_in: false, needs_login: true });
 
     await tui.sendText("/mcp");
-    await tui.waitForText("MCP servers  1", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
-    await tui.waitForText("› Log in        /mcp login fixture", 15_000);
+    await tui.waitForText("  Log in        /mcp login fixture", 15_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("Echo text through the modern HTTP fixture", 15_000);
-    await tui.waitForText("› Log out       /mcp logout fixture", 5_000);
+    await tui.waitForText("  Log out       /mcp logout fixture", 5_000);
     expect(await tui.capturePane()).not.toContain("it needs a login");
     expect(auth.tokenExchanges).toBe(1);
     await tui.sendKeys("C-c");
@@ -2964,14 +3055,14 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("/mcp");
-    await tui.waitForText("MCP servers  1", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
-    await tui.waitForText("› Log in        /mcp login fixture", 15_000);
+    await tui.waitForText("  Log in        /mcp login fixture", 15_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("Waiting for the browser. Didn't open? Open the sign-in page.", 10_000);
     const pane = await tui.capturePane();
     expect(pane).not.toContain("/authorize?");
-    expect(pane).not.toContain("Its tools show here once you log in.");
+    expect(pane).not.toContain("its tools show here once you log in.");
     expect(auth.tokenExchanges).toBe(0);
   }, 60_000);
 
@@ -2987,9 +3078,9 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("/mcp");
-    await tui.waitForText("MCP servers  1", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
-    await tui.waitForText("› Log in        /mcp login fixture", 15_000);
+    await tui.waitForText("  Log in        /mcp login fixture", 15_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("Signing in…", 1_500);
     expect(await tui.capturePane()).not.toContain("Waiting for the browser");
@@ -3535,9 +3626,9 @@ describe("MCP login", () => {
     for (const token of [ACCESS_INITIAL, ACCESS_REFRESHED, REFRESH_INITIAL, REFRESH_ROTATED]) expect(trace).not.toContain(token);
     await tui.waitForComposer(5_000);
     await tui.sendText("/mcp");
-    await tui.waitForText("MCP servers  1", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
-    await tui.waitForText("› Log in        /mcp login fixture", 15_000);
+    await tui.waitForText("  Log in        /mcp login fixture", 15_000);
     const screen = await tui.capturePane();
     expect(screen).toMatch(/ status +needs login/);
     expect(screen).not.toContain("signed in");

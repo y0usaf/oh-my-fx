@@ -1,0 +1,509 @@
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import gc
+import os
+import pathlib
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+import warnings
+from unittest import mock
+
+from scripts import check_boundaries, check_unused_imports, child_process, fuzz_nightly, zig_facts
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPTS = ROOT / "scripts"
+PID_SECONDS = 10
+GONE_SECONDS = 5
+END_SECONDS = 15
+CHILD = "echo $$ > \"$1\"; exec sleep 20"
+GRANDCHILD = "sleep 20 & echo $! > \"$1\"; wait"
+
+SPAWNERS = {
+    "subprocess": {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"},
+    "os": {"system", "popen", "fork", "forkpty", "posix_spawn", "posix_spawnp"},
+    "asyncio": {"create_subprocess_exec", "create_subprocess_shell"},
+    "pty": {"fork", "spawn"},
+}
+
+
+def spawns(module: str, name: str) -> bool:
+    return name in SPAWNERS.get(module, ()) or (module == "os" and name.startswith(("exec", "spawn")))
+
+
+def starts(source: bytes, shown: str) -> list[str]:
+    tree = ast.parse(source, filename=shown)
+    modules = {alias.asname or alias.name: alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    annotations = [node.annotation for node in ast.walk(tree) if isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation]
+    annotations += [node.returns for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns]
+    typed = {id(part) for annotation in annotations for part in ast.walk(annotation)}
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module in SPAWNERS:
+            found += [f"{shown}:{node.lineno}: {node.module}.{alias.name}" for alias in node.names if spawns(node.module, alias.name)]
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in modules and id(node) not in typed:
+            if spawns(modules[node.value.id], node.attr):
+                found.append(f"{shown}:{node.lineno}: {modules[node.value.id]}.{node.attr}")
+    return found
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.strip()
+    return state != "" and not state.startswith("Z")
+
+
+def gone(pid: int) -> bool:
+    deadline = time.monotonic() + GONE_SECONDS
+    while alive(pid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def read_pid(fifo: pathlib.Path) -> int:
+    fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        ready, _, _ = select.select([fd], [], [], PID_SECONDS)
+        if not ready:
+            raise AssertionError(f"no pid in {fifo} after {PID_SECONDS} s")
+        return int(os.read(fd, 64).split()[0])
+    finally:
+        os.close(fd)
+
+
+class Scratch(unittest.TestCase):
+    def setUp(self) -> None:
+        self.folder = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.folder)], check=False))
+        self.pids: list[int] = []
+        self.addCleanup(self.stop_leftovers)
+
+    def stop_leftovers(self) -> None:
+        for pid in self.pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def watch(self, pid: int) -> int:
+        self.pids.append(pid)
+        return pid
+
+    def fifo(self, name: str = "pid") -> pathlib.Path:
+        path = self.folder / name
+        os.mkfifo(path)
+        return path
+
+    def script(self, code: str, *args: str) -> subprocess.Popen:
+        process = subprocess.Popen(
+            [sys.executable, "-c", textwrap.dedent(code), *args],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        self.addCleanup(process.wait)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        return process
+
+    def fake(self, name: str, body: str) -> None:
+        program = self.folder / "bin" / name
+        program.parent.mkdir(exist_ok=True)
+        program.write_text(f"#!/bin/sh\n{body}\n")
+        program.chmod(0o755)
+        patch = mock.patch.dict(os.environ, {"PATH": f"{program.parent}{os.pathsep}{os.environ['PATH']}"})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
+class ChildProcessTests(Scratch):
+    def test_run_gives_the_output_the_status_and_the_input(self) -> None:
+        done = child_process.run(["sh", "-c", "cat; echo err >&2; exit 3"], timeout_s=10, input="in\n", text=True)
+        self.assertEqual(("in\n", "err\n", 3), (done.stdout, done.stderr, done.returncode))
+        with self.assertRaises(subprocess.CalledProcessError) as failed:
+            child_process.run(["sh", "-c", "echo out; exit 4"], timeout_s=10, check=True)
+        self.assertEqual((4, b"out\n"), (failed.exception.returncode, failed.exception.output))
+
+    def test_run_needs_a_time_limit(self) -> None:
+        with self.assertRaises(TypeError):
+            child_process.run(["true"])
+
+    def test_a_time_limit_stops_a_grandchild_that_holds_the_pipes(self) -> None:
+        pid_file = self.folder / "pid"
+        began = time.monotonic()
+        with self.assertRaisesRegex(zig_facts.FactsError, "did not finish in 1 s"):
+            zig_facts.zig_run(["sh", "-c", GRANDCHILD, "sh", str(pid_file)], 1)
+        pid = self.watch(int(pid_file.read_text()))
+        self.assertLess(time.monotonic() - began, 1 + child_process.STOP_GRACE_SECONDS)
+        self.assertTrue(gone(pid), "the grandchild still runs")
+
+    def test_the_output_before_a_time_limit_is_kept(self) -> None:
+        with self.assertRaises(subprocess.TimeoutExpired) as late:
+            child_process.run(["sh", "-c", "echo early; exec sleep 20"], timeout_s=0.5, text=True)
+        self.assertEqual("early\n", late.exception.output)
+
+    def test_sigterm_and_sighup_stop_the_child_and_end_the_script_as_they_would(self) -> None:
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum.name):
+                fifo = self.fifo(signum.name)
+                script = self.script(
+                    """
+                    import sys
+                    from scripts import zig_facts
+                    zig_facts.zig_run(["sh", "-c", sys.argv[1], "sh", sys.argv[2]], 60)
+                    print("the script went on")
+                    """,
+                    CHILD,
+                    str(fifo),
+                )
+                pid = self.watch(read_pid(fifo))
+                script.send_signal(signum)
+                output, _ = script.communicate(timeout=END_SECONDS)
+                self.assertEqual(-signum, script.returncode, output)
+                self.assertTrue(gone(pid), "the child still runs")
+
+    def test_ctrl_c_stops_the_fuzzer_group(self) -> None:
+        fifo = self.fifo()
+        script = self.script(
+            """
+            import pathlib, sys
+            from scripts import fuzz_nightly
+            fuzz_nightly.run_process(["sh", "-c", sys.argv[1], "sh", sys.argv[2]], pathlib.Path("."), 60)
+            """,
+            GRANDCHILD,
+            str(fifo),
+        )
+        pid = self.watch(read_pid(fifo))
+        script.send_signal(signal.SIGINT)
+        output, _ = script.communicate(timeout=END_SECONDS)
+        self.assertIn("KeyboardInterrupt", output)
+        self.assertTrue(gone(pid), "the fuzzer's child still runs")
+
+    def test_a_signal_the_script_handles_keeps_its_handler(self) -> None:
+        fifo = self.fifo()
+        script = self.script(
+            """
+            import sys
+            from scripts import child_process
+            from scripts.pgso.model import PgsoError
+            from scripts.pgso.runner import cancellation_guard
+            with cancellation_guard():
+                try:
+                    child_process.run(["sh", "-c", sys.argv[1], "sh", sys.argv[2]], timeout_s=60)
+                except PgsoError as error:
+                    print(error)
+            """,
+            CHILD,
+            str(fifo),
+        )
+        pid = self.watch(read_pid(fifo))
+        script.send_signal(signal.SIGTERM)
+        output, _ = script.communicate(timeout=END_SECONDS)
+        self.assertEqual((0, "pipeline cancelled by SIGTERM\n"), (script.returncode, output))
+        self.assertTrue(gone(pid), "the child still runs")
+
+    def test_run_refuses_a_time_limit_that_is_not_some_seconds(self) -> None:
+        for limit in (None, 0, -1, float("nan"), float("inf")):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                child_process.run(["true"], timeout_s=limit)
+
+    def test_leaving_the_block_stops_what_is_left_of_the_group(self) -> None:
+        pid_file = self.folder / "pid"
+        left = "(trap '' TERM; exec sleep 20) & echo $! > \"$1\""
+        with child_process.started(["sh", "-c", left, "sh", str(pid_file)]) as child:
+            self.assertTrue(child.wait(10))
+            pid = self.watch(int(pid_file.read_text()))
+            self.assertTrue(alive(pid))
+        self.assertTrue(gone(pid), "the grandchild still runs")
+
+    def test_leaving_the_block_never_waits_for_threads_whose_work_ended(self) -> None:
+        slowest = 0.0
+        for _ in range(300):
+            began = time.monotonic()
+            child_process.run(["true"], timeout_s=10)
+            slowest = max(slowest, time.monotonic() - began)
+        self.assertLess(slowest, 1, f"the slowest of 300 children took {slowest:.2f} s")
+
+    def test_a_watcher_that_cannot_start_ends_the_child_at_once(self) -> None:
+        start = threading.Thread.start
+        start_child = child_process.Child._start
+        processes: list[subprocess.Popen] = []
+
+        def refuse_the_watcher(thread: threading.Thread) -> None:
+            if getattr(getattr(thread, "_target", None), "__name__", "") == "_watch":
+                raise RuntimeError("can't start new thread")
+            start(thread)
+
+        def kept(child: child_process.Child, argv, options) -> None:
+            try:
+                start_child(child, argv, options)
+            finally:
+                processes.append(child.process)
+
+        began = time.monotonic()
+        with (
+            mock.patch.object(threading.Thread, "start", refuse_the_watcher),
+            mock.patch.object(child_process.Child, "_start", kept),
+            self.assertRaisesRegex(RuntimeError, "can't start new thread"),
+        ):
+            with child_process.started(["sleep", "20"]):
+                self.fail("the block ran with no watcher")
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
+        self.assertIn(processes[0].returncode, (-signal.SIGTERM, -signal.SIGKILL))
+
+    def test_the_group_is_never_signalled_once_the_child_is_reaped(self) -> None:
+        late = []
+        killpg = os.killpg
+
+        def checked(pgid: int, signum: int) -> None:
+            try:
+                os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                late.append(signal.Signals(signum).name)
+            killpg(pgid, signum)
+
+        with mock.patch.object(child_process.os, "killpg", checked):
+            child_process.run(["true"], timeout_s=10)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                child_process.run(["sleep", "20"], timeout_s=0.2)
+            with child_process.started(["true"]) as child:
+                child.stop()
+                child.stop()
+        self.assertEqual([], late)
+
+
+class SignalTests(Scratch):
+
+    STEPS = ("installing", "starting", "started", "waiting", "stopping", "joining", "restoring")
+    WAIT_SECONDS = 0.5
+
+    def setUp(self) -> None:
+        super().setUp()
+        for name, seconds in (("STOP_GRACE_SECONDS", 1), ("THREAD_GRACE_SECONDS", 1)):
+            patch = mock.patch.object(child_process, name, seconds)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.originals = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in self.originals.items()])
+
+    @contextlib.contextmanager
+    def signals_at(self, *plan: tuple[str, int]):
+        pending = list(plan)
+
+        def hook(step: str) -> None:
+            while pending and pending[0][0] == step:
+                os.kill(os.getpid(), pending.pop(0)[1])
+
+        with mock.patch.object(child_process, "_step_hook", hook):
+            yield
+        self.assertEqual([], pending, "a step never came")
+
+    def block(self, pid_file: pathlib.Path) -> None:
+        child = None
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            try:
+                with child_process.started(["sh", "-c", GRANDCHILD, "sh", str(pid_file)], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                    child.collect("stdout")
+                    child.wait(self.WAIT_SECONDS)
+            finally:
+                child = None
+                gc.collect()
+                self.assertEqual([], [str(warning.message) for warning in caught if issubclass(warning.category, ResourceWarning)])
+
+    def assert_nothing_left(self, pid_file: pathlib.Path, fds: set[str]) -> None:
+        if pid_file.exists() and pid_file.read_text().strip():
+            self.assertTrue(gone(self.watch(int(pid_file.read_text()))), "the grandchild still runs")
+        self.assertEqual(self.originals, {signum: signal.getsignal(signum) for signum in self.originals})
+        self.assertEqual(fds, set(os.listdir("/dev/fd")), "a file is still open")
+
+    def test_a_signal_at_each_step_is_acted_on_once_and_leaves_nothing(self) -> None:
+        class Stopped(Exception):
+            pass
+
+        def stop(signum: int, _frame: object) -> None:
+            raise Stopped(signum)
+
+        for step in self.STEPS:
+            for kind, signum in (("ctrl-c", signal.SIGINT), ("raising", signal.SIGTERM), ("non-raising", signal.SIGHUP)):
+                with self.subTest(step=step, kind=kind):
+                    calls: list[int] = []
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+                    signal.signal(signal.SIGTERM, stop)
+                    signal.signal(signal.SIGHUP, lambda number, _frame: calls.append(number))
+                    self.originals = {number: signal.getsignal(number) for number in self.originals}
+                    pid_file = self.folder / f"{step}-{kind}"
+                    fds = set(os.listdir("/dev/fd"))
+                    began = time.monotonic()
+                    raised = None
+                    try:
+                        with self.signals_at((step, signum)):
+                            self.block(pid_file)
+                    except (KeyboardInterrupt, Stopped) as error:
+                        raised = type(error)
+                    expected = {"ctrl-c": KeyboardInterrupt, "raising": Stopped, "non-raising": None}[kind]
+                    self.assertIs(expected, raised)
+                    self.assertEqual([signal.SIGHUP] if kind == "non-raising" else [], calls)
+                    self.assertLess(time.monotonic() - began, self.WAIT_SECONDS + 3)
+                    self.assert_nothing_left(pid_file, fds)
+
+    def test_a_signal_with_its_default_action_at_each_step_ends_the_script_and_its_group(self) -> None:
+        for step in self.STEPS:
+            with self.subTest(step=step):
+                pid_file = self.folder / step
+                script = self.script(
+                    """
+                    import os, signal, subprocess, sys
+                    from scripts import child_process
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    sent = []
+                    def hook(step):
+                        if step == sys.argv[1] and not sent:
+                            sent.append(step)
+                            os.kill(os.getpid(), signal.SIGTERM)
+                    child_process._step_hook = hook
+                    with child_process.started(["sh", "-c", sys.argv[2], "sh", sys.argv[3]], stdout=subprocess.PIPE) as child:
+                        child.collect("stdout")
+                        child.wait(0.5)
+                    print("the script went on")
+                    """,
+                    step,
+                    GRANDCHILD,
+                    str(pid_file),
+                )
+                output, _ = script.communicate(timeout=END_SECONDS)
+                self.assertEqual(-signal.SIGTERM, script.returncode, output)
+                if pid_file.exists() and pid_file.read_text().strip():
+                    self.assertTrue(gone(self.watch(int(pid_file.read_text()))), "the grandchild still runs")
+
+    def test_a_handler_that_does_not_raise_drops_no_later_signal(self) -> None:
+        calls: list[int] = []
+        signal.signal(signal.SIGHUP, lambda number, _frame: calls.append(number))
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        pid_file = self.folder / "pid"
+        fds = set(os.listdir("/dev/fd"))
+        began = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            with self.signals_at(("waiting", signal.SIGHUP), ("stopping", signal.SIGINT)):
+                self.block(pid_file)
+        self.assertEqual([signal.SIGHUP], calls)
+        self.assertLess(time.monotonic() - began, 3)
+        self.assert_nothing_left(pid_file, fds)
+
+    def test_a_second_signal_while_the_group_stops_kills_it_at_once(self) -> None:
+        stubborn = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(30)"
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        ready = threading.Event()
+        with mock.patch.object(child_process, "STOP_GRACE_SECONDS", 10):
+            with self.assertRaises(KeyboardInterrupt):
+                with child_process.started([sys.executable, "-c", stubborn], stdout=subprocess.PIPE, text=True) as child:
+                    child.read("stdout", lambda text: "ready" in text and ready.set())
+                    self.assertTrue(ready.wait(PID_SECONDS))
+                    began = time.monotonic()
+                    with self.signals_at(("waiting", signal.SIGINT), ("stopping", signal.SIGINT)):
+                        child.wait(30)
+        self.assertLess(time.monotonic() - began, 2, "the stop waited for its grace")
+        self.assertTrue(gone(child.process.pid))
+
+    def test_a_pipe_that_a_process_outside_the_group_holds_waits_a_bounded_time_and_a_signal_ends_the_wait(self) -> None:
+        outside = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os.getpid())); print('ready', flush=True); time.sleep(20)"
+        holder = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {outside!r}, sys.argv[1]], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL); sys.argv[2] == 'wait' and time.sleep(20)"
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        for mode, plan in (("end", ()), ("wait", (("waiting", signal.SIGINT), ("joining", signal.SIGINT)))):
+            grace = 1 if mode == "end" else 10
+            with self.subTest(mode=mode), mock.patch.object(child_process, "THREAD_GRACE_SECONDS", grace):
+                pid_file = self.folder / f"outside-{mode}"
+                ready = threading.Event()
+                began = time.monotonic()
+                with contextlib.ExitStack() as raised:
+                    if plan:
+                        raised.enter_context(self.assertRaises(KeyboardInterrupt))
+                    with child_process.started([sys.executable, "-c", holder, str(pid_file), mode], stdout=subprocess.PIPE, text=True) as child:
+                        child.read("stdout", lambda text: "ready" in text and ready.set())
+                        self.assertTrue(ready.wait(PID_SECONDS))
+                        began = time.monotonic()
+                        with self.signals_at(*plan):
+                            child.wait(END_SECONDS)
+                            child.finish()
+                waited = time.monotonic() - began
+                outside_pid = self.watch(int(pid_file.read_text()))
+                self.assertLess(waited, grace + 2 if mode == "end" else 2)
+                self.assertTrue(alive(outside_pid))
+                os.kill(outside_pid, signal.SIGKILL)
+                self.assertTrue(gone(outside_pid))
+                self.assertEqual(self.originals, {signum: signal.getsignal(signum) for signum in self.originals})
+
+
+class TimeLimitTests(Scratch):
+    def test_check_boundaries_fails_when_git_does_not_end(self) -> None:
+        self.fake("git", "exec sleep 20")
+        with mock.patch.object(check_boundaries, "GIT_SECONDS", 0.5):
+            with self.assertRaisesRegex(check_boundaries.CheckError, r"^git ls-files did not finish in 0\.5 s$"):
+                check_boundaries.Tree(self.folder).files("src")
+
+    def test_check_unused_imports_fails_when_git_does_not_end(self) -> None:
+        self.fake("git", "exec sleep 20")
+        with mock.patch.object(check_unused_imports, "GIT_SECONDS", 0.5):
+            with self.assertRaisesRegex(SystemExit, r"^git ls-files did not finish in 0\.5 s$"):
+                check_unused_imports.tracked_zig_files(self.folder)
+
+    def test_a_gh_that_does_not_end_fails_the_report(self) -> None:
+        self.fake("gh", "exec sleep 20")
+        with mock.patch.object(fuzz_nightly, "GH_SECONDS", 0.5):
+            with self.assertRaisesRegex(fuzz_nightly.FuzzNightlyError, r"^gh issue did not finish in 0\.5 s$"):
+                fuzz_nightly.run_gh(["issue", "list"], None)
+
+
+class OneWayTests(unittest.TestCase):
+    def test_scripts_start_children_only_through_child_process(self) -> None:
+        found = []
+        for path in sorted(SCRIPTS.rglob("*.py")):
+            relative = path.relative_to(ROOT)
+            if "tests" in relative.parts or path.name.startswith("test_") or path == SCRIPTS / "child_process.py":
+                continue
+            found += starts(path.read_bytes(), str(relative))
+        self.assertEqual([], found, "start each child with scripts/child_process.py")
+
+    def test_the_check_finds_each_way_to_start_a_child(self) -> None:
+        for module, names in SPAWNERS.items():
+            for name in names:
+                self.assertTrue(spawns(module, name))
+        self.assertTrue(spawns("os", "execvp") and spawns("os", "spawnlp"))
+        self.assertFalse(spawns("subprocess", "PIPE") or spawns("os", "environ"))
+        source = textwrap.dedent(
+            """
+            import functools
+            import os
+            import subprocess as sp
+            from subprocess import PIPE, check_output
+            def f(p: sp.Popen) -> sp.Popen:
+                q: sp.Popen = p
+                functools.partial(sp.run, ["git"])
+                return os.posix_spawn
+            """
+        ).encode()
+        self.assertEqual(
+            ["x.py:5: subprocess.check_output", "x.py:8: subprocess.run", "x.py:9: os.posix_spawn"],
+            sorted(starts(source, "x.py"), key=lambda line: int(line.split(":")[1])),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

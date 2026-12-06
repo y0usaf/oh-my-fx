@@ -4,6 +4,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const render_request = @import("../render_request.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
+const transcript_blocks = render_engine.transcript_blocks;
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const frame_surface = render_engine.frame_surface;
@@ -60,9 +61,11 @@ fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u1
 
     const marker = omissionMarker(cols);
     const prefix = display_width.prefixByWidthIgnoringAnsi(row, @as(usize, cols) - marker.len);
-    const allocation = try alloc.alloc(u8, prefix.len + marker.len);
+    const close: []const u8 = if (transcript_blocks.linkOpenAfter(prefix)) transcript_blocks.link_close else "";
+    const allocation = try alloc.alloc(u8, prefix.len + close.len + marker.len);
     @memcpy(allocation[0..prefix.len], prefix);
-    @memcpy(allocation[prefix.len..], marker);
+    @memcpy(allocation[prefix.len..][0..close.len], close);
+    @memcpy(allocation[prefix.len + close.len ..], marker);
     return .{ .bytes = allocation, .allocation = allocation };
 }
 
@@ -113,9 +116,12 @@ fn wrappedStaticActivityLabel(
         if (last_row and display_width.visibleWidthIgnoringAnsi(remaining) > available) {
             const marker = omissionMarker(@intCast(@min(available, std.math.maxInt(u16))));
             const content_width = available -| marker.len;
+            const drawn = row[0 .. row.len - remaining.len];
             if (preserve_trailing_context) {
                 const suffix = display_width.suffixByWidthIgnoringAnsi(remaining, content_width);
-                try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, marker, first);
+                try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first);
+                if (transcript_blocks.linkOpenAfter(drawn)) try out.appendSlice(alloc, transcript_blocks.link_close);
+                try out.appendSlice(alloc, marker);
                 try out.appendSlice(alloc, suffix);
             } else {
                 var chunk = display_width.wrapCutIgnoringAnsi(remaining, content_width);
@@ -124,6 +130,9 @@ fn wrappedStaticActivityLabel(
                     chunk = remaining[0..unit.byte_len];
                 }
                 try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first);
+                if (transcript_blocks.linkOpenAfter(row[0 .. drawn.len + chunk.len])) {
+                    try out.appendSlice(alloc, transcript_blocks.link_close);
+                }
                 try out.appendSlice(alloc, marker);
             }
             remaining = "";
@@ -256,7 +265,7 @@ fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool) []
     }
     var w: std.Io.Writer = .fixed(out);
     if (marker_visible) {
-        w.print("{s}{s}{s}", .{ ui_render.permission_auto_style, marker, ui_render.reset_style }) catch return label;
+        w.print("{s}{s}{s}", .{ ui_render.accent_style, marker, ui_render.reset_style }) catch return label;
     } else {
         w.writeAll(" ") catch return label;
     }
@@ -335,7 +344,7 @@ fn writeToolMarkerBlinkText(out: []u8, label: []const u8, shimmer_pos: i16) []co
     var marker_writer: std.Io.Writer = .fixed(&marker_buf);
     if (render_request.markerBlinkVisible(shimmer_pos)) {
         marker_writer.print("{s}{s}{s}", .{
-            ui_render.permission_auto_style,
+            ui_render.accent_style,
             label[marker_start..marker_end],
             ui_render.reset_style,
         }) catch return label;
@@ -552,6 +561,41 @@ test "static status truncation preserves recovery action and attempt suffix" {
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 32);
     }
     try std.testing.expectEqual(@as(usize, 3), line_count);
+}
+
+test "activity label cuts close a link that the cut leaves open before the marker" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://example.com\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+
+    const one_row = try previewActivityRowLabel(alloc, "\u{2022} " ++ link ++ "aaaaaaaaaaaaaaaa" ++ close, 10);
+    defer one_row.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2022} " ++ link ++ "aaaaa" ++ close ++ "...", one_row.bytes);
+
+    const leading = try wrappedStaticActivityLabel(alloc, "\u{2713} " ++ link ++ "aaaa bbbb cccc dddd eeee" ++ close, 10, 2, false);
+    defer leading.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2713} " ++ link ++ "aaaa\n  bbbb" ++ close ++ "...", leading.bytes);
+
+    const trailing = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc dddd eeee ffff", 10, 2, true);
+    defer trailing.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa\n  " ++ close ++ "... ffff", trailing.bytes);
+
+    const closed = try previewActivityRowLabel(alloc, "\u{2022} " ++ link ++ "aa" ++ close ++ " bbbbbbbbbbbb", 10);
+    defer closed.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2022} " ++ link ++ "aa" ++ close ++ " bb...", closed.bytes);
+
+    const own_row = try wrappedStaticActivityLabel(alloc, "\u{2713} aaaa b" ++ link ++ "bbb cccc dddd eeee", 10, 2, false);
+    defer own_row.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2713} aaaa\n  b" ++ link ++ "bbb" ++ close ++ "...", own_row.bytes);
+
+    const middle = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc" ++ close ++ " dddd eeee ffff", 10, 2, true);
+    defer middle.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa\n  " ++ close ++ "... ffff", middle.bytes);
+
+    const bel_link = "\x1b]8;id=1;https://example.com\x07";
+    const bel = try previewActivityRowLabel(alloc, "\u{2022} " ++ bel_link ++ "aaaaaaaaaaaaaaaa", 10);
+    defer bel.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2022} " ++ bel_link ++ "aaaaa" ++ close ++ "...", bel.bytes);
 }
 
 test "static status truncation preserves leading context for non-error statuses" {

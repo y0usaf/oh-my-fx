@@ -501,6 +501,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-login-")));
       const home = join(root, "home");
       mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }));
       const issuerRequests: string[] = [];
       const vercelIssuer = Bun.serve({
         hostname: "127.0.0.1",
@@ -569,6 +570,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       const installedSource = join(root, "glm");
       const newSource = join(root, "plain");
       mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { mods: true } }));
       mkdirSync(installedSource, { recursive: true });
       mkdirSync(newSource, { recursive: true });
       writeFileSync(join(installedSource, "mod.json"), JSON.stringify({ name: "glm", version: "1.0.0", description: "Coding plan" }));
@@ -783,6 +785,7 @@ describe.skipIf(!PYTHON)("sign-in on a hung-up stdin", () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-login-hung-in-${signIn.name}-`)));
       const home = join(root, "home");
       mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }));
       const browser = fakeBrowserLauncher(root);
       const issuer = Bun.serve({
         hostname: "127.0.0.1",
@@ -859,6 +862,7 @@ describe.skipIf(!PYTHON)("sign-in prints no address on a hung-up stdin", () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-login-hung-in-quiet-${signIn.name}-`)));
       const home = join(root, "home");
       mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }));
       const browser = fakeBrowserLauncher(root);
       const origin = countingOAuthOrigin();
       try {

@@ -40,7 +40,182 @@ pub const DurableSessionPreferences = struct {
             .ultrafast_mode = self.ultrafast_mode,
         };
     }
+
+    pub fn withRunChoices(self: DurableSessionPreferences, choices: RunChoices) DurableSessionPreferences {
+        var next = self;
+        if (choices.provider) |provider| next.provider = provider;
+        if (choices.model) |model| next.model = @constCast(model);
+        if (choices.effort) |effort| next.effort = effort;
+        if (choices.fast_mode) |fast| {
+            next.fast_mode = fast;
+            if (fast) next.ultrafast_mode = false;
+        }
+        if (choices.ultrafast_mode) |ultrafast| {
+            next.ultrafast_mode = ultrafast;
+            if (ultrafast) next.fast_mode = false;
+        }
+        return next;
+    }
 };
+
+pub const RunChoices = struct {
+    provider: ?model_provider.ProviderId = null,
+    model: ?[]const u8 = null,
+    effort: ?types.ReasoningEffort = null,
+    fast_mode: ?bool = null,
+    ultrafast_mode: ?bool = null,
+    provider_not_kept: ?ProviderNotKept = null,
+
+    pub fn any(self: RunChoices) bool {
+        return self.provider != null or self.model != null or self.effort != null or
+            self.fast_mode != null or self.ultrafast_mode != null;
+    }
+};
+
+pub const ProviderNotKept = struct {
+    provider: model_provider.ProviderId,
+    model_source: ?ValueSource,
+
+    pub fn text(self: ProviderNotKept, alloc: Allocator) ![]u8 {
+        const name = text_utils.terminalSafe(self.provider.label());
+        const where: []const u8 = if (self.model_source) |source| switch (source) {
+            .env => "outside FX_MODEL",
+            .profile => "outside the launch profile",
+            .flag, .settings, .default => "in the settings",
+        } else "in the settings";
+        return alloc.print("--provider {f} is not kept for this session: no {f} model is set {s}", .{ name, name, where });
+    }
+};
+
+pub const ValueSource = enum {
+    flag,
+    env,
+    settings,
+    profile,
+    default,
+};
+
+pub fn Sourced(comptime T: type) type {
+    return struct { value: T, source: ValueSource };
+}
+
+pub const RunValues = struct {
+    provider: ?Sourced(model_provider.ProviderId) = null,
+    model: ?Sourced([]const u8) = null,
+    durable_provider_model: ?[]const u8 = null,
+    effort: ?Sourced(types.ReasoningEffort) = null,
+    fast_mode: ?Sourced(bool) = null,
+    ultrafast_mode: ?Sourced(bool) = null,
+};
+
+pub fn runChoices(values: RunValues) RunChoices {
+    var choices: RunChoices = .{};
+    const flagged_model = flagValue([]const u8, values.model);
+    if (flagValue(model_provider.ProviderId, values.provider)) |provider| {
+        if (flagged_model orelse values.durable_provider_model) |model| {
+            choices.provider = provider;
+            choices.model = model;
+        } else {
+            debug_trace.logf("session", "run choice dropped provider={s} reason=no_model_outside_the_environment_or_a_profile", .{provider.label()});
+            choices.provider_not_kept = .{ .provider = provider, .model_source = if (values.model) |model| model.source else null };
+        }
+    }
+    if (flagged_model) |model| choices.model = model;
+    choices.effort = flagValue(types.ReasoningEffort, values.effort);
+    choices.fast_mode = flagValue(bool, values.fast_mode);
+    choices.ultrafast_mode = flagValue(bool, values.ultrafast_mode);
+    return choices;
+}
+
+fn flagValue(comptime T: type, value: ?Sourced(T)) ?T {
+    const sourced = value orelse return null;
+    return if (sourced.source == .flag) sourced.value else null;
+}
+
+test "a run keeps only its flags, and a flagged provider only with a model of its own outside the environment and the profile" {
+    const settings_model = "openai/settings-model";
+    const env_model = "openai/env-model";
+
+    const with_env = runChoices(.{
+        .provider = .{ .value = .gateway, .source = .flag },
+        .model = .{ .value = env_model, .source = .env },
+        .durable_provider_model = settings_model,
+    });
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, .gateway), with_env.provider);
+    try std.testing.expectEqualStrings(settings_model, with_env.model.?);
+
+    const with_profile = runChoices(.{
+        .provider = .{ .value = .gateway, .source = .flag },
+        .model = .{ .value = "openai/profile-model", .source = .profile },
+        .durable_provider_model = settings_model,
+    });
+    try std.testing.expectEqualStrings(settings_model, with_profile.model.?);
+
+    const both_flags = runChoices(.{
+        .provider = .{ .value = .codex, .source = .flag },
+        .model = .{ .value = "gpt-flagged", .source = .flag },
+    });
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, .codex), both_flags.provider);
+    try std.testing.expectEqualStrings("gpt-flagged", both_flags.model.?);
+
+    const no_model = runChoices(.{
+        .provider = .{ .value = .codex, .source = .flag },
+        .model = .{ .value = env_model, .source = .env },
+    });
+    try std.testing.expect(!no_model.any());
+    const not_kept = try no_model.provider_not_kept.?.text(std.testing.allocator);
+    defer std.testing.allocator.free(not_kept);
+    try std.testing.expectEqualStrings("--provider codex is not kept for this session: no codex model is set outside FX_MODEL", not_kept);
+    const from_profile = try (ProviderNotKept{ .provider = .grok, .model_source = .profile }).text(std.testing.allocator);
+    defer std.testing.allocator.free(from_profile);
+    try std.testing.expectEqualStrings("--provider grok is not kept for this session: no grok model is set outside the launch profile", from_profile);
+    try std.testing.expect(with_env.provider_not_kept == null);
+
+    const unflagged = runChoices(.{
+        .provider = .{ .value = .codex, .source = .env },
+        .model = .{ .value = env_model, .source = .env },
+        .durable_provider_model = settings_model,
+        .effort = .{ .value = .literal("high"), .source = .profile },
+        .fast_mode = .{ .value = true, .source = .settings },
+        .ultrafast_mode = .{ .value = false, .source = .default },
+    });
+    try std.testing.expect(!unflagged.any());
+
+    const flags = runChoices(.{
+        .model = .{ .value = "openai/flagged", .source = .flag },
+        .effort = .{ .value = .literal("low"), .source = .flag },
+        .fast_mode = .{ .value = false, .source = .flag },
+        .ultrafast_mode = .{ .value = true, .source = .flag },
+    });
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, null), flags.provider);
+    try std.testing.expectEqualStrings("openai/flagged", flags.model.?);
+    try std.testing.expect(flags.effort.?.eql(.literal("low")));
+    try std.testing.expectEqual(@as(?bool, false), flags.fast_mode);
+    try std.testing.expectEqual(@as(?bool, true), flags.ultrafast_mode);
+}
+
+test "a run's choices replace only what it chose, and Fast and Ultrafast exclude each other" {
+    var model = "saved/model".*;
+    const saved: DurableSessionPreferences = .{ .model = &model, .effort = .literal("medium"), .fast_mode = false, .ultrafast_mode = true };
+
+    const none = saved.withRunChoices(.{});
+    try std.testing.expect(!(RunChoices{}).any());
+    try std.testing.expectEqualStrings("saved/model", none.model);
+    try std.testing.expect(none.effort.eql(.literal("medium")));
+    try std.testing.expect(none.ultrafast_mode and !none.fast_mode);
+
+    const fast = saved.withRunChoices(.{ .effort = .literal("high"), .fast_mode = true });
+    try std.testing.expect(fast.effort.eql(.literal("high")));
+    try std.testing.expect(fast.fast_mode and !fast.ultrafast_mode);
+    try std.testing.expectEqualStrings("saved/model", fast.model);
+
+    const both = saved.withRunChoices(.{ .fast_mode = true, .ultrafast_mode = true, .model = "chosen/model" });
+    try std.testing.expect(both.ultrafast_mode and !both.fast_mode);
+    try std.testing.expectEqualStrings("chosen/model", both.model);
+
+    const off = saved.withRunChoices(.{ .ultrafast_mode = false });
+    try std.testing.expect(!off.ultrafast_mode and !off.fast_mode);
+}
 
 pub fn parse_preferences(alloc: Allocator, value: std.json.Value) !DurableSessionPreferences {
     const raw = try requireObject(value);
@@ -560,7 +735,7 @@ pub fn decodeSessionMetadata(
     if (bytes.len == 0 or bytes.len > max_session_metadata_bytes) {
         return error.SessionMetadataTooLarge;
     }
-    var parsed = json_decode.parseFromSlice(SessionMetadata, alloc, bytes, .{
+    var parsed = json_decode.text_only.parseFromSlice(SessionMetadata, alloc, bytes, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
         .max_value_len = max_session_metadata_bytes,
@@ -3018,7 +3193,10 @@ fn parseToolSteps(
 
 fn parseProviderReplay(alloc: Allocator, value: std.json.Value) !?types.ProviderReplay {
     if (value == .null) return null;
-    const parsed = std.json.parseFromValue(types.ProviderReplay, alloc, value, .{}) catch |err| switch (err) {
+    const object = try requireObject(value);
+    _ = try requireString(try requireObject(object.get("source") orelse return error.InvalidSessionFormat), "model");
+    _ = try requireString(object, "parts_json");
+    const parsed = json_decode.parseFromValue(types.ProviderReplay, alloc, value, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSessionFormat,
     };
@@ -3028,6 +3206,29 @@ fn parseProviderReplay(alloc: Allocator, value: std.json.Value) !?types.Provider
         replay.parts_json.len == 0 or replay.parts_json.len > types.ProviderReplay.max_bytes or
         !std.unicode.utf8ValidateSlice(replay.parts_json)) return error.InvalidSessionFormat;
     return try types.dupeProviderReplay(alloc, replay);
+}
+
+test "a saved provider replay reads its model and parts only from JSON strings" {
+    const alloc = std.testing.allocator;
+    const saved = "{\"source\":{\"provider\":\"gateway\",\"model\":\"m\"},\"parts_json\":\"[]\"}";
+    {
+        var tree = try std.json.parseFromSlice(std.json.Value, alloc, saved, .{});
+        defer tree.deinit();
+        const replay = (try parseProviderReplay(alloc, tree.value)).?;
+        defer types.freeProviderReplay(alloc, replay);
+        try std.testing.expectEqualStrings("m", replay.source.model);
+        try std.testing.expectEqualStrings("[]", replay.parts_json);
+    }
+    for ([_][2][]const u8{
+        .{ "\"model\":\"m\"", "\"model\":[27,91,50,74]" },
+        .{ "\"parts_json\":\"[]\"", "\"parts_json\":[91,93]" },
+    }) |swap| {
+        const bytes = try std.mem.replaceOwned(u8, alloc, saved, swap[0], swap[1]);
+        defer alloc.free(bytes);
+        var tree = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer tree.deinit();
+        try std.testing.expectError(error.InvalidSessionFormat, parseProviderReplay(alloc, tree.value));
+    }
 }
 
 pub fn writeToolCalls(writer: *std.Io.Writer, calls: []const session.ToolCall) !void {
@@ -4760,6 +4961,27 @@ test "durable session IDs reject unsafe basenames" {
     var too_long: [256]u8 = undefined;
     @memset(&too_long, 'a');
     try std.testing.expectError(error.InvalidDurableField, validateSessionId(&too_long));
+}
+
+test "session metadata reads its text only from JSON strings" {
+    const alloc = std.testing.allocator;
+    const saved = "{\"schema_version\":4,\"id\":\"s1\",\"origin_workspace_root\":\"/o\",\"workspace_root\":\"/w\",\"created_at_ms\":1,\"updated_at_ms\":1,\"conversation_language\":\"en\",\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":false,\"title\":\"t\",\"subagent_child\":false}";
+    var parsed = try decodeSessionMetadata(alloc, saved);
+    try std.testing.expectEqualStrings("/w", parsed.value.workspace_root);
+    parsed.deinit();
+    for ([_][2][]const u8{
+        .{ "\"s1\"", "[115,49]" },
+        .{ "\"/o\"", "[47,111]" },
+        .{ "\"/w\"", "[47,119]" },
+        .{ "\"en\"", "[101,110]" },
+        .{ "\"m\"", "[109]" },
+        .{ "\"high\"", "[104,105,103,104]" },
+        .{ "\"t\"", "[116]" },
+    }) |swap| {
+        const bytes = try std.mem.replaceOwned(u8, alloc, saved, swap[0], swap[1]);
+        defer alloc.free(bytes);
+        try std.testing.expectError(error.InvalidSessionMetadata, decodeSessionMetadata(alloc, bytes));
+    }
 }
 
 test "durable state rejects invalid metadata fields before returning" {

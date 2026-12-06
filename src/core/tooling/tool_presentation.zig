@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const command_lex = @import("../shell_command/command_lex.zig");
 const command_policy = @import("command_policy.zig");
@@ -43,7 +44,7 @@ pub fn formatCommandPlacementLabel(
 ) Allocator.Error![]const u8 {
     const value = placement orelse return base_label;
     const suffix = value.runnerPhrase() orelse return base_label;
-    return alloc.print("{s} {s}", .{ base_label, suffix });
+    return fmt_rt.allocPrint(alloc, "{s} {s}", .{ base_label, suffix });
 }
 
 pub const SubagentActionState = union(enum) {
@@ -86,12 +87,12 @@ pub fn subagentAction(
         const raw_target = roster orelse words.target orelse named.name orelse words.no_agent orelse return null;
         const target = try text_utils.encodeTerminalSafe(scratch, raw_target, if (roster != null or named.many) 96 else 64);
         const label = switch (state) {
-            .active, .pending => try alloc.print("{s} {s}", .{ words.doing, target.bytes }),
+            .active, .pending => try fmt_rt.allocPrint(alloc, "{s} {s}", .{ words.doing, target.bytes }),
             .stopped => |reason| if (std.mem.eql(u8, reason, "Failed"))
-                try alloc.print("couldn't {s} {s}", .{ words.verb, target.bytes })
+                try fmt_rt.allocPrint(alloc, "couldn't {s} {s}", .{ words.verb, target.bytes })
             else
-                try alloc.print("{s} {s}", .{ reason, target.bytes }),
-            .identity, .completed, .feedback => try alloc.print("{s} {s}", .{ words.done, target.bytes }),
+                try fmt_rt.allocPrint(alloc, "{s} {s}", .{ reason, target.bytes }),
+            .identity, .completed, .feedback => try fmt_rt.allocPrint(alloc, "{s} {s}", .{ words.done, target.bytes }),
         };
         errdefer alloc.free(label);
         return .{ .label = label, .detail = try alloc.dupe(u8, "") };
@@ -103,28 +104,28 @@ pub fn subagentAction(
     const preview = try subagentPreview(scratch, raw_preview);
     const label = switch (state) {
         .identity => try alloc.dupe(u8, name.bytes),
-        .active => try alloc.print("{s} working", .{name.bytes}),
-        .pending => try alloc.print("{s} still running", .{name.bytes}),
-        .completed => try alloc.print("sent to {s}", .{name.bytes}),
-        .feedback => |delivery| try alloc.print("{s} feedback {s}", .{ name.bytes, switch (delivery) {
+        .active => try fmt_rt.allocPrint(alloc, "{s} working", .{name.bytes}),
+        .pending => try fmt_rt.allocPrint(alloc, "{s} still running", .{name.bytes}),
+        .completed => try fmt_rt.allocPrint(alloc, "sent to {s}", .{name.bytes}),
+        .feedback => |delivery| try fmt_rt.allocPrint(alloc, "{s} feedback {s}", .{ name.bytes, switch (delivery) {
             .queued => "queued",
             .applied => "applied",
             .not_applied => "not applied",
         } }),
         .stopped => |reason| if (std.mem.eql(u8, reason, "Failed"))
-            try alloc.print("{s} failed", .{name.bytes})
+            try fmt_rt.allocPrint(alloc, "{s} failed", .{name.bytes})
         else if (std.mem.eql(u8, reason, "Busy"))
-            try alloc.print("{s} busy; message not sent", .{name.bytes})
+            try fmt_rt.allocPrint(alloc, "{s} busy; message not sent", .{name.bytes})
         else if (std.mem.eql(u8, reason, "Cancelled") or std.mem.eql(u8, reason, "Interrupted"))
-            try alloc.print("{s} interrupted", .{name.bytes})
+            try fmt_rt.allocPrint(alloc, "{s} interrupted", .{name.bytes})
         else
-            try alloc.print("{s} {s}", .{ reason, name.bytes }),
+            try fmt_rt.allocPrint(alloc, "{s} {s}", .{ reason, name.bytes }),
     };
     errdefer alloc.free(label);
     const detail = if (preview.len == 0)
         try alloc.dupe(u8, "")
     else
-        try alloc.print("· {s}", .{preview});
+        try fmt_rt.allocPrint(alloc, "· {s}", .{preview});
     return .{ .label = label, .detail = detail };
 }
 
@@ -1677,7 +1678,7 @@ fn resolveTerminalDisplayTargetBounded(
         &.{},
         max_encoded_bytes,
     ));
-    var snapshot = try runtime.terminalProjection(std.heap.c_allocator);
+    var snapshot = try runtime.terminalProjection(tool_dispatch.presentation_scratch_allocator);
     defer snapshot.deinit();
     return @as(?[]const u8, try resolveTerminalSessionTargetFromRows(
         alloc,
@@ -2727,6 +2728,101 @@ test "terminal display target is call-local across a cold inspect projection upd
     ) orelse return error.TestExpectedEqual;
     defer alloc.free(next_target);
     try std.testing.expectEqualStrings("npm run dev", next_target);
+}
+
+test "the live terminal display target frees its copy of the session rows" {
+    const alloc = std.testing.allocator;
+    const session_id = "terminal-live-session";
+    const facts = terminal_contracts.SessionFacts{
+        .session_id = session_id,
+        .lifecycle = .running,
+        .attention = .{},
+        .backend = .native,
+        .output_cursor = .{ .segment = 1, .offset = 0 },
+        .screen_recovery = .{ .unavailable = .missing },
+    };
+    var terminal_client: terminal_client_runtime.Runtime = .{};
+    defer terminal_client.projection.deinit(alloc);
+    try terminal_client.projection.observe(
+        alloc,
+        .{ .inspect = .{ .session_id = session_id } },
+        .{ .success = .{ .inspect = .{
+            .session = facts,
+            .shell = "/bin/zsh",
+            .cwd = "/tmp/workspace",
+            .command = "npm run dev",
+        } } },
+    );
+
+    const target = (try resolveTerminalDisplayTarget(alloc, test_tool_registry, "/tmp/workspace", &terminal_client, null, .{
+        .id = "interact",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"interact\",\"session_id\":\"terminal-live-session\"}",
+    })).?;
+    defer alloc.free(target);
+    try std.testing.expectEqualStrings("npm run dev", target);
+}
+
+test "the live terminal display target copies the session rows on the leak-checked scratch allocator" {
+    const alloc = std.testing.allocator;
+    const session_id = "terminal-live-session";
+    const command = try alloc.alloc(u8, 1 << 20);
+    defer alloc.free(command);
+    @memset(command, 'x');
+    @memcpy(command[0.."npm run dev ".len], "npm run dev ");
+    const facts = terminal_contracts.SessionFacts{
+        .session_id = session_id,
+        .lifecycle = .running,
+        .attention = .{},
+        .backend = .native,
+        .output_cursor = .{ .segment = 1, .offset = 0 },
+        .screen_recovery = .{ .unavailable = .missing },
+    };
+    var terminal_client: terminal_client_runtime.Runtime = .{};
+    defer terminal_client.projection.deinit(alloc);
+    try terminal_client.projection.observe(
+        alloc,
+        .{ .inspect = .{ .session_id = session_id } },
+        .{ .success = .{ .inspect = .{
+            .session = facts,
+            .shell = "/bin/zsh",
+            .cwd = "/tmp/workspace",
+            .command = command,
+        } } },
+    );
+
+    var parse_refusals: usize = 0;
+    var row_copy_refusals: usize = 0;
+    var output_buffer: [8192]u8 = undefined;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var output: std.heap.FixedBufferAllocator = .init(&output_buffer);
+        var once: testing_allocator.OneShotFailure = .{ .child = std.heap.page_allocator, .fail_index = fail_index };
+        const saved = std.testing.allocator_instance;
+        std.testing.allocator_instance = .init(once.allocator(), .{});
+        const result = resolveTerminalDisplayTarget(output.allocator(), test_tool_registry, "/tmp/workspace", &terminal_client, null, .{
+            .id = "interact",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"interact\",\"session_id\":\"terminal-live-session\"}",
+        });
+        const leaks = std.testing.allocator_instance.deinit();
+        testing_allocator.restore(saved);
+        try std.testing.expectEqual(@as(usize, 0), leaks);
+        if (!once.induced) {
+            const target = (try result) orelse return error.TestExpectedDisplayTarget;
+            try std.testing.expectStringStartsWith(target, "npm run dev");
+            break;
+        }
+        if (result) |target| {
+            try std.testing.expect(target == null);
+            parse_refusals += 1;
+        } else |err| {
+            if (err != error.OutOfMemory) return err;
+            row_copy_refusals += 1;
+        }
+    }
+    try std.testing.expect(parse_refusals > 0);
+    try std.testing.expect(row_copy_refusals > 0);
 }
 
 test "tool presentation frees all formatted output with a normal allocator" {

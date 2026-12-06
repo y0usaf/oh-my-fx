@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const build_options = @import("build_options");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
 const grep_search = @import("../../core/workspace/grep_search.zig");
@@ -135,7 +136,7 @@ fn parseOptionalInteger(
 ) tool_dispatch.DispatchError!OptionalIntegerParse {
     const value = object.get(key) orelse return .missing;
     if (value != .integer or value.integer < min_value) {
-        return .{ .failure = try alloc.print("grep_files field \"{s}\" must be a {s} integer", .{ key, description }) };
+        return .{ .failure = try fmt_rt.allocPrint(alloc, "grep_files field \"{s}\" must be a {s} integer", .{ key, description }) };
     }
     return .{ .value = @intCast(value.integer) };
 }
@@ -230,7 +231,7 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
     if (input.include) |include| {
         include_pattern = glob_pattern.Pattern.compile(arena, include) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.PatternTooLong => return .{ .failure = try ctx.allocator.print("grep_files field \"include\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
+            error.PatternTooLong => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "grep_files field \"include\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
         };
     }
 
@@ -296,7 +297,7 @@ fn searchFailure(
 }
 
 fn statRoot(absolute_root: []const u8) anyerror!std.Io.File.Stat {
-    return std.Io.Dir.cwd().statFile(io_mod.getIo(), absolute_root, .{});
+    return io_mod.statFile(std.Io.Dir.cwd(), absolute_root, .{});
 }
 
 fn formatMatches(
@@ -340,7 +341,7 @@ fn formatMatches(
     }
 
     if (end < matches.len) {
-        out.writer.print("... more matches available; use offset {d} to continue\n", .{end}) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "... more matches available; use offset {d} to continue\n", .{end}) catch return error.OutOfMemory;
     }
     try writeGrepResultNotes(&out.writer, result);
 
@@ -478,7 +479,7 @@ fn formatFilesWithMatches(
         }
     }
     if (end < files.items.len) {
-        out.writer.print("... more files available; use offset {d} to continue\n", .{end}) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "... more files available; use offset {d} to continue\n", .{end}) catch return error.OutOfMemory;
     }
     try writeGrepResultNotes(&out.writer, result);
 
@@ -491,7 +492,7 @@ fn writeGrepResultNotes(
 ) error{OutOfMemory}!void {
     if (result.truncated_reason) |reason| {
         switch (reason) {
-            .collection_cap => writer.print("... match collection cap reached at {d} matches before all candidate files were scanned\n", .{grep_search.collection_cap}) catch return error.OutOfMemory,
+            .collection_cap => fmt_rt.print(writer, "... match collection cap reached at {d} matches before all candidate files were scanned\n", .{grep_search.collection_cap}) catch return error.OutOfMemory,
         }
     }
     try candidateCompleteness(result).writeNotes(writer);
@@ -631,10 +632,10 @@ fn grepArgsJson(
         try out.writer.print(",\"case_insensitive\":{}", .{value});
     }
     if (head_limit) |value| {
-        try out.writer.print(",\"head_limit\":{d}", .{value});
+        try fmt_rt.print(&out.writer, ",\"head_limit\":{d}", .{value});
     }
     if (offset) |value| {
-        try out.writer.print(",\"offset\":{d}", .{value});
+        try fmt_rt.print(&out.writer, ",\"offset\":{d}", .{value});
     }
     try out.writer.writeByte('}');
     return try out.toOwnedSlice();
@@ -1847,4 +1848,33 @@ test "grep_files classifiers are read-only and reversible" {
 
     try std.testing.expect(readsOnly(erased));
     try std.testing.expect(!isIrreversible(erased));
+}
+
+test "statRoot returns NotDir when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/plain.txt", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "plain.txt" });
+    defer alloc.free(missing);
+    try std.testing.expectError(error.FileNotFound, statRoot(missing));
+
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "plain.txt" });
+    defer alloc.free(present);
+    try std.testing.expectEqual(std.Io.File.Kind.file, (try statRoot(present)).kind);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "plain.txt" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotDir, statRoot(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "plain.txt" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotDir, statRoot(ancestor_blocked));
 }

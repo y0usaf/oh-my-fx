@@ -564,7 +564,7 @@ fn loadFromKeychain(alloc: Allocator, keychain: KeychainBackend) !?Record {
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Record {
     var current = (session_presence.openCurrent(fx_dir.*, auth_file_name) catch |err| {
-        debug_trace.logf("auth", "Google session load failed step=open_file err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "Google session load failed step=open_file err={t}", .{err});
         return session_presence.storageError(auth_file_name, err);
     }) orelse return null;
     defer current.file.close(io_mod.getIo());
@@ -587,7 +587,7 @@ fn parseLoaded(alloc: Allocator, source: []const u8, bytes: []const u8) !Record 
     return parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("auth", "Google session load failed source={s} step=parse err={s}", .{ source, @errorName(err) });
+            debug_trace.logf("auth", "Google session load failed source={s} step=parse err={t}", .{ source, err });
             return err;
         },
     };
@@ -625,7 +625,7 @@ const AccountsList = struct {
                 .object_end => break,
                 else => return error.UnexpectedToken,
             };
-            const value = try json_decode.innerParse(AccountInput, allocator, source, options);
+            const value = try json_decode.text_only.innerParse(AccountInput, allocator, source, options);
             var existing: ?usize = null;
             for (list.items, 0..) |entry, idx| {
                 if (std.mem.eql(u8, entry.key, key)) {
@@ -660,7 +660,7 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
 
-    const parsed = json_decode.parseFromSliceLeaky(JsonRecord, arena.allocator(), bytes, .{
+    const parsed = json_decode.text_only.parseFromSliceLeaky(JsonRecord, arena.allocator(), bytes, .{
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1254,6 +1254,28 @@ test "Google session backend selection uses Keychain on macOS only when enabled"
     try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, true));
 }
 
+test "Google session reads each text only from a JSON string" {
+    const sample =
+        \\{"schema_version":1,"active_account_sub":"1076915035","accounts":{"1076915035":{"subject":"1076915035","email":"developer@example.com","client_id":"client-1","refresh_token":"1//r1","refresh_token_expires_at_s":1764115200,"access_token":"ya29.a1","access_token_expires_at_s":1763514000,"dpop_private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE","dpop_nonce":"n1","granted_scopes":["openid"]}}}
+    ;
+    var record = try parse(testing.allocator, sample);
+    record.deinit(testing.allocator);
+    for ([_][2][]const u8{
+        .{ "\"active_account_sub\":\"1076915035\"", "\"active_account_sub\":[49,48,55,54,57,49,53,48,51,53]" },
+        .{ "\"subject\":\"1076915035\"", "\"subject\":[49,48,55,54,57,49,53,48,51,53]" },
+        .{ "\"developer@example.com\"", "[100,101,118]" },
+        .{ "\"client-1\"", "[99,45,49]" },
+        .{ "\"1//r1\"", "[114,49]" },
+        .{ "\"ya29.a1\"", "[97,49]" },
+        .{ "\"n1\"", "[110,49]" },
+        .{ "[\"openid\"]", "[[111,112,101,110,105,100]]" },
+    }) |swap| {
+        const bytes = try std.mem.replaceOwned(u8, testing.allocator, sample, swap[0], swap[1]);
+        defer testing.allocator.free(bytes);
+        try testing.expectError(error.InvalidGoogleSession, parse(testing.allocator, bytes));
+    }
+}
+
 test "Google session parse cleans up allocation failures" {
     try testing.checkAllAllocationFailures(testing_allocator.no_resize, checkParseAllocationFailures, .{});
 }
@@ -1313,6 +1335,7 @@ test "a Google session record parses or is refused on fuzzed bytes, and what par
             "",
             "{}",
             "{\"schema_version\":2,\"active_account_sub\":\"1\",\"accounts\":{}}",
+            "{\"schema_version\":1,\"active_account_sub\":\"1\",\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":[117],\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
             "{\"schema_version\":1,\"active_account_sub\":\"1\",\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
             "{\"schema_version\":1,\"active_account_sub\":\"1\",\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"bad\",\"granted_scopes\":[\"openid\"]}}}",
         }) ++ @import("fuzz_corpus").google_session_parse.*),

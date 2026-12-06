@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -793,8 +794,8 @@ const TestSession = struct {
 
     fn repository(t: *TestSession, name: []const u8) ![]u8 {
         var buf: [256]u8 = undefined;
-        try t.tmp.dir.createDirPath(std.testing.io, try std.mem.print(&buf, "repos/{s}/.git", .{name}));
-        try t.tmp.dir.createDirPath(std.testing.io, try std.mem.print(&buf, "repos/{s}/src", .{name}));
+        try t.tmp.dir.createDirPath(std.testing.io, try fmt_rt.bufPrint(&buf, "repos/{s}/.git", .{name}));
+        try t.tmp.dir.createDirPath(std.testing.io, try fmt_rt.bufPrint(&buf, "repos/{s}/src", .{name}));
         return std.Io.Dir.path.join(std.testing.allocator, &.{ t.home, "repos", name, "src" });
     }
 

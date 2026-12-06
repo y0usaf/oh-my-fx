@@ -64,14 +64,16 @@ function pieceData(folder: string, data: any): any {
   return data;
 }
 
-export function diskTurn(folder: string, killed: boolean): { calls: string[]; stamps: number[]; written: number[]; superseded: number; ended: boolean } {
+export function diskTurn(folder: string, killed: boolean): { calls: string[]; stamps: number[]; written: number[]; superseded: number; ended: boolean; compacted: number } {
   let calls: string[] = [];
   let stamps: number[] = [];
   let written: number[] = [];
   let superseded = 0;
   let ended = false;
+  let compacted = 0;
   for (const value of (killed ? parseCompleteJsonlLines : parseEndedJsonlLines)(readFileSync(join(folder, "log.jsonl"), "utf8"))) {
     if (value.kind === "turn_committed" || value.kind === "turn_interrupted") ended = true;
+    if (value.kind === "compacted") compacted += 1;
     if (value.kind !== "item") continue;
     if (value.type === "superseded") {
       superseded += 1;
@@ -85,7 +87,7 @@ export function diskTurn(folder: string, killed: boolean): { calls: string[]; st
       written.push(Number(value.ts));
     }
   }
-  return { calls, stamps, written, superseded, ended };
+  return { calls, stamps, written, superseded, ended, compacted };
 }
 
 export function diskObservation(folder: string, killed: boolean): Observation {

@@ -1272,13 +1272,17 @@ pub const ConversationTurnBuilder = struct {
         try self.model_calls.append(self.alloc, owned);
     }
 
-    pub fn noteOwnResend(self: *ConversationTurnBuilder, try_number: u32) void {
+    pub fn noteOwnResend(self: *ConversationTurnBuilder, try_number: u32, cause: ?[]const u8) !void {
         var index = self.model_calls.items.len;
         while (index > 0) {
             index -= 1;
             const record = &self.model_calls.items[index];
             if (record.purpose != .turn) continue;
-            if (record.outcome == .failed and record.next_try == null) record.next_try = try_number;
+            if (record.outcome != .failed or record.next_try != null) return;
+            const copy = if (cause) |words| try self.alloc.dupe(u8, words) else null;
+            if (record.retry_cause) |old| self.alloc.free(old);
+            record.retry_cause = copy;
+            record.next_try = try_number;
             return;
         }
     }

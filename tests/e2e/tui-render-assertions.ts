@@ -37,6 +37,29 @@ export function isDividerRow(line: string): boolean {
   return dividerChars >= Math.floor(normalized.length * 0.6);
 }
 
+export function catalogMenuItemCount(grid: string[], title: string): number | null {
+  const start = grid.findIndex((line) => {
+    const text = line.trimEnd();
+    return text === title || text.startsWith(`${title} `);
+  });
+  if (start < 0) return null;
+  let count = 0;
+  for (const line of grid.slice(start + 1)) {
+    if (isDividerRow(line)) break;
+    const text = line.trim();
+    if (text.length === 0) continue;
+    const more = /^↓ (\d+) more$/.exec(text);
+    if (more) {
+      count += Number(more[1]);
+      continue;
+    }
+    if (/ /.test(text) && !/ {2,}/.test(text)) continue;
+    if (text === "Tools") continue;
+    count += 1;
+  }
+  return count;
+}
+
 function isFooterHintRow(line: string): boolean {
   const normalized = normalizeGridLine(line).trim();
   return (

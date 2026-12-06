@@ -1,18 +1,18 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 tlc_verdicts "$@" <<'VERDICTS'
 ConfiguredRequest configured-request -
 ConfiguredRequest configured-request-deep -
+ConfiguredRequest configured-request-off-ladder -
 ConfiguredRequest configured-request-today ConfiguredEffortSent
 ConfiguredRequest configured-request-mutation-owned-key OwnedKeysKeepFxValue
 ConfiguredRequest configured-request-mutation-undeclared-effort EffortOnlyWhenDeclared
 ConfiguredRequest configured-request-mutation-request-beats-level LevelBeatsRequest
-ConfiguredRequest configured-request-mutation-silent-drop IgnoredEffortNoticed
-ConfiguredRequest configured-request-mutation-notice-repeats NoticeOncePerSession
-ConfiguredRequest configured-request-mutation-notice-always NoticeOnlyWhenIgnored
+ConfiguredRequest configured-request-mutation-drop-undeclared EffortFitsTheWish
+ConfiguredRequest configured-request-mutation-notice-per-send NoEffortNotice
 ConfiguredRequest configured-request-mutation-wrong-limit-field LimitInConfiguredField
 ConfiguredRequest configured-request-mutation-no-cap AtMostTwoNotesInARow
 ConfiguredRequest configured-request-mutation-resend-again NeverLowTwiceInARow

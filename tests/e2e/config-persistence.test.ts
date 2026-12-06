@@ -221,7 +221,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       (fixture.settings.providers.local as any).auth = { type: "bearer", env: "FX_TEST_LOCAL_TOKEN" };
       fixture.save();
       const env = { ...fixture.env, FX_TEST_LOCAL_TOKEN: "local-only-token" };
-      const created = await runFx(["ask", "--json", "remember remote"], { cwd: fixture.workspace, env: { ...env, FX_PROVIDER: "remote" } });
+      const created = await runFx(["ask", "--json", "--provider", "remote", "remember remote"], { cwd: fixture.workspace, env });
       if (created.code !== 0) throw new Error(created.stdout + created.stderr);
       const id = JSON.parse(created.stdout).session_id;
       for (const [index, override] of [undefined, "local"].entries()) {
@@ -252,7 +252,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       (fixture.settings.providers.local as any).auth = { type: "bearer", env: "FX_TEST_LOCAL_TOKEN" };
       fixture.save();
       const env = { ...fixture.env, FX_TEST_LOCAL_TOKEN: "local-only-token" };
-      const created = await runFx(["ask", "--json", "remember remote"], { cwd: fixture.workspace, env: { ...env, FX_PROVIDER: "remote" } });
+      const created = await runFx(["ask", "--json", "--provider", "remote", "remember remote"], { cwd: fixture.workspace, env });
       if (created.code !== 0) throw new Error(created.stdout + created.stderr);
       const id = JSON.parse(created.stdout).session_id;
       session = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume ${JSON.stringify(id)}`, cwd: fixture.workspace, env: { ...env, FX_TEST_PROVIDER_TOKEN: undefined } });
@@ -1134,7 +1134,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(readFileSync(settingsPath, "utf8")).toBe(initialSettings);
         await session.sendKeys("Enter");
         await session.waitForText("default", TIMEOUT);
-        for (let i = 0; i < 2; i += 1) await session.sendKeys("Down");
+        await session.sendKeys("Down");
         await session.waitForText("xhigh", TIMEOUT);
         await session.sendKeys("Enter");
         await session.waitForText("normal", TIMEOUT);
@@ -1196,7 +1196,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-openai-capabilities-"));
       const gateway = startFakeGateway(
         [
-          fakeGatewayFinalText("GPT 5.6 stale effort filtered"),
+          fakeGatewayFinalText("GPT 5.6 stale effort fitted"),
           fakeGatewayFinalText("GPT 5.6 max fast complete"),
         ],
         {
@@ -1256,9 +1256,9 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         );
         expect(staleResult.code).toBe(0);
         expect(gateway.requests).toHaveLength(1);
-        expect(JSON.parse(gateway.requests[0]!.body)).not.toHaveProperty(
-          "reasoning",
-        );
+        expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({
+          reasoning: "max",
+        });
         expect(JSON.parse(gateway.requests[0]!.body)).not.toHaveProperty("fast");
         expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({
           providerOptions: { gateway: { speed: "fast" } },
@@ -1280,7 +1280,6 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendKeys("Enter");
         const efforts = await session.waitForText("default", TIMEOUT);
         expect(efforts).not.toContain("minimal");
-        for (let i = 0; i < 2; i += 1) await session.sendKeys("Down");
         await session.waitForText("max", TIMEOUT);
         await session.sendKeys("Enter");
         await session.waitForText("normal", TIMEOUT);
@@ -1296,7 +1295,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         );
         expect(stored).toMatchObject({
           models: { gateway: "openai/gpt-5.6-sol" },
-          effort: "max",
+          effort: "minimal",
           fast_mode: true,
         });
 
@@ -1721,14 +1720,20 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect([bad.code, bad.stdout, bad.stderr]).toEqual([
           2,
           "",
-          "fx config: invalid value for sandbox_project: acme corp (use 1 to 100 letters, digits, -, _, or .)\n",
+          "fx config: invalid value for sandbox_project: acme corp (use 1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed)\n",
         ]);
         const tooLong = await runFx(["config", "set", "sandbox_project", "a".repeat(101)], { cwd, env });
         expect(tooLong.code).toBe(2);
         const dotTeam = await runFx(["config", "set", "sandbox_team", ".."], { cwd, env });
-        expect(dotTeam.code).toBe(2);
+        expect([dotTeam.code, dotTeam.stderr]).toEqual([
+          2,
+          "fx config: invalid value for sandbox_team: .. (use 1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed)\n",
+        ]);
         const dotProj = await runFx(["config", "set", "sandbox_project", "."], { cwd, env });
-        expect(dotProj.code).toBe(2);
+        expect([dotProj.code, dotProj.stderr]).toEqual([
+          2,
+          "fx config: invalid value for sandbox_project: . (use 1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed)\n",
+        ]);
         expect(settings()).toEqual({ sandbox_team: "acme" });
 
         const unset = await runFx(["config", "unset", "sandbox_team"], { cwd, env });

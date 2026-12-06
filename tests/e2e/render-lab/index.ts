@@ -13,9 +13,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { FX_BIN, REPO_ROOT } from "../../evals/eval-helpers";
+import { FX_BIN, REPO_ROOT, fxPaneEnvArgs } from "../../evals/eval-helpers";
+import { endPending, untilStopped } from "../fixtures/held-replies";
 import {
-  DEFAULT_UNSET_ENV_KEYS,
   fakeGatewayTitleDefault,
   fxChildEnv,
   isVolatileTokenStatusRow,
@@ -1640,11 +1640,12 @@ function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixtu
   const responseGate = new Promise<void>((resolve) => {
     releaseResponseGate = resolve;
   });
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       if (request.method === "POST" && url.pathname === LOCAL_GATEWAY_CHAT_PATH) {
         const bodyPeek = await request.clone().text();
@@ -1694,7 +1695,7 @@ function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixtu
       }
 
       return new Response("not found", { status: 404 });
-    },
+    })(), "fixture stopped"),
   });
   const baseUrl = `http://127.0.0.1:${server.port}`;
   return {
@@ -1708,6 +1709,7 @@ function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixtu
     },
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
 }
@@ -1720,10 +1722,11 @@ function startActiveToolGatewayFixture(): LocalGatewayFixture {
   const responseGate = new Promise<void>((resolve) => {
     releaseResponseGate = resolve;
   });
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       if (request.method === "POST" && url.pathname === LOCAL_GATEWAY_CHAT_PATH) {
         const bodyPeek = await request.clone().text();
@@ -1763,7 +1766,7 @@ function startActiveToolGatewayFixture(): LocalGatewayFixture {
         return new Response(sse, { headers: { "content-type": "text/event-stream" } });
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fixture stopped"),
   });
   const baseUrl = `http://127.0.0.1:${server.port}`;
   return {
@@ -1775,7 +1778,10 @@ function startActiveToolGatewayFixture(): LocalGatewayFixture {
       responseReleased = true;
       releaseResponseGate();
     },
-    stop() { server.stop(true); },
+    stop() {
+      server.stop(true);
+      endPending(pending);
+    },
   };
 }
 
@@ -1800,11 +1806,12 @@ function startObservabilityGatewayFixture(
   ].join("\n");
   const command =
     `printf '\\117\\102\\123\\105\\122\\126\\101\\102\\111\\114\\111\\124\\131\\137\\124\\117\\117\\114\\137\\117\\125\\124\\120\\125\\124\\n'; ${OBSERVABILITY_TOOL_COMMAND}`;
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       if (request.method === "POST" && url.pathname === LOCAL_GATEWAY_CHAT_PATH) {
         const bodyPeek = await request.clone().text();
@@ -1878,7 +1885,7 @@ function startObservabilityGatewayFixture(
         return gatewaySse(events);
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fixture stopped"),
   });
   const baseUrl = `http://127.0.0.1:${server.port}`;
   return {
@@ -1892,6 +1899,7 @@ function startObservabilityGatewayFixture(
     },
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
 }
@@ -2081,8 +2089,7 @@ async function writeReplaySummary(manifest: RenderLabManifest): Promise<void> {
 export function renderLabPaneCommand(shell: string, assignments: Record<string, string>): string {
   return [
     "env",
-    ...DEFAULT_UNSET_ENV_KEYS.flatMap((key) => ["-u", key]),
-    ...Object.entries(assignments).map(([key, value]) => `${key}=${shellQuote(value)}`),
+    ...fxPaneEnvArgs(assignments),
     shellQuote(shell),
     "-d",
     "-i",

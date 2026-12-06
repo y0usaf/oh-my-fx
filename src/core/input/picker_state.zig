@@ -131,6 +131,7 @@ pub const State = struct {
     model_picker_stage: ModelPickerStage = .model,
     model_picker_pending_model: std.ArrayList(u8) = .empty,
     model_picker_effort_index: usize = 0,
+    model_picker_effort_preselect: ?usize = null,
     model_picker_effort_window_start: usize = 0,
     model_picker_fast_index: usize = 0,
     model_picker_fast_window_start: usize = 0,
@@ -503,6 +504,7 @@ pub const State = struct {
         self.model_picker_pending_model.appendSliceAssumeCapacity(stable_model);
         self.model_picker_stage = stage;
         self.model_picker_effort_index = effort_index;
+        self.model_picker_effort_preselect = null;
         self.model_picker_effort_window_start = 0;
         self.model_picker_fast_index = if (ultrafast_mode) 2 else if (fast_mode) 1 else 0;
         self.model_picker_fast_window_start = 0;
@@ -512,6 +514,7 @@ pub const State = struct {
         self.model_picker_stage = .model;
         self.model_picker_pending_model.clearRetainingCapacity();
         self.model_picker_effort_index = 0;
+        self.model_picker_effort_preselect = null;
         self.model_picker_effort_window_start = 0;
         self.model_picker_fast_index = 0;
         self.model_picker_fast_window_start = 0;
@@ -594,6 +597,26 @@ pub fn filterAnnotatedLabels(
         if (!keep.keeps(i)) continue;
         labels[kept] = labels[i];
         annotations[kept] = annotations[i];
+        kept += 1;
+    }
+    return kept;
+}
+
+pub fn filterAnnotatedLabelRows(
+    comptime Row: type,
+    query: []const u8,
+    labels: [][]const u8,
+    annotations: [][]const u8,
+    rows: []Row,
+    count: usize,
+) usize {
+    const keep: fuzzy_match.Filter(fuzzy_match.LabelMatches) = .init(.{ .labels = labels[0..count], .query = query }, count);
+    var kept: usize = 0;
+    for (0..count) |i| {
+        if (!keep.keeps(i)) continue;
+        labels[kept] = labels[i];
+        annotations[kept] = annotations[i];
+        rows[kept] = rows[i];
         kept += 1;
     }
     return kept;

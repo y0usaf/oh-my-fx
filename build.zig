@@ -104,6 +104,7 @@ pub fn build(b: *std.Build) void {
     const session_manager = addSessionManager(b, exe.root_module, target, optimize, null, fuzz_corpora);
     session_manager.sanitize_thread = sanitize_thread;
 
+    attachColdBlobs(b, exe.root_module);
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -119,13 +120,17 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
+    withoutTmux(run_exe_tests);
     run_exe_tests.step.dependOn(b.getInstallStep());
     const test_paths = b.addOptions();
     test_paths.addOptionPathUntracked("product_exe", b.graph.path(.install_bin, "fx"));
     test_paths.addOptionPathUntracked("source_root", b.path("src"));
     const test_paths_module = test_paths.createModule();
     exe.root_module.addImport("test_paths", test_paths_module);
-    const pgso_tests = b.addTest(.{ .root_module = exe.root_module });
+    const pgso_tests = b.addTest(.{
+        .root_module = exe.root_module,
+        .filters = test_filters,
+    });
     pgso_tests.pie = true;
     const install_pgso_tests = b.addInstallArtifact(pgso_tests, .{ .dest_sub_path = "fx-test" });
     b.step("install-test", "Install the unit test executable without running it").dependOn(&install_pgso_tests.step);
@@ -137,6 +142,16 @@ pub fn build(b: *std.Build) void {
         .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),
     });
     session_manager_hook_tests.root_module.sanitize_thread = sanitize_thread;
+    const session_manager_hook_surface_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/tla/session_manager/trace/hooks_surface_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    session_manager_hook_surface_tests.root_module.addImport("session_manager", session_manager_hook_tests.root_module);
+    session_manager_hook_surface_tests.root_module.sanitize_thread = sanitize_thread;
     if (sanitize_thread and target.result.os.tag == .linux and
         (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
     {
@@ -154,9 +169,11 @@ pub fn build(b: *std.Build) void {
         session_manager_hook_tests.root_module.addObject(tsan_mremap);
     }
     const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);
+    const run_session_manager_hook_surface_tests = b.addRunArtifact(session_manager_hook_surface_tests);
     const session_manager_test_step = b.step("test-session-manager", "Run the session manager's tests");
     session_manager_test_step.dependOn(&run_session_manager_tests.step);
     session_manager_test_step.dependOn(&run_session_manager_hook_tests.step);
+    session_manager_test_step.dependOn(&run_session_manager_hook_surface_tests.step);
 
     const test_fx_step = b.step("test-fx", "Run fx's own unit tests, without the session manager and fuzz seed tests");
     test_fx_step.dependOn(&run_exe_tests.step);
@@ -165,6 +182,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_session_manager_tests.step);
     test_step.dependOn(&run_session_manager_hook_tests.step);
+    test_step.dependOn(&run_session_manager_hook_surface_tests.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fuzz_seed })).step);
 
     const fuzz_step = b.step(
@@ -182,6 +200,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    attachColdBlobs(b, fuzz_root);
     fuzz_root.addImport("build_options", build_options.createModule());
     fuzz_root.addImport("fuzz_corpus", fuzz_corpus);
     fuzz_root.addImport("fuzz_seed", fuzz_seed);
@@ -247,6 +266,7 @@ pub fn build(b: *std.Build) void {
     );
     test_flight_recorder_lab_step.dependOn(&run_flight_recorder_lab_tests.step);
 
+    attachColdBlobs(b, benchmark_exports_mod);
     const run_bench = b.addRunArtifact(file_index_bench);
     run_bench.step.dependOn(&install_bench.step);
     run_bench.addPassthruArgs();
@@ -380,7 +400,10 @@ pub fn build(b: *std.Build) void {
             output_name,
         );
         pgso_ir_step.dependOn(&install_ir.step);
-        if (artifact == .unit_tests) pgso_ir_step.dependOn(b.getInstallStep());
+        if (artifact == .unit_tests) {
+            selected.step.dependOn(b.getInstallStep());
+            pgso_ir_step.dependOn(b.getInstallStep());
+        }
     } else {
         const missing_artifact = b.addFail(
             "pgso-ir requires -Dpgso-artifact",
@@ -534,10 +557,13 @@ fn addWasmArtifact(
     _ = addSessionManager(b, wasm_exe.root_module, wasm_target, .small, true, &.{});
 
     const install_wasm = b.addInstallArtifact(wasm_exe, .{});
+    attachColdBlobs(b, wasm_exe.root_module);
     const wasm_step = b.step(name ++ "-wasm", description);
     wasm_step.dependOn(&install_wasm.step);
     b.getInstallStep().dependOn(&install_wasm.step);
 }
+
+const napi_optimize: std.lang.Optimize = .safe;
 
 fn addNapiArtifact(
     b: *std.Build,
@@ -569,7 +595,7 @@ fn addNapiArtifact(
         .root_module = b.createModule(.{
             .root_source_file = b.path(root),
             .target = target,
-            .optimize = .safe,
+            .optimize = napi_optimize,
             .link_libc = true,
             .stack_check = false,
             .stack_protector = false,
@@ -580,7 +606,7 @@ fn addNapiArtifact(
         }),
     });
     lib.root_module.addImport("build_options", napi_options.createModule());
-    _ = addSessionManager(b, lib.root_module, target, .safe, null, &.{});
+    _ = addSessionManager(b, lib.root_module, target, napi_optimize, null, &.{});
     const node_include = b.option(
         []const u8,
         "node-include-dir",
@@ -589,11 +615,12 @@ fn addNapiArtifact(
     const node_api = b.addTranslateC(.{
         .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ node_include, "node_api.h" }) },
         .target = target,
-        .optimize = .safe,
+        .optimize = napi_optimize,
     });
     node_api.addSystemIncludePath(.{ .cwd_relative = node_include });
     lib.root_module.addImport("node_api", node_api.createModule());
     lib.linker_allow_shlib_undefined = true;
+    attachColdBlobs(b, lib.root_module);
 
     const install = b.addInstallArtifact(lib, .{ .dest_sub_path = "libfx.node" });
     const step = b.step("libfx-napi", "Build the libfx Node-API core addon");
@@ -906,6 +933,24 @@ fn addFuzzStep(
             .filters = binary.filters,
             .use_llvm = true,
         });
-        step.dependOn(&b.addRunArtifact(tests).step);
+        const run_tests = b.addRunArtifact(tests);
+        withoutTmux(run_tests);
+        step.dependOn(&run_tests.step);
     }
+}
+
+fn withoutTmux(run: *std.Build.Step.Run) void {
+    run.removeEnvironmentVariable("TMUX");
+    run.removeEnvironmentVariable("TMUX_PANE");
+}
+
+var cached_cold_blobs: ?*std.Build.Module = null;
+
+fn attachColdBlobs(b: *std.Build, mod: *std.Build.Module) void {
+    const cold_blobs = cached_cold_blobs orelse blk: {
+        const created = @import("build_cold_blobs.zig").addModule(b);
+        cached_cold_blobs = created;
+        break :blk created;
+    };
+    mod.addImport("cold_blobs", cold_blobs);
 }

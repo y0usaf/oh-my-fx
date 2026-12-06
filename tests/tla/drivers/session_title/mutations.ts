@@ -44,7 +44,7 @@ async function main(): Promise<number> {
     const driver = await run(
       ["bun", join(REPO_ROOT, "tests/tla/drivers/session_title/driver.ts"), "--only", mutation.only, "--jobs", "4"],
       REPO_ROOT,
-      { ...process.env, FX_BIN: join(copy, "zig-out", "bin", "fx"), FX_TLA_OUT: join(out, `${mutation.id}-driver`) },
+      { ...process.env, FX_TLA_BIN: join(copy, "zig-out", "bin", "fx"), FX_TLA_OUT: join(out, `${mutation.id}-driver`) },
     );
     writeFileSync(join(out, `${mutation.id}-driver.log`), driver.output);
     const summary = /runs \d+: .*/.exec(driver.output)?.[0] ?? `driver exited ${driver.code}`;

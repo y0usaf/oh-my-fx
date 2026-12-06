@@ -155,8 +155,8 @@ test "a subagent's call label stays bounded, one line, and terminal-safe on fuzz
     });
 }
 
-test "every saved input of the subagent_call_label fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_call_label);
+test "every saved input of the subagent_call_label fuzz target starts with the length of bytes that fit its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_call_label, fuzz_call_label_bytes);
 }
 
 const long_label_seed: [800]u8 = blk: {
@@ -165,8 +165,10 @@ const long_label_seed: [800]u8 = blk: {
     break :blk bytes;
 };
 
+const fuzz_call_label_bytes = max_masked_label_bytes + 256;
+
 fn fuzzCallLabel(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_masked_label_bytes + 256]u8 = undefined;
+    var buffer: [fuzz_call_label_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
     var out: [max_label_bytes]u8 = undefined;

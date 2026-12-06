@@ -6,6 +6,7 @@ const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
 const session_child_store = @import("../../session/session_child_store.zig");
 const command_replay_store = @import("../../session/command_replay_store.zig");
 const context_limits = @import("../../config/context_limits.zig");
+const model_capabilities = @import("../../config/model_capabilities.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const workspace_access = @import("../../workspace/workspace_access.zig");
 const provider_set = @import("../../gateway/provider_set.zig");
@@ -35,7 +36,6 @@ pub const Config = struct {
         .gateway_prompt_caching = true,
         .fx_search = true,
         .vision_fallback = true,
-        .declares_effort_levels = true,
     },
     custom_tool_guidance: []const u8 = "",
     agent_step_limit: usize,
@@ -52,6 +52,7 @@ pub const Config = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: ReasoningEffort = .auto,
+    effort_if_unlisted: ?ReasoningEffort = null,
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
     first_call_tool_choice: types.ToolChoice = .auto,
@@ -67,4 +68,32 @@ pub const Config = struct {
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     subagent_id: u64 = 0,
     context_limits: context_limits.Values = .{},
+
+    pub fn requestProviderOptions(self: *const Config, resolved: model_capabilities.ResolvedProviderOptions) model_capabilities.ResolvedProviderOptions {
+        var options = resolved;
+        options.prompt_caching = self.provider_capabilities.gateway_prompt_caching;
+        const routing: model_capabilities.GatewayRouting = .{ .order = self.provider_order, .strict = self.provider_strict };
+        return routing.apply(options, .agent);
+    }
 };
+
+test "a request's provider options keep what its model takes and add the provider's caching and the turn's routing" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const order = [_][]const u8{ "azure", "anthropic" };
+    const config: Config = .{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .gateway_chat_url = "",
+        .agent_step_limit = 1,
+        .cancel_flag = &cancel,
+        .provider_capabilities = .{ .gateway_prompt_caching = false },
+        .provider_order = &order,
+        .provider_strict = true,
+    };
+    const options = config.requestProviderOptions(.{ .fast = true, .parallel_tool_calls = false, .prompt_caching = true });
+    try std.testing.expect(options.fast);
+    try std.testing.expectEqual(@as(?bool, false), options.parallel_tool_calls);
+    try std.testing.expect(!options.prompt_caching);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &order), options.provider_order);
+    try std.testing.expect(options.provider_strict);
+}

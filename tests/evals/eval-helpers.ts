@@ -123,32 +123,79 @@ export function cleanupWorkDir(dir: string): void {
 }
 
 export function createIsolatedTestHome(): string {
-  return mkdtempSync(join(tmpdir(), TEST_HOME_PREFIX));
+  return mkdtempSync(join("/tmp", TEST_HOME_PREFIX));
 }
 
 export function cleanupIsolatedTestHome(home: string): void {
   rmSync(home, { recursive: true, force: true });
 }
 
-function createEvalHome(): string {
-  const home = mkdtempSync(join(tmpdir(), HOME_PREFIX));
-  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(
-    join(home, ".fx", "settings.json"),
-    JSON.stringify({
-      permission_mode: "auto",
-      permission: {
-        bash: "allow",
-        edit: "allow",
-        read: "allow",
-      },
-    }) + "\n",
-    { mode: 0o600 },
-  );
-  return home;
+export async function runTeardown(
+  steps: ReadonlyArray<readonly [label: string, fn: () => void | Promise<void>]>,
+  bodyFailed = false,
+): Promise<void> {
+  let firstError: unknown;
+  let hasError = false;
+  for (const [label, fn] of steps) {
+    try {
+      await fn();
+    } catch (err) {
+      if (bodyFailed || hasError) {
+        console.error(`teardown(${label}) failed:`, err);
+      } else {
+        firstError = err;
+        hasError = true;
+      }
+    }
+  }
+  if (hasError) throw firstError;
 }
 
-function cleanupEvalHome(home: string): void {
+export function runTeardownSync(
+  steps: ReadonlyArray<readonly [label: string, fn: () => void]>,
+  bodyFailed = false,
+): void {
+  let firstError: unknown;
+  let hasError = false;
+  for (const [label, fn] of steps) {
+    try {
+      fn();
+    } catch (err) {
+      if (bodyFailed || hasError) {
+        console.error(`teardown(${label}) failed:`, err);
+      } else {
+        firstError = err;
+        hasError = true;
+      }
+    }
+  }
+  if (hasError) throw firstError;
+}
+
+export function createEvalHome(): string {
+  const home = mkdtempSync(join("/tmp", HOME_PREFIX));
+  try {
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(home, ".fx", "settings.json"),
+      JSON.stringify({
+        permission_mode: "auto",
+        permission: {
+          bash: "allow",
+          edit: "allow",
+          read: "allow",
+        },
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    return home;
+  } catch (err) {
+    runTeardownSync([["cleanupEvalHome", () => cleanupEvalHome(home)]], true);
+    throw err;
+  }
+}
+
+export function cleanupEvalHome(home: string): void {
   rmSync(home, { recursive: true, force: true });
 }
 
@@ -188,9 +235,11 @@ export async function runEval(
   const { timeoutSec = 300, model = EVAL_MODEL, setup } = opts;
 
   const workDir = opts.cwd ?? createWorkDir();
-  const home = createEvalHome();
+  let home: string | undefined;
+  let bodyFailed = false;
 
   try {
+    home = createEvalHome();
     if (setup) {
       await setup(workDir);
     }
@@ -285,8 +334,14 @@ export async function runEval(
       code: result.code,
       workDir,
     };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    cleanupEvalHome(home);
+    runTeardownSync(
+      [["cleanupEvalHome", () => { if (home) cleanupEvalHome(home); }]],
+      bodyFailed,
+    );
   }
 }
 
@@ -496,6 +551,8 @@ export const CREDENTIAL_ENV_KEYS = [
   "VERCEL_TOKEN",
 ] as const;
 
+export const RUNNER_CANARY_ENV_KEY = "FX_TEST_RUNNER_CANARY";
+
 export const DEFAULT_UNSET_ENV_KEYS = [
   ...CREDENTIAL_ENV_KEYS,
   "FX_TEST_GATEWAY_CHAT_URL",
@@ -530,6 +587,15 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_USAGE_CLOCK_FILE",
   "FX_PERMISSION_MODE",
   "FX_PROVIDER",
+  "FX_PROVIDER_ORDER",
+  "FX_PROVIDER_STRICT",
+  "FX_REVIEW_MODEL",
+  "FX_MODEL",
+  "FX_MAX_AGENT_STEPS",
+  "FX_ULTRAFAST",
+  "FX_AUTO_COMPACT_PERCENT",
+  "FX_THEME",
+  "FX_AUTO_UPGRADE",
   "FX_HOME",
   "FX_DEBUG_RECORD",
   "FX_DEBUG_RECORD_SILENT_BANNER",
@@ -538,6 +604,10 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_RECORD_INPUT",
   "FX_MCP_CALL_SOCKET",
   "FX_MCP_CALL_TOKEN",
+  "FX_SESSION_ID",
+  "FX_AGENT",
+  "FX_PARENT_SESSION_ID",
+  "FX_BIN",
   "OSC7577_TOKEN",
   "REX_BIN_DIR",
   "REX_BLOCK",
@@ -548,14 +618,19 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_CACHE_WARMING_TTL_MS",
   "FX_TEST_CLOSER_FINISH_HELD",
   "FX_TEST_CLOSER_FINISH_RELEASE",
+  "FX_TEST_CANCEL_END_HELD",
+  "FX_TEST_CANCEL_END_RELEASE",
+  "FX_TEST_CANCEL_MARK_SYNCED",
+  "FX_TEST_CANCEL_MARK_DEFERRED",
   "FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT",
   "FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT",
   "FX_TEST_DOCTOR_DEADLINE_MS",
   "FX_TEST_FAIL_ON_DURABLE_MUTATION",
+  "FX_TEST_SESSION_TOOL_CALLS_FAIL",
   "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
   "FX_TEST_INSTANCES",
-  "FX_TEST_MCP_CALL_FOLLOW_WAIT_MS",
   "FX_TEST_MCP_CALL_ROOM_WAIT_MS",
+  "FX_TEST_MCP_CALL_TURN_WAIT_MS",
   "FX_TEST_MCP_IDLE_MS",
   "FX_TEST_MONITOR_GAP_MS",
   "FX_TEST_RECOVERY_RETRY_BUDGET_MS",
@@ -598,23 +673,57 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_WEB_FETCH_DNS_READY",
   "FX_TEST_WEB_FETCH_DNS_RELEASE",
   "FX_TEST_GREP_RELEASE",
+  "FX_TEST_HISTORY_SLICE_BYTES",
   "FX_TEST_ACP_PROMPT_TERMINAL_READY",
   "FX_TEST_ACP_PROMPT_REAP_READY",
   "FX_TEST_ACP_PROMPT_RELEASE",
   "FX_TEST_ACP_PERMISSION_READY",
   "FX_TEST_ACP_PERMISSION_RELEASE",
+  RUNNER_CANARY_ENV_KEY,
 ] as const;
+
+process.env[RUNNER_CANARY_ENV_KEY] = "1";
+
+export function fxEnvChanges(
+  own: Record<string, string | undefined> = {},
+  options: { keepCredentials?: boolean } = {},
+): { unset: string[]; set: Record<string, string> } {
+  const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
+  const set: Record<string, string> = { FX_SOUND: "0" };
+  const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS.filter((key) => !kept.has(key)));
+  for (const [key, value] of Object.entries(own)) {
+    if (value === undefined) {
+      delete set[key];
+      unset.add(key);
+    } else {
+      set[key] = value;
+      unset.delete(key);
+    }
+  }
+  return { unset: [...unset], set };
+}
 
 export function fxChildEnv(
   own: Record<string, string | undefined> = {},
   options: { keepCredentials?: boolean; inherited?: Record<string, string | undefined> } = {},
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...(options.inherited ?? process.env) };
-  const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
-  for (const key of DEFAULT_UNSET_ENV_KEYS) {
-    if (!kept.has(key)) delete env[key];
-  }
-  return { ...env, ...own };
+  const changes = fxEnvChanges(own, options);
+  for (const key of changes.unset) delete env[key];
+  for (const key of Object.keys(own)) if (own[key] === undefined) env[key] = undefined;
+  return { ...env, ...changes.set };
+}
+
+export function fxPaneEnvArgs(own: Record<string, string | undefined> = {}): string[] {
+  const changes = fxEnvChanges(own);
+  return [
+    ...changes.unset.flatMap((key) => ["-u", shellQuoteArg(key)]),
+    ...Object.entries(changes.set).map(([key, value]) => shellQuoteArg(`${key}=${value}`)),
+  ];
+}
+
+function shellQuoteArg(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
 export async function runFx(
@@ -638,7 +747,6 @@ export async function runFx(
       NO_COLOR: "1",
       HOME: process.env.HOME ?? "",
       PATH: process.env.PATH ?? "",
-      FX_SOUND: "0",
     }, { keepCredentials: true, inherited: { ...dotEnvVars, ...process.env } });
     for (const [key, value] of Object.entries(opts.env ?? {})) {
       if (value === undefined) {

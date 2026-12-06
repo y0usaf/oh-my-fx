@@ -249,12 +249,12 @@ async function textOf(turn) {
   return { text: text.trim(), result: await turn.result };
 }
 
-async function readLines(stream, count, quietMs = 300) {
+async function readLines(stream, count, quietMs = 300, until = () => false) {
   const reader = stream.getReader();
   const streamDecoder = new TextDecoder();
   let buffered = "";
   const lines = [];
-  while (lines.length < count) {
+  while (lines.length < count && !until(lines)) {
     let timer;
     const quiet = new Promise((resolve) => { timer = setTimeout(() => resolve({ done: true }), quietMs); });
     const { value, done } = await Promise.race([reader.read(), quiet]);
@@ -4451,6 +4451,45 @@ function bound(target, key) {
   return typeof value === "function" ? value.bind(target) : value;
 }
 
+const slowStartMs = 400;
+
+function slowFirstRead(durability, ms) {
+  if (typeof durability.world !== "function") return durability;
+  const worldOf = durability.world;
+  return {
+    ...durability,
+    async world() {
+      const world = await worldOf();
+      const streams = new Proxy(world.streams, {
+        get(target, key) {
+          if (key !== "get") return bound(target, key);
+          return async (...args) => heldFirstRead(await target.get(...args), ms);
+        },
+      });
+      return new Proxy(world, { get: (target, key) => (key === "streams" ? streams : bound(target, key)) });
+    },
+  };
+}
+
+function heldFirstRead(stream, ms) {
+  const reader = stream.getReader();
+  let first = true;
+  return new ReadableStream({
+    async pull(controller) {
+      if (first) {
+        first = false;
+        await new Promise((resolve) => setTimeout(resolve, ms));
+      }
+      const { value, done } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  });
+}
+
+const turnsEnded = (turns) => (lines) => lines.filter((line) => line.type === "turn_end").length >= turns;
+
 test("two UI streams read at once each get every character whole", async () => {
   const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
   try {
@@ -4468,7 +4507,7 @@ test("two UI streams read at once each get every character whole", async () => {
 });
 
 test("two turn views and a stream read at once each get every character whole", async () => {
-  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  const agent = createAgent({ durability: byteAtATime(slowFirstRead(await durabilityFor(), slowStartMs)) });
   try {
     const session = agent.session();
     const inputs = ["aé€😀𘟀", "中ü🎉€é"];
@@ -4476,7 +4515,7 @@ test("two turn views and a stream read at once each get every character whole", 
     const [one, two, lines] = await Promise.all([
       textOf(session.prompt(inputs[0], { messageId: "turn-a" })),
       textOf(session.prompt(inputs[1], { messageId: "turn-b" })),
-      readLines(session.stream(0), 40),
+      readLines(session.stream(0), 40, 30_000, turnsEnded(2)),
     ]);
     assert.equal(one.result.stopReason, "end_turn");
     assert.equal(one.text, wordsOf(inputs[0]).join(" "), "the first view shows each word whole");
@@ -4492,7 +4531,7 @@ test("two turn views and a stream read at once each get every character whole", 
 });
 
 test("a turn view attached to a running turn reads its rest whole, while the first view and a stream read at once", async () => {
-  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  const agent = createAgent({ durability: byteAtATime(slowFirstRead(await durabilityFor(), slowStartMs)) });
   try {
     const session = agent.session();
     const input = "ü中😀a€";
@@ -4503,13 +4542,13 @@ test("a turn view attached to a running turn reads its rest whole, while the fir
     const first = textOf(session.prompt(input, { messageId: "turn-h" }));
     await holding;
     holds.delete(`${input}-1`);
-    const before = await readLines(session.stream(0), 40);
+    const before = await readLines(session.stream(0), 40, 30_000, (lines) => deltasOf(lines).some((delta) => delta.trim() === `${input}-0`));
     assert.ok(deltasOf(before).map((delta) => delta.trim()).includes(`${input}-0`), "the first word is on the stream before the attach");
     const attaching = session.prompt(input, { messageId: "turn-h" });
     const attached = textOf(attaching);
     await attaching.accepted;
     release();
-    const [whole, rest, lines] = await Promise.all([first, attached, readLines(session.stream(0), 40)]);
+    const [whole, rest, lines] = await Promise.all([first, attached, readLines(session.stream(0), 40, 30_000, turnsEnded(1))]);
     assert.equal(whole.text, `${input}-0 ${input}-1 ${input}-2`, "the first view shows every word whole");
     assert.equal(rest.result.stopReason, "end_turn");
     assert.equal(rest.text, `${input}-1 ${input}-2`, "the attached view shows the words after its attach, whole");

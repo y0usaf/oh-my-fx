@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 
 const display_width = @import("../shared/display_width.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const shared_theme = @import("../shared/theme.zig");
 const ansi = @import("presentation/ansi.zig");
 const tu = @import("presentation/text_util.zig");
 const bp = @import("presentation/block_parse.zig");
@@ -292,30 +293,45 @@ pub const MarkdownProcessor = struct {
         defer preview.deinit(alloc);
         preview.open_line_mode = .{ .open_end = &preview.open_end_fired };
         var result = ProvisionalResult{};
+        var collector = EventCollector{ .alloc = alloc, .events = tail };
+        const completions = collector.completions();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
         if (!preview.in_code_block) {
             const held_bytes = preview.line_buf.items.len;
-            dropIncompleteUtf8(&preview.line_buf);
             const held_pipe_rows = preview.in_pipe_block;
             if (held_pipe_rows) {
-                hideBlockMarkersOnlyLine(&preview, &result);
                 try completeOpenTableHeader(alloc, &preview, &result);
             }
-            if (!opensTableRow(&preview)) {
+            dropIncompleteUtf8(&preview.line_buf);
+            if (held_pipe_rows) hideBlockMarkersOnlyLine(&preview, &result);
+            const table_row = try opensTableRowSafe(alloc, &preview);
+            if (preview.in_pipe_block and !table_row) try preview.finalizePipeBlock(alloc, &out, completions.table);
+            if (!table_row) {
                 preview.line_buf.shrinkRetainingCapacity(try inline_render.decidedOpenLength(alloc, preview.line_buf.items));
                 preview.open_line_mode = .committed;
             }
             if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
             hideBlockMarkersOnlyLine(&preview, &result);
-            if (!held_pipe_rows) try completeOpenTableHeader(alloc, &preview, &result);
+            if (!held_pipe_rows and table_row) try completeOpenTableHeader(alloc, &preview, &result);
         }
-        var collector = EventCollector{ .alloc = alloc, .events = tail };
-        const completions = collector.completions();
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(alloc);
         try preview.flushWithCompletions(alloc, &out, completions);
         try collector.appendPendingText(&out);
         result.open_end_applied = result.open_end_applied or preview.open_end_fired;
         return result;
+    }
+
+    fn pipeBlockTakes(self: *const MarkdownProcessor, line: []const u8) bool {
+        return bp.isPipeLine(line) and self.pipeBlockHasRoom(line.len);
+    }
+
+    fn pipeBlockHasRoom(self: *const MarkdownProcessor, line_bytes: usize) bool {
+        return self.pipe_buf.items.len < ansi.max_pipe_buffer_bytes and
+            line_bytes < ansi.max_pipe_buffer_bytes - self.pipe_buf.items.len;
+    }
+
+    fn continuesFootnote(self: *const MarkdownProcessor, line: []const u8) bool {
+        return self.active_footnote != null and bp.footnoteContinuationBody(line) != null;
     }
 
     fn inlineMode(self: *const MarkdownProcessor, line_has_lf: bool) inline_render.Mode {
@@ -462,7 +478,7 @@ pub const MarkdownProcessor = struct {
 
         if (self.in_pipe_block) {
             self.active_definition = false;
-            if (bp.isPipeLine(line) and self.pipe_buf.items.len + line.len + 1 <= ansi.max_pipe_buffer_bytes) {
+            if (self.pipeBlockTakes(line)) {
                 try self.pipe_buf.appendSlice(alloc, line);
                 try self.pipe_buf.append(alloc, '\n');
                 self.pipe_last_line_has_lf = line_has_lf;
@@ -614,7 +630,7 @@ pub const MarkdownProcessor = struct {
     ) !void {
         const fs = self.footnoteSink();
         if (self.in_code_block) {
-            try ansi.writeDim(alloc, out, ansi.vertical_rule_prefix);
+            try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, ansi.vertical_rule_prefix, .dim);
             try out.appendSlice(alloc, line);
             return;
         }
@@ -912,7 +928,12 @@ fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result
         if (!isSingleHeaderLine(preview.pipe_buf.items)) return;
         const header = std.mem.trimEnd(u8, preview.pipe_buf.items, "\n");
         if (!startsWithPipe(header) or bp.isSeparatorLine(header)) return;
-        if (!acceptsDelimiterNext(preview.line_buf.items)) return;
+        const open = preview.line_buf.items;
+        if (!acceptsDelimiterNext(open)) return;
+        const missing_dash: usize = @intFromBool(std.mem.findScalar(u8, open, '-') == null);
+        const missing_pipe: usize = @intFromBool(std.mem.findScalar(u8, open, pipe_byte) == null);
+        const delimiter_bytes = open.len + missing_dash + missing_pipe;
+        if (!preview.pipeBlockHasRoom(delimiter_bytes)) return;
         try appendDelimiterRow(alloc, &preview.pipe_buf, tableColumnCount(header));
         preview.pipe_last_line_has_lf = true;
         result.table_header_completed = true;
@@ -929,7 +950,6 @@ fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result
     std.debug.assert(startsWithPipe(open));
     if (bp.isSeparatorLine(open)) return;
     const columns = tableColumnCount(open);
-    if (!try wouldFormTable(alloc, preview, columns)) return;
     try preview.pipe_buf.appendSlice(alloc, open);
     try preview.pipe_buf.append(alloc, '\n');
     preview.open_pipe_row = std.mem.count(u8, preview.pipe_buf.items, "\n") - 1;
@@ -968,8 +988,25 @@ fn isSingleHeaderLine(pipe_buf: []const u8) bool {
     return pipe_buf.len > 0 and std.mem.findScalar(u8, pipe_buf, '\n') == pipe_buf.len - 1;
 }
 
-fn opensTableRow(p: *const MarkdownProcessor) bool {
-    return startsWithPipe(p.line_buf.items) or (p.in_pipe_block and bp.isPipeLine(p.line_buf.items));
+fn opensTableRow(p: *const MarkdownProcessor, line: []const u8) bool {
+    if (!p.in_pipe_block) {
+        if (p.continuesFootnote(line)) return false;
+        if (p.previous_line_was_blank and bp.hasIndentedCodePrefix(line)) return false;
+        return startsWithPipe(line);
+    }
+    if (!p.pipeBlockTakes(line)) return false;
+    if (bp.isValidTable(p.pipe_buf.items)) return true;
+    return isSingleHeaderLine(p.pipe_buf.items) and hasOnlyDelimiterBytes(line);
+}
+
+fn opensTableRowSafe(alloc: Allocator, p: *const MarkdownProcessor) !bool {
+    if (!p.in_pipe_block and !startsWithPipe(p.line_buf.items)) return false;
+    var safe: std.ArrayList(u8) = .empty;
+    defer safe.deinit(alloc);
+    try text_utils.appendTerminalSafeText(alloc, &safe, p.line_buf.items);
+    if (!opensTableRow(p, safe.items)) return false;
+    if (p.in_pipe_block or bp.isSeparatorLine(safe.items)) return true;
+    return wouldFormTable(alloc, p, tableColumnCount(safe.items));
 }
 
 fn startsWithPipe(row: []const u8) bool {
@@ -978,8 +1015,7 @@ fn startsWithPipe(row: []const u8) bool {
 }
 
 fn acceptsDelimiterNext(open: []const u8) bool {
-    if (open.len == 0) return true;
-    return startsWithPipe(open) and hasOnlyDelimiterBytes(open) and !bp.isSeparatorLine(open);
+    return hasOnlyDelimiterBytes(open);
 }
 
 fn hasOnlyDelimiterBytes(line: []const u8) bool {
@@ -4827,7 +4863,7 @@ fn expectNoRawMarks(plain: []const u8) !void {
 
 fn expectHeldWordsShown(alloc: Allocator, p: *const MarkdownProcessor, plain: []const u8) !usize {
     var checked: usize = 0;
-    const decided = if (p.in_code_block or opensTableRow(p))
+    const decided = if (p.in_code_block or try opensTableRowSafe(alloc, p))
         p.line_buf.items
     else
         p.line_buf.items[0..try inline_render.decidedOpenLength(alloc, withoutIncompleteUtf8(p.line_buf.items))];
@@ -4914,6 +4950,8 @@ const open_line_documents = [_]PreviewDoc{
     .{ .name = "headings-quote", .source = "# Title here\n\n## Section two\n\n> quoted **line** with `code`\n" },
     .{ .name = "tasks", .source = "- [ ] open task\n- [x] done task\n" },
     .{ .name = "after-pipe-prose", .source = "Use `a | b` for OR.\nThis is **bold text** here.\n10. Ship it now\n" },
+    .{ .name = "footnote-pipe-body", .source = "A claim[^1] here.\n\n[^1]: first line\n  | note **bold** here\n" },
+    .{ .name = "consecutive-pipe-prose", .source = "Use `a | b` for OR.\nUse `c | d` and **bold text** here.\nThen `e | f` with *em* and 10. more\n" },
     .{ .name = "quote-ordered", .source = "> 1. first item here\n> 2. second item\n" },
     .{ .name = "literal-bullet", .source = "• first item here\n• second item\n" },
     .{ .name = "footnote-definition", .source = "A claim[^1] here.\n\n[^1]: the body of the note\n" },
@@ -5046,6 +5084,10 @@ const decided_cases = [_]DecidedCase{
     .{ .open = "日本語です`コー", .shows = "日本語です" },
     .{ .open = "Use `a | b` for OR.\nThis is **bo", .shows = "Use `a | b` for OR.\nThis is" },
     .{ .open = "Use `a | b` for OR.\n1", .shows = "Use `a | b` for OR.\n" },
+    .{ .open = "Use `a | b` for OR.\nUse `c | d` and **bo", .shows = "Use `a | b` for OR.\nUse `c | d` and" },
+    .{ .open = "| A | B |\nUse `c | d` and **bo", .shows = "| A | B |\nUse `c | d` and" },
+    .{ .open = "| A | B |\n| 1 **bo", .shows = "| A | B |\n| 1" },
+    .{ .open = "| A | B |\n| x |\nUse `c | d` and **bo", .shows = "| A | B |\n| x |\nUse `c | d` and" },
     .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is **bo", .shows = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is" },
     .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\n1", .shows = "| A | B |\n| --- | --- |\n| 1 | 2 |\n" },
     .{ .open = "> 1. ", .shows = "" },
@@ -5066,31 +5108,192 @@ const decided_cases = [_]DecidedCase{
 };
 
 test "an open line shows only the words whose final form is known" {
-    const alloc = std.testing.allocator;
     for (decided_cases) |case| {
-        link_id_counter = 1;
-        var processor = MarkdownProcessor{};
-        defer processor.deinit(alloc);
-        var pushed: std.ArrayList(Event) = .empty;
-        defer deinitEvents(alloc, &pushed);
-        try commitCollect(alloc, &processor, case.open, &pushed);
-        var preview: std.ArrayList(u8) = .empty;
-        defer preview.deinit(alloc);
-        try renderPreviewDisplay(alloc, &processor, &preview);
-
-        link_id_counter = 1;
-        var reference = MarkdownProcessor{};
-        defer reference.deinit(alloc);
-        var expected_events: std.ArrayList(Event) = .empty;
-        defer deinitEvents(alloc, &expected_events);
-        try commitCollect(alloc, &reference, case.shows, &expected_events);
-        try commitCollect(alloc, &reference, null, &expected_events);
-        const expected = try displayOf(alloc, expected_events.items);
-        defer alloc.free(expected);
-        std.testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), std.mem.trimEnd(u8, preview.items, "\n")) catch |err| {
+        expectPreviewShows(std.testing.allocator, case) catch |err| {
             std.debug.print("open line {f}\n", .{std.zig.fmtString(case.open)});
             return err;
         };
+    }
+}
+
+fn expectPreviewShows(alloc: Allocator, case: DecidedCase) !void {
+    link_id_counter = 1;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var pushed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &pushed);
+    try commitCollect(alloc, &processor, case.open, &pushed);
+    var preview: std.ArrayList(u8) = .empty;
+    defer preview.deinit(alloc);
+    try renderPreviewDisplay(alloc, &processor, &preview);
+
+    link_id_counter = 1;
+    var reference = MarkdownProcessor{};
+    defer reference.deinit(alloc);
+    var expected_events: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &expected_events);
+    try commitCollect(alloc, &reference, case.shows, &expected_events);
+    try commitCollect(alloc, &reference, null, &expected_events);
+    const expected = try displayOf(alloc, expected_events.items);
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), std.mem.trimEnd(u8, preview.items, "\n"));
+}
+
+fn heldTable(alloc: Allocator, held_bytes: usize) !std.ArrayList(u8) {
+    var table: std.ArrayList(u8) = .empty;
+    errdefer table.deinit(alloc);
+    try table.appendSlice(alloc, "| A | B |\n| --- | --- |\n");
+    while (table.items.len + 32 < held_bytes) try table.appendSlice(alloc, "| x | y |\n");
+    const last_row_end = " |\n";
+    try table.appendSlice(alloc, "| ");
+    try table.appendNTimes(alloc, 'p', held_bytes - table.items.len - last_row_end.len);
+    try table.appendSlice(alloc, last_row_end);
+    try std.testing.expectEqual(held_bytes, table.items.len);
+    return table;
+}
+
+fn expectShownBeforeFinal(alloc: Allocator, pushed: []const u8, whole: []const u8) !void {
+    link_id_counter = 1;
+    var reference = MarkdownProcessor{};
+    defer reference.deinit(alloc);
+    var final_events: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &final_events);
+    try commitCollect(alloc, &reference, whole, &final_events);
+    try commitCollect(alloc, &reference, null, &final_events);
+    const final_display = try displayOf(alloc, final_events.items);
+    defer alloc.free(final_display);
+
+    link_id_counter = 1;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &committed);
+    try commitCollect(alloc, &processor, pushed, &committed);
+    var shown: std.ArrayList(u8) = .empty;
+    defer shown.deinit(alloc);
+    for (committed.items) |event| try appendEventDisplay(alloc, event, &shown);
+    try renderPreviewDisplay(alloc, &processor, &shown);
+    try expectShownIsFinalPrefix(alloc, shown.items, final_display);
+}
+
+test "a pipe line that the held table cannot take shows only its decided words" {
+    const alloc = std.testing.allocator;
+    const open_line = "Use `c | d` and **bo";
+    const decided_line = "Use `c | d` and";
+    var table = try heldTable(alloc, ansi.max_pipe_buffer_bytes - decided_line.len);
+    defer table.deinit(alloc);
+    const open = try std.mem.concat(alloc, u8, &.{ table.items, open_line });
+    defer alloc.free(open);
+    const shows = try std.mem.concat(alloc, u8, &.{ table.items, decided_line });
+    defer alloc.free(shows);
+    try expectPreviewShows(alloc, .{ .open = open, .shows = shows });
+}
+
+test "a pipe line the held table cannot take stays out of the table while its decided words would fit" {
+    const alloc = std.testing.allocator;
+    const open_line = "Use `c | d` and **bo";
+    var table = try heldTable(alloc, ansi.max_pipe_buffer_bytes - open_line.len);
+    defer table.deinit(alloc);
+    const pushed = try std.mem.concat(alloc, u8, &.{ table.items, open_line });
+    defer alloc.free(pushed);
+    const whole = try std.mem.concat(alloc, u8, &.{ table.items, "Use `c | d` and **bold** here\n" });
+    defer alloc.free(whole);
+    try expectShownBeforeFinal(alloc, pushed, whole);
+}
+
+test "a pipe line that its escaped bytes push past the cap shows only its decided words" {
+    const alloc = std.testing.allocator;
+    const open_line = "| \x1b\x1b\x1b **bo";
+    var table = try heldTable(alloc, ansi.max_pipe_buffer_bytes - open_line.len - 2);
+    defer table.deinit(alloc);
+    var safe: std.ArrayList(u8) = .empty;
+    defer safe.deinit(alloc);
+    try text_utils.appendTerminalSafeText(alloc, &safe, open_line);
+    try std.testing.expect(table.items.len + open_line.len + 1 <= ansi.max_pipe_buffer_bytes);
+    try std.testing.expect(table.items.len + safe.items.len + 1 > ansi.max_pipe_buffer_bytes);
+    const pushed = try std.mem.concat(alloc, u8, &.{ table.items, open_line });
+    defer alloc.free(pushed);
+    const whole = try std.mem.concat(alloc, u8, &.{ table.items, "| \x1b\x1b\x1b **bo and no close\n" });
+    defer alloc.free(whole);
+    try expectShownBeforeFinal(alloc, pushed, whole);
+}
+
+test "a header row that leaves no room for a delimiter row never previews as a table" {
+    const alloc = std.testing.allocator;
+    var header: std.ArrayList(u8) = .empty;
+    defer header.deinit(alloc);
+    const header_end = " |\n";
+    try header.appendSlice(alloc, "| ");
+    try header.appendNTimes(alloc, 'h', ansi.max_pipe_buffer_bytes - "-|".len - "| ".len - header_end.len);
+    try header.appendSlice(alloc, header_end);
+    const pushed = try std.mem.concat(alloc, u8, &.{ header.items, "| :" });
+    defer alloc.free(pushed);
+    const whole = try std.mem.concat(alloc, u8, &.{ header.items, "| :--- |\nafter\n" });
+    defer alloc.free(whole);
+    try expectShownBeforeFinal(alloc, pushed, whole);
+}
+
+fn pipeLineOfLength(alloc: Allocator, total_bytes: usize, fill: u8, line_end: []const u8) ![]u8 {
+    const start = "| ";
+    const line = try alloc.alloc(u8, total_bytes);
+    @memcpy(line[0..start.len], start);
+    @memset(line[start.len .. total_bytes - line_end.len], fill);
+    @memcpy(line[total_bytes - line_end.len ..], line_end);
+    return line;
+}
+
+test "a header row whose open delimiter row cannot fit under the cap never previews as a table" {
+    const alloc = std.testing.allocator;
+    const max = ansi.max_pipe_buffer_bytes;
+    const cases = [_]struct { header_bytes: usize, open: []const u8, rest: []const u8 }{
+        .{ .header_bytes = max - 3, .open = "| :", .rest = "-\nafter\n" },
+        .{ .header_bytes = max - 8, .open = "| :-------", .rest = "\nafter\n" },
+        .{ .header_bytes = max - 3, .open = ":", .rest = "-|\nafter\n" },
+        .{ .header_bytes = max - 3, .open = " ", .rest = "-|\nafter\n" },
+        .{ .header_bytes = max - 4, .open = "  ", .rest = "-|\nafter\n" },
+        .{ .header_bytes = max - 4, .open = "::", .rest = "-|\nafter\n" },
+    };
+    for (cases) |case| {
+        const header = try pipeLineOfLength(alloc, case.header_bytes, 'h', " |\n");
+        defer alloc.free(header);
+        const row_bytes = case.open.len + std.mem.findScalar(u8, case.rest, '\n').?;
+        const row = try std.mem.concat(alloc, u8, &.{ case.open, case.rest[0 .. row_bytes - case.open.len] });
+        defer alloc.free(row);
+        try std.testing.expect(bp.isSeparatorLine(row));
+        try std.testing.expect(case.header_bytes + row_bytes >= max);
+        const pushed = try std.mem.concat(alloc, u8, &.{ header, case.open });
+        defer alloc.free(pushed);
+        const whole = try std.mem.concat(alloc, u8, &.{ header, case.open, case.rest });
+        defer alloc.free(whole);
+        try expectShownBeforeFinal(alloc, pushed, whole);
+    }
+}
+
+test "a header row followed by a split character never previews as a table" {
+    const alloc = std.testing.allocator;
+    try expectShownBeforeFinal(alloc, "| A | B |\n\xc3", "| A | B |\n\xc3\xa9\n");
+    try expectShownBeforeFinal(alloc, "| A | B |\n| :\xc3", "| A | B |\n| :\xc3\xa9\n");
+}
+
+test "a header row followed by block markers that start no delimiter row never previews as a table" {
+    const alloc = std.testing.allocator;
+    try expectShownBeforeFinal(alloc, "| A | B |\n###", "| A | B |\n### Heading\n");
+    try expectShownBeforeFinal(alloc, "| A | B |\n> ", "| A | B |\n> quoted\n");
+}
+
+test "an open first pipe line with no room for a delimiter row shows only its decided words" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { bytes: usize, fill: u8, end: []const u8 }{
+        .{ .bytes = ansi.max_pipe_buffer_bytes - 2, .fill = 'a', .end = " **bo" },
+        .{ .bytes = "| ".len + (ansi.max_pipe_buffer_bytes - 8) / 4 + " **bo".len, .fill = 0x1b, .end = " **bo" },
+        .{ .bytes = ansi.max_pipe_buffer_bytes - 6, .fill = 'a', .end = " | b **bo" },
+    };
+    for (cases) |case| {
+        const pushed = try pipeLineOfLength(alloc, case.bytes, case.fill, case.end);
+        defer alloc.free(pushed);
+        const whole = try std.mem.concat(alloc, u8, &.{ pushed, " and no close\n" });
+        defer alloc.free(whole);
+        try expectShownBeforeFinal(alloc, pushed, whole);
     }
 }
 
@@ -5322,15 +5525,42 @@ const fuzz_preview_pieces = [_][]const u8{
     "\x1b]8;;https://example.test\x1b\\", "\x07",  "\xc2\x9b", "\xff",
 };
 
+const max_fuzz_preview_pieces: u8 = 48;
+
+const PreviewPlan = struct {
+    source: std.ArrayList(u8) = .empty,
+    splits: std.ArrayList(usize) = .empty,
+    cut: usize = 0,
+
+    fn deinit(plan: *PreviewPlan, alloc: Allocator) void {
+        plan.source.deinit(alloc);
+        plan.splits.deinit(alloc);
+    }
+};
+
+fn readPreviewPlan(alloc: Allocator, smith: *std.testing.Smith) !PreviewPlan {
+    var plan: PreviewPlan = .{};
+    errdefer plan.deinit(alloc);
+    for (0..smith.valueRangeAtMost(u8, 0, max_fuzz_preview_pieces)) |_| {
+        try plan.source.appendSlice(alloc, fuzz_preview_pieces[smith.index(fuzz_preview_pieces.len)]);
+    }
+    var start: usize = 0;
+    while (start < plan.source.items.len) {
+        const len: usize = smith.valueRangeAtMost(u16, 1, @intCast(plan.source.items.len - start));
+        try plan.splits.append(alloc, len);
+        start += len;
+    }
+    plan.cut = smith.valueRangeAtMost(u32, 0, @intCast(plan.source.items.len));
+    return plan;
+}
+
 fn fuzzProvisionalPreviews(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
-    var source: std.ArrayList(u8) = .empty;
-    defer source.deinit(alloc);
-    for (0..smith.valueRangeAtMost(u8, 0, 48)) |_| {
-        try source.appendSlice(alloc, fuzz_preview_pieces[smith.index(fuzz_preview_pieces.len)]);
-    }
+    var plan = try readPreviewPlan(alloc, smith);
+    defer plan.deinit(alloc);
+    const source = plan.source.items;
     var tally = PreviewTally{};
-    var whole = try runPreviewDocument(alloc, source.items, .whole, .none, &tally);
+    var whole = try runPreviewDocument(alloc, source, .whole, .none, &tally);
     defer deinitEvents(alloc, &whole);
 
     link_id_counter = 1;
@@ -5341,9 +5571,8 @@ fn fuzzProvisionalPreviews(_: void, smith: *std.testing.Smith) !void {
     var preview: std.ArrayList(u8) = .empty;
     defer preview.deinit(alloc);
     var start: usize = 0;
-    while (start < source.items.len) {
-        const len: usize = smith.valueRangeAtMost(u16, 1, @intCast(source.items.len - start));
-        try commitCollect(alloc, &processor, source.items[start..][0..len], &committed);
+    for (plan.splits.items) |len| {
+        try commitCollect(alloc, &processor, source[start..][0..len], &committed);
         preview.clearRetainingCapacity();
         try renderPreviewDisplay(alloc, &processor, &preview);
         start += len;
@@ -5351,8 +5580,7 @@ fn fuzzProvisionalPreviews(_: void, smith: *std.testing.Smith) !void {
     try commitCollect(alloc, &processor, null, &committed);
     try expectSameEvents(alloc, whole.items, committed.items);
     var cuts = CutTally{};
-    const cut: usize = smith.valueRangeAtMost(u32, 0, @intCast(source.items.len));
-    try expectTailMatchesCommit(alloc, source.items, cut, &cuts);
+    try expectTailMatchesCommit(alloc, source, plan.cut, &cuts);
 }
 
 test "an empty fuzz document previews as nothing and matches its commit" {
@@ -5360,15 +5588,69 @@ test "an empty fuzz document previews as nothing and matches its commit" {
     try fuzzProvisionalPreviews({}, &smith);
 }
 
+const PreviewSeed = struct { source: []const u8, splits: []const usize, cut: usize, input: []const u8 };
+
+fn previewSeed(comptime pieces: []const []const u8, comptime splits: []const u16, comptime cut: u32) PreviewSeed {
+    return comptime encoded: {
+        @setEvalBranchQuota(10_000);
+        if (pieces.len > max_fuzz_preview_pieces) @compileError("a fuzz document has more than max_fuzz_preview_pieces pieces");
+        var source: []const u8 = "";
+        var values: []const u64 = &.{pieces.len};
+        for (pieces) |piece| {
+            const at = for (fuzz_preview_pieces, 0..) |known, i| {
+                if (std.mem.eql(u8, known, piece)) break i;
+            } else @compileError("not a fuzz preview piece: " ++ piece);
+            values = values ++ [_]u64{at};
+            source = source ++ piece;
+        }
+        var lengths: []const usize = &.{};
+        var start: usize = 0;
+        for (splits) |len| {
+            if (len == 0 or len > source.len - start) @compileError("a split takes 1 byte up to the rest");
+            lengths = lengths ++ [_]usize{len};
+            start += len;
+        }
+        if (start < source.len) lengths = lengths ++ [_]usize{source.len - start};
+        for (lengths) |len| values = values ++ [_]u64{len};
+        if (cut > source.len) @compileError("the cut falls inside the document");
+        values = values ++ [_]u64{cut};
+        const text = source[0..source.len].*;
+        const split_lengths = lengths[0..lengths.len].*;
+        break :encoded .{ .source = &text, .splits = &split_lengths, .cut = cut, .input = @import("fuzz_seed").sequence(values) };
+    };
+}
+
+const preview_seeds = [_]PreviewSeed{
+    previewSeed(&.{ "**", "word", "**", "\n", "| a |\n", "| --- |\n", "| a |\n" }, &.{ 1, 6, 5, 4 }, 18),
+    previewSeed(&.{ "**", "word", "**", "\n", "| a |\n", "| --- |\n", "| a |\n" }, &.{ 1, 6, 5, 4 }, 15),
+    previewSeed(&.{ "```\n", "word", "\n", "```\n" }, &.{ 2, 5 }, 11),
+    previewSeed(&.{ "word", "\u{e9}", " ", "[^a]", "\n", "\n", "[^a]: ", "word" }, &.{5}, 9),
+    previewSeed(&.{ "\x1b]8;;https://example.test\x1b\\", "word", "\x07", "\xc2\x9b", "\xff", "\n", "> ", "word" }, &.{3}, 33),
+};
+
+const preview_seed_inputs = inputs: {
+    var out: [preview_seeds.len][]const u8 = undefined;
+    for (preview_seeds, &out) |seed, *input| input.* = seed.input;
+    break :inputs out;
+};
+
 test "provisional previews keep committed output for fuzzed splits" {
     try std.testing.fuzz({}, fuzzProvisionalPreviews, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "**bold\n| a | b |\n",
-            "```sh\nls\n",
-            "Cafe\xcc\x81 [^a]",
-        })),
+        .corpus = &([_][]const u8{""} ++ preview_seed_inputs ++ @import("fuzz_corpus").provisional_previews.*),
     });
+}
+
+test "each provisional_previews seed replays as the document, splits and cut written for it, to its last byte" {
+    const alloc = std.testing.allocator;
+    for (preview_seeds) |seed| {
+        var smith: std.testing.Smith = .{ .in = seed.input };
+        var plan = try readPreviewPlan(alloc, &smith);
+        defer plan.deinit(alloc);
+        try @import("fuzz_seed").expectEqualEscaped(seed.source, plan.source.items);
+        try std.testing.expectEqualSlices(usize, seed.splits, plan.splits.items);
+        try std.testing.expectEqual(seed.cut, plan.cut);
+        try std.testing.expectEqual(0, smith.in.?.len);
+    }
 }
 
 const OpenCase = struct {

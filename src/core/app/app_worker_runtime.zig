@@ -32,6 +32,7 @@ const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const render_request = @import("../../ui/render_request.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
+const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
 
 const WorkerEvent = worker_runtime.WorkerEvent;
@@ -421,6 +422,7 @@ pub fn Runtime(comptime App: type) type {
                 => .drop,
                 .route_recovery_status => .drop,
                 .model_call => .admit,
+                .launch_effort_settled => .admit,
                 .command_output_complete => |lifecycle_id| if (cancelledCommandCompletionMatches(presenter, lifecycle_id))
                     .admit
                 else
@@ -596,6 +598,15 @@ pub fn Runtime(comptime App: type) type {
             }
             try app_permission_runtime.Runtime(App).allowAtOnce(app, agent, tool_name, target_path, shell_epoch);
             try agent.worker.propagateGrant(std.heap.c_allocator, tool_name, target_path, shell_epoch);
+        }
+
+        fn applySettledLaunchEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or !agents.hasAgentField(App, "effort")) return;
+            const launch = agent.session_persistence.process_effort_override orelse return;
+            if (!launch.eql(effort)) agent.session_persistence.process_effort_override = null;
+            if (!agent.effort.eql(launch)) return;
+            agent.effort = effort;
+            app.shell.render_requests.request(.footer);
         }
 
         pub fn pushEvent(app: *App, agent: *AppAgent, event: WorkerEvent) !void {
@@ -797,6 +808,13 @@ pub fn Runtime(comptime App: type) type {
                 false
             else
                 agent.approval_prompt.syncRequest(app.alloc, pending_request) catch false;
+            if (comptime @hasField(@TypeOf(snapshot), "pending_permission_any_time") and
+                @hasField(@TypeOf(agent.approval_prompt), "any_time"))
+            {
+                if (!keep_lent and pending_request != null and agent.approval_prompt.isActive()) {
+                    agent.approval_prompt.any_time = snapshot.pending_permission_any_time;
+                }
+            }
             const review_changed = if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "adoptReview") and
                 @hasDecl(@TypeOf(agent.worker), "copyPendingReview"))
             blk: {
@@ -876,11 +894,12 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.compactionActivitySnapshot()
             else
                 .{};
-            activity_status.syncWaitingClock(&agent.stream, turn_clock.waits(modal_active, compaction), io_mod.milliTimestamp());
+            const now_ms = io_mod.milliTimestamp();
+            activity_status.syncWaitingClock(&agent.stream, turn_clock.waits(modal_active, compaction), now_ms);
 
             if (comptime @hasField(App, "program_status")) {
                 reportProgramStatus(app, agent, !cancellation_stops_turn and
-                    (agent.stream.active or snapshot.processing or snapshot.queued_count > 0), compaction);
+                    (agent.stream.active or snapshot.processing or snapshot.queued_count > 0), compaction, now_ms);
             }
         }
 
@@ -905,7 +924,13 @@ pub fn Runtime(comptime App: type) type {
             return agent != on_screen;
         }
 
-        fn reportProgramStatus(app: *App, agent: *AppAgent, busy: bool, compaction: compaction_activity.Snapshot) void {
+        fn reportProgramStatus(
+            app: *App,
+            agent: *AppAgent,
+            busy: bool,
+            compaction: compaction_activity.Snapshot,
+            now_ms: i64,
+        ) void {
             if (offScreen(app, agent)) return;
             app.program_status.noteCompaction(compaction);
             var message: program_status.MessageBuilder = .{};
@@ -917,12 +942,23 @@ pub fn Runtime(comptime App: type) type {
                 .working
             else
                 .settled;
-            const report = app.program_status.update(activity) orelse return;
-            debug_trace.logf("program_status", "report activity={s} settled={s}", .{
-                @tagName(activity),
-                @tagName(app.program_status.settled),
-            });
-            app.writeProgramStatus(report);
+            if (app.program_status.update(activity)) |report| {
+                debug_trace.logf("program_status", "report activity={s} settled={s}", .{
+                    @tagName(activity),
+                    @tagName(app.program_status.settled),
+                });
+                app.writeProgramStatus(report);
+            }
+            if (comptime @hasField(App, "terminal_progress")) {
+                const progress_state: terminal_progress.State = switch (activity) {
+                    .working => .working,
+                    .blocked => .blocked,
+                    .settled => if (app.program_status.settled == .@"error") .@"error" else .clear,
+                };
+                if (app.terminal_progress.update(progress_state, now_ms)) |report| {
+                    app.writeTerminalProgress(report);
+                }
+            }
         }
 
         fn permissionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
@@ -1031,7 +1067,7 @@ pub fn Runtime(comptime App: type) type {
             if (offScreen(app, agent)) return false;
             if (agent.approval_prompt.isActive() or agent.question_prompt.isActive() or !app.shell.shimmer_active) return false;
             switch (app.shell.activityProjection()) {
-                .turn_thinking => |thinking| if (thinking.tone != .thinking) return false,
+                .turn_thinking => |status| if (!status.tone.blinks()) return false,
                 .none, .tool_slot => {},
             }
             if (!app.shell.render_requests.animationDue(now_ms)) return false;
@@ -1048,11 +1084,11 @@ pub fn Runtime(comptime App: type) type {
             buf: []u8,
         ) ?[]const u8 {
             switch (app.shell.activityProjection()) {
-                .turn_thinking => |thinking| if (thinking.tone != .thinking) return null,
+                .turn_thinking => |status| return if (status.tone.blinks()) status.label else null,
                 .none, .tool_slot => {},
             }
             switch (activity_status.compactionProjection(buf, compaction, now_ms)) {
-                .turn_thinking => |thinking| return if (thinking.tone == .thinking) thinking.label else null,
+                .turn_thinking => |thinking| return if (thinking.tone.blinks()) thinking.label else null,
                 .none, .tool_slot => {},
             }
             if (!agent.stream.active and app.pacer.hasCompletedAssistantPresentationTail()) {
@@ -1371,6 +1407,7 @@ pub fn Runtime(comptime App: type) type {
                         observeTokenPassDenial(app, notice);
                         try handlers.semantic_notice(handlers.ctx, notice);
                     },
+                    .launch_effort_settled => |effort| applySettledLaunchEffort(app, agent, effort),
                     .model_call => |record| {
                         if (comptime @hasField(App, "model_cache")) {
                             if (record.outcome == .completed) {
@@ -2345,6 +2382,7 @@ const FakeApp = struct {
         session_persistence: app_session_runtime.Persistence = .{},
         worker: FakeWorker = .{},
         stream: types.StreamState = .{},
+        session_title: std.ArrayList(u8) = .empty,
     } = .{},
     approval_screen: interaction_state.ApprovalScreenState = .{},
     input_runtime: InputRuntime = .{},
@@ -2367,6 +2405,12 @@ const FakeApp = struct {
     program_status: program_status.Reporter = .{},
     program_status_reports: std.ArrayList(u8) = .empty,
     program_status_capture_failed: bool = false,
+    terminal_progress: terminal_progress.Reporter = .{},
+    terminal_progress_reports: std.ArrayList(u8) = .empty,
+    terminal_progress_capture_failed: bool = false,
+    selected_model: std.ArrayList(u8) = .empty,
+    terminal_title_label: [160]u8 = undefined,
+    terminal_title_label_len: usize = 0,
 
     fn init(alloc: std.mem.Allocator) FakeApp {
         return .{ .alloc = alloc };
@@ -2376,9 +2420,11 @@ const FakeApp = struct {
         for (self.persisted_finishes.items) |finished| types.freeFinishedPrompt(self.alloc, finished);
         self.persisted_finishes.deinit(self.alloc);
         self.program_status_reports.deinit(self.alloc);
+        self.terminal_progress_reports.deinit(self.alloc);
         self.agent().session_persistence.deinit(self.alloc);
         self.agent().worker.deinit();
         self.agent().approval_prompt.deinit(self.alloc);
+        self.agent().session_title.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
         self.subagents.deinit(self.alloc);
@@ -2465,6 +2511,36 @@ const FakeApp = struct {
         };
     }
 
+    fn writeTerminalProgress(self: *FakeApp, report: []const u8) void {
+        self.terminal_progress_reports.appendSlice(self.alloc, report) catch {
+            self.terminal_progress_capture_failed = true;
+        };
+    }
+
+    pub fn terminalTitle(self: *FakeApp) @import("../hosts/host.zig").TerminalTitle {
+        return .{
+            .context = self,
+            .set_fn = setTerminalTitleForTest,
+            .clear_fn = clearTerminalTitleForTest,
+        };
+    }
+
+    fn setTerminalTitleForTest(raw: ?*anyopaque, label: []const u8) void {
+        const self: *FakeApp = @ptrCast(@alignCast(raw.?));
+        const len = @min(label.len, self.terminal_title_label.len);
+        @memcpy(self.terminal_title_label[0..len], label[0..len]);
+        self.terminal_title_label_len = len;
+    }
+
+    fn clearTerminalTitleForTest(raw: ?*anyopaque) void {
+        const self: *FakeApp = @ptrCast(@alignCast(raw.?));
+        self.terminal_title_label_len = 0;
+    }
+
+    fn terminalTitleText(self: *const FakeApp) []const u8 {
+        return self.terminal_title_label[0..self.terminal_title_label_len];
+    }
+
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
         return &self.main_agent;
     }
@@ -2473,6 +2549,13 @@ const FakeApp = struct {
 fn expectProgramStatusReports(app: *FakeApp, expected: []const u8) !void {
     try std.testing.expect(!app.program_status_capture_failed);
     const reports = try app.program_status_reports.toOwnedSlice(app.alloc);
+    defer app.alloc.free(reports);
+    try std.testing.expectEqualStrings(expected, reports);
+}
+
+fn expectTerminalProgressReports(app: *FakeApp, expected: []const u8) !void {
+    try std.testing.expect(!app.terminal_progress_capture_failed);
+    const reports = try app.terminal_progress_reports.toOwnedSlice(app.alloc);
     defer app.alloc.free(reports);
     try std.testing.expectEqualStrings(expected, reports);
 }
@@ -2562,6 +2645,56 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
         "\x1b]7501;state=blocked:kind=permission:app=fx:msg=UmVtZW1iZXIgYWxsb3cgZm9yIHRoaXMgc2F2ZWQgc2Vzc2lvbiBbMV0gWWVzIFsyXSBZZXMsIGFuZCBkb24ndCBhc2sgYWdhaW4gZm9yIHRoaXMgcmVxdWVzdCBbM10gTm8=\x1b\\" ++
             "\x1b]7501;state=idle:app=fx\x1b\\",
     );
+}
+
+test "core.app_worker_runtime drives OSC 9;4 progress across the turn lifecycle and leaves the title the session title" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.terminal_progress.enabled = true;
+    try app_session_runtime.Runtime(FakeApp).setCachedSessionTitle(&app, app.agent(), "fix auth bug");
+
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.processing = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("fix it") } });
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.pending_permission_request = .{ .label = "shell.run git push" };
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;4;100\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.pending_permission_request = null;
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    try queueTurnFinished(&app, 1, .completed);
+    app.agent().worker.processing = false;
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;0;0\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.processing = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("try again") } });
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
+
+    try queueTurnFinished(&app, 2, .failed);
+    app.agent().worker.processing = false;
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;2;100\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.processing = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("retry") } });
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
 }
 
 const NoopBridge = struct {
@@ -2808,7 +2941,7 @@ const testRecoveryText = types.testRecoveryText;
 fn testWaitingStatus(attempt: usize) types.RouteRecoveryStatus {
     return .{
         .kind = .waiting,
-        .text = testRecoveryText("Connection lost · next try in 4s · attempt 1 · 3s"),
+        .text = testRecoveryText("Connection lost · retrying in 4s (try 2) · 3s"),
         .attempt = attempt,
     };
 }
@@ -3263,6 +3396,31 @@ test "core.app_worker_runtime keeps frames coming for a footer loading marker wh
     try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
 }
 
+test "core.app_worker_runtime keeps frames coming while a resend's status shows, so its bullet blinks" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    app.agent().stream = .{ .active = true, .turn_started_ms = 1 };
+    app.shell.shimmer_active = true;
+    app.shell.worker_status_state().set_route_recovery(.{
+        .kind = .retrying,
+        .text = types.testRecoveryText("Offline · retrying (try 4)"),
+        .attempt = 4,
+    });
+    app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
+    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1));
+    try std.testing.expect(app.shell.render_requests.hasReason(.animation));
+
+    app.shell.worker_status_state().set_route_recovery(.{
+        .kind = .waiting,
+        .text = types.testRecoveryText("Offline · next try in 4s"),
+        .attempt = 4,
+    });
+    app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1));
+    try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
+}
+
 test "core.app_worker_runtime ignores turn token updates when stream inactive" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
@@ -3311,7 +3469,7 @@ test "core.app_worker_runtime projects route recovery status activity and clears
     switch (app.shell.activityProjection()) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.warning, thinking.tone);
-            try std.testing.expectEqualStrings("⚠ Connection lost · next try in 4s · attempt 1 · 3s", thinking.label);
+            try std.testing.expectEqualStrings("⚠ Connection lost · retrying in 4s (try 2) · 3s", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }

@@ -7,6 +7,7 @@ import pathlib
 import re
 from collections.abc import Sequence
 
+from scripts import unit_test_shards
 from scripts.pgso import linux
 from scripts.pgso.model import PgsoError
 from scripts.pgso.pipeline import (
@@ -35,7 +36,7 @@ OPTIMIZE_FLAGS = (
     f"-passes=forceattrs,{PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
 
-REQUIRED_PASSES = ("zero-fill-globals", "compact-error-names")
+REQUIRED_PASSES = ("zero-fill-globals", "compact-error-names", "tail-merge-strings", "cold-memops")
 
 RUN_TIMEOUT_S = 1500
 RUN_CAPTURE_CHARS = 16 * 1024 * 1024
@@ -43,6 +44,19 @@ RUN_CAPTURE_CHARS = 16 * 1024 * 1024
 _ALL_PASSED = re.compile(r"All (\d+) tests passed\.")
 _COUNTS = re.compile(r"(\d+) passed; (\d+) skipped; (\d+) failed\.")
 _TEST_LINE = re.compile(r"^\d+/\d+ (.+?)\.\.\.(.*)$")
+_RCRT1_ADDRSIG_WARNING = re.compile(
+    r".*warning: .*/rcrt1\.o: --icf=safe conservatively ignores SHT_LLVM_ADDRSIG \[index \d+\] with sh_link=0.*"
+)
+
+
+def check_link_stderr(stderr: str) -> None:
+    unexpected = [
+        line.strip()
+        for line in stderr.splitlines()
+        if line.strip() and _RCRT1_ADDRSIG_WARNING.fullmatch(line.strip()) is None
+    ]
+    if unexpected:
+        raise PgsoError(f"unexpected unit test linker stderr: {unexpected[0]}")
 
 
 def optimize_argv(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
@@ -61,7 +75,13 @@ def object_argv(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
 
 
 def link_argv(toolchain: Toolchain, paths: PipelinePaths) -> list[str]:
-    return linux.relink_argv(toolchain, paths, paths.profile_use_object, paths.candidate_binary)
+    return linux.relink_argv(
+        toolchain,
+        paths,
+        paths.profile_use_object,
+        paths.candidate_binary,
+        flags=("--icf=safe",),
+    )
 
 
 def split_ir_argv(
@@ -209,14 +229,17 @@ def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, o
         require_empty_stderr=True,
     )
     _require_nonempty_file(paths.profile_use_object, "unit test object")
-    run_checked(
+    link_result = run_checked(
         link_argv(toolchain, paths),
         cwd=paths.root,
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / "link-unit-tests.json",
-        require_empty_stderr=True,
+        require_empty_stderr=False,
     )
+    if link_result.stderr_truncated:
+        raise PgsoError("unit test linker stderr exceeded the capture limit")
+    check_link_stderr(link_result.stderr)
     _require_nonempty_file(paths.candidate_binary, "transformed unit test executable")
     return passes
 
@@ -262,24 +285,60 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
     return {**summary, "retried": True, "first_attempt": first}
 
 
+MAX_SHARD_DIGITS = unit_test_shards.MAX_SHARD_DIGITS
+
+
+def parse_shard(text: str) -> tuple[int, int]:
+    preview = unit_test_shards.error_preview(text)
+    parts = text.split("/")
+    if len(parts) != 2 or not all(part.isascii() and part.isdigit() for part in parts):
+        raise PgsoError(f"invalid --shard {preview!r}: expected <index>/<count> such as 1/3")
+    if any(len(part) > MAX_SHARD_DIGITS for part in parts):
+        raise PgsoError(f"invalid --shard {preview!r}: shard numbers exceed {MAX_SHARD_DIGITS} digits")
+    index, count = int(parts[0]), int(parts[1])
+    if count < 1 or not 1 <= index <= count:
+        raise PgsoError(f"invalid --shard {preview!r}: index must be from 1 to count")
+    return (index, count)
+
+
+def shard_filters(repo_root: pathlib.Path, shard: tuple[int, int]) -> tuple[str, ...]:
+    index, count = shard
+    if count < 1 or not 1 <= index <= count:
+        raise PgsoError(f"invalid shard {index}/{count}: index must be from 1 to count")
+    src = repo_root / "src"
+    names = unit_test_shards.test_names(src)
+    files = {namespace: len(found) for namespace, found in names.items()}
+    issues = unit_test_shards.problems(files, count, names) + unit_test_shards.imports_problems(src, files)
+    if issues:
+        detail = "; ".join(issues[:5])
+        raise PgsoError(f"unit test sharding check failed: {detail}")
+    return tuple(unit_test_shards.filters(files, index - 1, count))
+
+
 def transformed_unit_tests(
     toolchain: Toolchain,
     repo_root: pathlib.Path,
     output_dir: pathlib.Path,
     *,
     update_channel: str = "stable",
+    shard: tuple[int, int] | None = None,
 ) -> dict[str, object]:
     if toolchain.target not in TARGETS:
         raise PgsoError(f"transformed unit tests run only on Linux, not {toolchain.target}")
+    filters = shard_filters(repo_root, shard) if shard is not None else ()
     spec = ArtifactSpec(
         repo_root=repo_root,
         target=toolchain.target,
         update_channel=update_channel,
         selector=SELECTOR,
+        test_filters=filters,
     )
     paths = PipelinePaths.create(output_dir, selector=SELECTOR)
     build_control(toolchain, spec, paths)
     emit_bitcode(toolchain, spec, paths)
     passes = build_transformed(toolchain, paths)
     tests = run_tests(paths.candidate_binary, repo_root, paths.logs / "unit-tests.json")
-    return {"binary": str(paths.candidate_binary), "passes": passes, "tests": tests}
+    summary: dict[str, object] = {"binary": str(paths.candidate_binary), "passes": passes, "tests": tests}
+    if shard is not None:
+        summary["shard"] = f"{shard[0]}/{shard[1]}"
+    return summary

@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const collections = @import("../shared/collections.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -369,6 +370,7 @@ const CanonicalSkillPaths = struct {
 
 pub fn loadModPinsBeside(alloc: Allocator, skills_dir: []const u8) Allocator.Error!?ModPinsSet {
     if (comptime build_options.libfx) return null;
+    if (!experiments.on(.mods)) return null;
     const mods_dir = (try profile_paths.modsDirBesideSkills(alloc, skills_dir)) orelse return null;
     defer alloc.free(mods_dir);
     return mods.loadModPins(alloc, mods_dir) catch |err| switch (err) {
@@ -415,6 +417,37 @@ pub fn loadDiscoveryWithMods(
     return discovery;
 }
 
+var test_slow_discovery: ?*SlowDiscovery = null;
+
+pub const SlowDiscovery = struct {
+    released: std.Io.Event = .unset,
+    timed_out: std.atomic.Value(bool) = .init(false),
+
+    pub const hold_limit_ms: i64 = 5_000;
+
+    pub fn install(self: *SlowDiscovery) void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        test_slow_discovery = self;
+    }
+
+    pub fn uninstall() void {
+        test_slow_discovery = null;
+    }
+
+    pub fn release(self: *SlowDiscovery) void {
+        self.released.set(io_mod.getIo());
+    }
+
+    fn hold(self: *SlowDiscovery) void {
+        self.released.waitTimeout(io_mod.getIo(), .{ .duration = .{
+            .raw = .fromMilliseconds(hold_limit_ms),
+            .clock = .awake,
+        } }) catch {
+            self.timed_out.store(true, .release);
+        };
+    }
+};
+
 pub fn loadVisibleSkills(
     alloc: Allocator,
     workspace_root: ?[]const u8,
@@ -433,6 +466,9 @@ pub fn loadVisibleSkillsWithMods(
     root_policy: skill_contract.RootPolicy,
     mod_roots: []const ModSkillRoot,
 ) !SkillDiscovery {
+    if (comptime @import("builtin").is_test) {
+        if (test_slow_discovery) |slow| slow.hold();
+    }
     var skills: std.ArrayList(Skill) = .empty;
     errdefer {
         for (skills.items) |skill| freeSkill(alloc, skill);
@@ -1483,7 +1519,16 @@ fn skillMatch(skill: Skill, query: []const u8) ?fuzzy_match.Match {
     });
 }
 
-fn mentionMenuOpen(skills: []const Skill, query: []const u8) bool {
+pub fn skillTokenEnd(text: []const u8, start: usize) usize {
+    var end = start;
+    while (end < text.len) : (end += 1) {
+        const byte = text[end];
+        if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.' or byte == ':')) break;
+    }
+    return end;
+}
+
+pub fn mentionMenuOpen(skills: []const Skill, query: []const u8) bool {
     for (query) |byte| {
         if (!isSkillNameContinuation(byte)) break;
     } else return skillMenuFilterQueryCount(skills, .all, query) > 0;
@@ -1614,6 +1659,7 @@ pub const SkillMenu = struct {
         if (!self.active or item_count == 0) return false;
         const max_rows: u16 = @max(visible_rows, 1);
         const current: i32 = @intCast(self.selected_index % item_count);
+        self.window_start = list_window.updateEdgeStart(self.window_start, item_count, @intCast(current), max_rows);
         var next = current + delta;
         if (next < 0) next = 0;
         if (next >= @as(i32, @intCast(item_count))) next = @as(i32, @intCast(item_count)) - 1;
@@ -1628,22 +1674,27 @@ pub const SkillMenu = struct {
     }
 
     pub fn moveSourceFilter(self: *SkillMenu, items: []const Skill, delta: i32) bool {
-        if (!self.advanceSourceFilter(delta)) return false;
+        if (!self.advanceSourceFilter(items, delta)) return false;
         self.clamp(items);
         return true;
     }
 
-    fn advanceSourceFilter(self: *SkillMenu, delta: i32) bool {
+    fn advanceSourceFilter(self: *SkillMenu, items: []const Skill, delta: i32) bool {
         if (!self.active) return false;
-        const count = skill_menu_source_filters.len;
-        const current = skillMenuSourceFilterIndex(self.source_filter);
-        var next = @as(i32, @intCast(current)) + delta;
-        if (next < 0) next = @as(i32, @intCast(count)) - 1;
-        if (next >= @as(i32, @intCast(count))) next = 0;
-        self.source_filter = skill_menu_source_filters[@intCast(next)];
-        self.selected_index = 0;
-        self.window_start = 0;
-        return true;
+        const count: i32 = @intCast(skill_menu_source_filters.len);
+        const step: i32 = if (delta < 0) -1 else 1;
+        var next: i32 = @intCast(skillMenuSourceFilterIndex(self.source_filter));
+        var tries: i32 = 1;
+        while (tries < count) : (tries += 1) {
+            next = @mod(next + step, count);
+            const candidate = skill_menu_source_filters[@intCast(next)];
+            if (!skillMenuSourceFilterAvailable(items, candidate)) continue;
+            self.source_filter = candidate;
+            self.selected_index = 0;
+            self.window_start = 0;
+            return true;
+        }
+        return false;
     }
 
     pub fn clamp(self: *SkillMenu, items: []const Skill) void {
@@ -2270,6 +2321,21 @@ fn optionalStringEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left.?, right.?);
 }
 
+fn skillMenuSourceFilterAvailable(items: []const Skill, filter: SkillMenuSourceFilter) bool {
+    if (filter == .all) return true;
+    for (items) |skill| {
+        if (skillMenuFilterForSource(skill.source) == filter) return true;
+    }
+    return false;
+}
+
+pub fn skillMenuHasOtherSource(items: []const Skill, current: SkillMenuSourceFilter) bool {
+    for (skill_menu_source_filters) |filter| {
+        if (filter != current and skillMenuSourceFilterAvailable(items, filter)) return true;
+    }
+    return false;
+}
+
 fn skillMenuSourceFilterIndex(filter: SkillMenuSourceFilter) usize {
     for (skill_menu_source_filters, 0..) |candidate, index| {
         if (candidate == filter) return index;
@@ -2457,6 +2523,20 @@ pub const Runtime = struct {
         }
         try self.startPendingRefresh(alloc, workspace_root, root_policy);
         return completion;
+    }
+
+    pub fn awaitRefresh(
+        self: *Runtime,
+        alloc: Allocator,
+        workspace_root: []const u8,
+        root_policy: skill_contract.RootPolicy,
+    ) !RefreshCompletion {
+        const task = self.refresh_task orelse return .none;
+        if (task.thread) |thread| {
+            thread.join();
+            task.thread = null;
+        }
+        return self.pollRefresh(alloc, workspace_root, root_policy);
     }
 
     fn startPendingRefresh(
@@ -2738,6 +2818,18 @@ pub const Runtime = struct {
         self.menu.close();
     }
 
+    pub fn syncMentionMenu(self: *Runtime, alloc: Allocator, text: []const u8) void {
+        if (!self.menu.active or !self.menu.origin.isMention()) return;
+        const target = self.menu.target orelse return;
+        if (target.start >= text.len or text[target.start] != '$') {
+            self.closeMenu();
+            return;
+        }
+        const end = skillTokenEnd(text, target.start + 1);
+        self.menu.target = .{ .start = target.start, .end = end };
+        self.setMenuQuery(alloc, text[target.start + 1 .. end]);
+    }
+
     pub fn moveMenuSelection(self: *Runtime, delta: i32) bool {
         return self.menu.moveVisibleRowsCount(
             self.menuItemCount(),
@@ -2751,7 +2843,7 @@ pub const Runtime = struct {
     }
 
     pub fn moveMenuSourceFilter(self: *Runtime, delta: i32) bool {
-        if (!self.menu.advanceSourceFilter(delta)) return false;
+        if (!self.menu.advanceSourceFilter(self.items, delta)) return false;
         self.rebuildPreparedMenuIndex();
         self.menu.clampCount(self.menuItemCount());
         return true;
@@ -3597,6 +3689,15 @@ test "a menu description ends at a whole word and marks the cut, as the catalog'
     try std.testing.expect(std.mem.find(u8, catalog.text, cut.text) != null);
 }
 
+test "the catalog's cut ends a word at a line break as at a space" {
+    const before_break = catalogDescriptionCut("alpha beta\ngamma delta epsilon", 18);
+    try std.testing.expect(before_break.shortened);
+    try std.testing.expectEqual(@as(usize, 10), before_break.end);
+    const on_break = catalogDescriptionCut("alpha beta gamma\ndelta", 19);
+    try std.testing.expect(on_break.shortened);
+    try std.testing.expectEqual(@as(usize, 16), on_break.end);
+}
+
 const description_cut_marker = "...";
 
 const DescriptionCut = struct {
@@ -3609,8 +3710,8 @@ fn catalogDescriptionCut(text: []const u8, max_characters: usize) DescriptionCut
     if (whole == text.len) return .{ .end = whole, .shortened = false };
     const room = skillDescriptionPrefix(text, max_characters - description_cut_marker.len);
     var end = room;
-    if (text[room] != ' ') {
-        if (std.mem.findScalarLast(u8, text[0..room], ' ')) |space| {
+    if (!std.ascii.isWhitespace(text[room])) {
+        if (std.mem.findLastAny(u8, text[0..room], &std.ascii.whitespace)) |space| {
             if (space >= room / 2) end = space;
         }
     }
@@ -4209,6 +4310,46 @@ test "skill menu empty query and source filters preserve source grouping" {
     try std.testing.expectEqual(@as(usize, 1), skillMenuFilterQueryCount(&skills, .agents, "zig"));
 }
 
+test "a skill menu move starts from the rows a short terminal draws" {
+    var menu: SkillMenu = .{ .active = true };
+    menu.selected_index = 4;
+    try std.testing.expect(menu.moveVisibleRowsCount(10, -1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
+}
+
+test "skill menu source tabs skip empty sources and stay put when none other has skills" {
+    const skills = [_]Skill{
+        staticSkill("managed", "managed skill", .global_fx),
+        staticSkill("compat", "compatibility skill", .global_agents),
+    };
+    var menu: SkillMenu = .{};
+    menu.open(&skills);
+    var seen: [skill_menu_source_filters.len]SkillMenuSourceFilter = undefined;
+    for (&seen) |*filter| {
+        try std.testing.expect(menu.moveSourceFilter(&skills, 1));
+        filter.* = menu.source_filter;
+        try std.testing.expect(skillMenuSourceFilterAvailable(&skills, filter.*));
+    }
+    try std.testing.expectEqual(SkillMenuSourceFilter.fx, seen[0]);
+    try std.testing.expectEqual(SkillMenuSourceFilter.agents, seen[1]);
+    try std.testing.expectEqual(SkillMenuSourceFilter.all, seen[2]);
+    try std.testing.expect(skillMenuHasOtherSource(&skills, .all));
+
+    const only_fx = [_]Skill{staticSkill("managed", "managed skill", .global_fx)};
+    menu.open(&only_fx);
+    try std.testing.expect(menu.moveSourceFilter(&only_fx, 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.fx, menu.source_filter);
+    try std.testing.expect(menu.moveSourceFilter(&only_fx, 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.all, menu.source_filter);
+
+    const none = [_]Skill{};
+    menu.open(&none);
+    try std.testing.expect(!menu.moveSourceFilter(&none, 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.all, menu.source_filter);
+    try std.testing.expect(!skillMenuHasOtherSource(&none, .all));
+}
+
 test "skill menu opens focuses moves and clamps loaded items" {
     const skills = [_]Skill{
         staticSkill("managed", "managed skill", .global_fx),
@@ -4238,8 +4379,8 @@ test "skill menu opens focuses moves and clamps loaded items" {
     try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill().?.name);
 
     try std.testing.expect(runtime.moveMenuSourceFilter(1));
-    try std.testing.expectEqual(SkillMenuSourceFilter.claude, runtime.menu.source_filter);
-    try std.testing.expect(runtime.selectedMenuSkill() == null);
+    try std.testing.expectEqual(SkillMenuSourceFilter.agents, runtime.menu.source_filter);
+    try std.testing.expectEqualStrings("compat", runtime.selectedMenuSkill().?.name);
     try std.testing.expect(runtime.moveMenuSourceFilter(-1));
     try std.testing.expectEqual(SkillMenuSourceFilter.workspace, runtime.menu.source_filter);
     try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill().?.name);

@@ -5,6 +5,7 @@ import dataclasses
 import json
 import os
 import pathlib
+import select
 import shlex
 import signal
 import subprocess
@@ -12,13 +13,16 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TextIO
 
+from scripts import child_process
 from scripts.pgso.model import PgsoError, require_empty_stderr as ensure_empty_stderr
 
 
 COMMAND_HEARTBEAT_SECONDS = 30.0
+SINK_WAIT_SECONDS = 30.0
+SINK_SIGNAL_RECHECK_SECONDS = 0.05
 MAX_CAPTURED_OUTPUT_CHARS = 1024 * 1024
 INHERITED_ENVIRONMENT_KEYS = (
     "LANG",
@@ -84,8 +88,46 @@ class _BoundedCapture:
         return f"[pgso truncated {omitted} earlier characters]\n{retained}"
 
 
-def emit_progress(message: str) -> None:
-    print(f"[pgso] {message}", flush=True)
+def emit_progress(message: str, give_up: Callable[[], bool] | None = None) -> None:
+    _show(sys.stdout, f"[pgso] {message}\n", give_up)
+
+
+def _show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> bool:
+    try:
+        fd = sink.fileno()
+    except (AttributeError, OSError, ValueError):
+        sink.write(text)
+        sink.flush()
+        return True
+    deadline = time.monotonic() + SINK_WAIT_SECONDS
+    while True:
+        try:
+            sink.flush()
+            break
+        except BlockingIOError:
+            if not _writable(fd, deadline, give_up):
+                return False
+    data = memoryview(text.encode(sink.encoding or "utf-8", errors="replace"))
+    while data:
+        try:
+            data = data[os.write(fd, data):]
+        except BlockingIOError:
+            if not _writable(fd, deadline, give_up):
+                return False
+    return True
+
+
+def _writable(fd: int, deadline: float, give_up: Callable[[], bool] | None = None) -> bool:
+    while give_up is None or not give_up():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if give_up is not None:
+            remaining = min(remaining, SINK_SIGNAL_RECHECK_SECONDS)
+        _, ready, _ = select.select([], [fd], [], remaining)
+        if ready:
+            return True
+    return False
 
 
 def hermetic_environment(home: pathlib.Path) -> dict[str, str]:
@@ -158,37 +200,18 @@ def _write_log(
     )
 
 
-def _terminate_process_group(process: subprocess.Popen[str]) -> None:
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
+class _Shown:
 
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
+    def __init__(self, sink: TextIO, capture: _BoundedCapture, give_up: Callable[[], bool]) -> None:
+        self.sink = sink
+        self.capture = capture
+        self.give_up = give_up
+        self.dropped = False
 
-
-def _stream_pipe(
-    pipe: TextIO,
-    sink: TextIO,
-    capture: _BoundedCapture,
-) -> None:
-    try:
-        while True:
-            chunk = pipe.read(4096)
-            if not chunk:
-                return
-            capture.append(chunk)
-            sink.write(chunk)
-            sink.flush()
-    finally:
-        pipe.close()
+    def __call__(self, chunk: str) -> None:
+        self.capture.append(chunk)
+        if not _show(self.sink, chunk, self.give_up):
+            self.dropped = True
 
 
 def run_checked(
@@ -215,147 +238,98 @@ def run_checked(
     command_display = shlex.join(argv_tuple)
     emit_progress(f"command started: {command_display} (log: {log_path})")
     started = time.monotonic()
-    try:
-        process = subprocess.Popen(
-            argv_tuple,
-            cwd=cwd,
-            env=None if env is None else dict(env),
-            stdin=subprocess.PIPE if stdin_pipe else None,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            start_new_session=True,
-        )
-    except OSError as error:
-        elapsed_seconds = time.monotonic() - started
-        _write_log(
-            log_path,
-            argv=argv_tuple,
-            elapsed_seconds=elapsed_seconds,
-            returncode=None,
-            stdout="",
-            stderr=str(error),
-            status="spawn_failed",
-        )
-        emit_progress(
-            f"command spawn failed in {elapsed_seconds:.3f}s: "
-            f"{command_display}: {error}"
-        )
-        if isinstance(error, FileNotFoundError):
-            raise PgsoError(f"executable not found: {argv_tuple[0]}") from error
-        raise PgsoError(f"could not start command: {error}") from error
-
-    if process.stdout is None or process.stderr is None:
-        _terminate_process_group(process)
-        raise PgsoError("command output pipes were not created")
-
     stdout_capture = _BoundedCapture(capture_limit)
     stderr_capture = _BoundedCapture(capture_limit)
-    stdout_thread = threading.Thread(
-        target=_stream_pipe,
-        args=(process.stdout, sys.stdout, stdout_capture),
-        daemon=True,
-    )
-    stderr_thread = threading.Thread(
-        target=_stream_pipe,
-        args=(process.stderr, sys.stderr, stderr_capture),
-        daemon=True,
-    )
-    stdout_thread.start()
-    stderr_thread.start()
-
-    completed = threading.Event()
-    completed_at = started
-    wait_error: BaseException | None = None
-
-    def wait_for_exit() -> None:
-        nonlocal completed_at, wait_error
+    cancelled_by: int | None = None
+    with contextlib.ExitStack() as owned:
         try:
-            process.wait()
-        except BaseException as error:
-            wait_error = error
-        finally:
-            completed_at = time.monotonic()
-            completed.set()
+            child = owned.enter_context(child_process.started(
+                argv_tuple,
+                cwd=cwd,
+                env=None if env is None else dict(env),
+                stdin=subprocess.PIPE if stdin_pipe else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            ))
+        except OSError as error:
+            elapsed_seconds = time.monotonic() - started
+            _write_log(
+                log_path,
+                argv=argv_tuple,
+                elapsed_seconds=elapsed_seconds,
+                returncode=None,
+                stdout="",
+                stderr=str(error),
+                status="spawn_failed",
+            )
+            emit_progress(
+                f"command spawn failed in {elapsed_seconds:.3f}s: "
+                f"{command_display}: {error}"
+            )
+            if isinstance(error, FileNotFoundError):
+                raise PgsoError(f"executable not found: {argv_tuple[0]}") from error
+            raise PgsoError(f"could not start command: {error}") from error
 
-    wait_thread = threading.Thread(target=wait_for_exit, daemon=True)
-    timed_out = False
-    deadline = time.monotonic() + timeout_s
-    next_heartbeat = time.monotonic() + COMMAND_HEARTBEAT_SECONDS
-    try:
-        wait_thread.start()
-        while process.poll() is None:
+        def signalled() -> bool:
+            return child.signal is not None
+
+        stdout_shown = _Shown(sys.stdout, stdout_capture, signalled)
+        stderr_shown = _Shown(sys.stderr, stderr_capture, signalled)
+        child.read("stdout", stdout_shown)
+        child.read("stderr", stderr_shown)
+        timed_out = False
+        deadline = started + timeout_s
+        next_heartbeat = started + COMMAND_HEARTBEAT_SECONDS
+        while True:
             now = time.monotonic()
             if now >= deadline:
                 timed_out = True
-                _terminate_process_group(process)
                 break
-            wait_seconds = max(0.001, min(deadline, next_heartbeat) - now)
-            if completed.wait(wait_seconds):
+            if child.wait(min(deadline, next_heartbeat) - now):
                 break
             now = time.monotonic()
-            if now >= deadline:
-                timed_out = True
-                _terminate_process_group(process)
-                break
-            if now >= next_heartbeat:
+            if next_heartbeat <= now < deadline:
                 emit_progress(
                     f"command still running after {now - started:.1f}s: "
-                    f"{command_display} (log: {log_path})"
+                    f"{command_display} (log: {log_path})",
+                    signalled,
                 )
                 while next_heartbeat <= now:
                     next_heartbeat += COMMAND_HEARTBEAT_SECONDS
-        wait_thread.join()
-        if wait_error is not None:
-            raise wait_error
-    except BaseException:
-        _terminate_process_group(process)
-        if wait_thread.ident is not None:
-            wait_thread.join()
-        stdout_thread.join()
-        stderr_thread.join()
-        elapsed_seconds = time.monotonic() - started
-        _write_log(
-            log_path,
-            argv=argv_tuple,
-            elapsed_seconds=elapsed_seconds,
-            returncode=process.returncode,
-            stdout=stdout_capture.text(),
-            stderr=stderr_capture.text(),
-            status="cancelled",
-            stdout_total_chars=stdout_capture.total_chars,
-            stderr_total_chars=stderr_capture.total_chars,
-            stdout_truncated=stdout_capture.truncated,
-            stderr_truncated=stderr_capture.truncated,
-        )
-        emit_progress(f"command cancelled after {elapsed_seconds:.3f}s: {command_display}")
-        raise
-    finally:
-        if process.stdin is not None:
-            process.stdin.close()
+        child.finish()
+        process = child.process
+        elapsed_seconds = (child.exited_at if child.exited_at is not None else time.monotonic()) - started
+        stdout = stdout_capture.text()
+        stderr = stderr_capture.text()
+        for shown, name in ((stdout_shown, "stdout"), (stderr_shown, "stderr")):
+            if shown.dropped:
+                emit_progress(f"some output of {command_display} did not reach {name}; the log has all of it: {log_path}", signalled)
 
-    elapsed_seconds = completed_at - started
-    stdout_thread.join()
-    stderr_thread.join()
-    stdout = stdout_capture.text()
-    stderr = stderr_capture.text()
+        def write_status(status: str) -> None:
+            _write_log(
+                log_path,
+                argv=argv_tuple,
+                elapsed_seconds=elapsed_seconds,
+                returncode=process.returncode,
+                stdout=stdout,
+                stderr=stderr,
+                status=status,
+                stdout_total_chars=stdout_capture.total_chars,
+                stderr_total_chars=stderr_capture.total_chars,
+                stdout_truncated=stdout_capture.truncated,
+                stderr_truncated=stderr_capture.truncated,
+            )
 
-    def write_status(status: str) -> None:
-        _write_log(
-            log_path,
-            argv=argv_tuple,
-            elapsed_seconds=elapsed_seconds,
-            returncode=process.returncode,
-            stdout=stdout,
-            stderr=stderr,
-            status=status,
-            stdout_total_chars=stdout_capture.total_chars,
-            stderr_total_chars=stderr_capture.total_chars,
-            stdout_truncated=stdout_capture.truncated,
-            stderr_truncated=stderr_capture.truncated,
-        )
+        if child.signal is not None:
+            cancelled_by = child.signal
+            write_status("cancelled")
+            emit_progress(f"command cancelled after {elapsed_seconds:.3f}s: {command_display}", signalled)
+
+    if cancelled_by is not None:
+        raise PgsoError(f"command cancelled by {signal.Signals(cancelled_by).name}: {argv_tuple[0]}")
 
     if timed_out:
         write_status("timed_out")

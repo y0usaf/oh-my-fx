@@ -550,9 +550,11 @@ fn elapsedMs(state: *const State, now_ms: u64) u64 {
     return @as(u64, state.carried_ms) +| (now_ms -| state.started_ms);
 }
 
-fn reasonText(state: *const State) []const u8 {
+const content_filter_name = "Blocked by the content filter";
+
+fn causeName(state: *const State) ?[]const u8 {
     if (state.cause_text.len > 0) return state.cause_text.slice();
-    const cause = state.cause orelse return "Retrying";
+    const cause = state.cause orelse return null;
     return switch (cause) {
         .offline => "Offline",
         .dropped => "Connection lost",
@@ -561,28 +563,37 @@ fn reasonText(state: *const State) []const u8 {
         .refused => "Gateway refused the login",
         .rate_limited => "Rate limited",
         .too_long => "Conversation too long",
-        .rejected, .sign_in, .quota, .daily_limit, .content_filter => "Retrying",
+        .content_filter => content_filter_name,
+        .rejected, .sign_in, .quota, .daily_limit => null,
     };
+}
+
+pub fn automaticRetryCause(state: *const State) ?[]const u8 {
+    _ = nextAutomaticTry(state) orelse return null;
+    return causeName(state);
+}
+
+fn reasonText(state: *const State) []const u8 {
+    return causeName(state) orelse "Retrying";
 }
 
 fn waitingStatus(state: *const State, now_ms: u64) Status {
     const remaining_ms = state.wait_until_ms -| now_ms;
     const next = Clock.of(@max(1, (remaining_ms +| 999) / 1000));
-    const text = if (state.cause == .offline)
-        textOf("{s} · next try in {s}", .{ reasonText(state), next.slice() })
-    else
-        textOf("{s} · next try in {s} · attempt {d}", .{ reasonText(state), next.slice(), state.attempt });
-    return .{ .kind = .waiting, .text = text };
+    return .{
+        .kind = .waiting,
+        .text = textOf("{s} · retrying in {s} (try {d})", .{ reasonText(state), next.slice(), state.attempt +| 1 }),
+    };
 }
 
 fn retryingStatus(state: *const State) Status {
     const text = switch (state.retry_label) {
         .compacting => constText("Conversation too long · compacting, then retrying"),
-        .resuming => textOf("Resuming the interrupted request · attempt {d}", .{state.attempt}),
+        .resuming => textOf("Resuming the interrupted request (try {d})", .{state.attempt}),
         .after_sign_in => textOf("Signed in · retrying (try {d})", .{state.attempt}),
         .after_user => textOf("Retrying (try {d})", .{state.attempt}),
         .without_effort_updates => constText("Retrying without the effort change"),
-        .after_content_filter => textOf("Blocked by the content filter · retrying ({d}/{d})", .{
+        .after_content_filter => textOf(content_filter_name ++ " · retrying ({d}/{d})", .{
             state.streak,
             content_filter_resends,
         }),
@@ -638,7 +649,7 @@ fn needStatus(need: Status.Need) Status {
         .daily_limit => needOf(need, "Daily limit reached", ""),
         .content_filter => needOf(
             need,
-            "Blocked by the content filter · press Esc and rephrase",
+            content_filter_name ++ " · press Esc and rephrase",
             "Blocked by content filter · Esc, then rephrase",
         ),
         .rejected => needOf(need, "The provider rejected this request · press Esc", ""),
@@ -835,7 +846,7 @@ test "a failure's own words name it in the wait and the resend, and a failure wi
 
     const named = step(&state, .{ .failed = .{ .kind = .dropped, .cause_text = words } }, 19_000);
     try testing.expectEqual(Status.Kind.waiting, named.status.?.kind);
-    try testing.expectEqualStrings(words ++ " · next try in 1s · attempt 1", named.status.?.text.slice());
+    try testing.expectEqualStrings(words ++ " · retrying in 1s (try 2)", named.status.?.text.slice());
     const named_retry = tickUntilSend(&state, 19_000);
     try testing.expectEqualStrings(words ++ " · retrying (try 2)", named_retry.plan.status.?.text.slice());
     const restored = decode(encode(&state, named_retry.at_ms)) orelse return error.TestExpectedRecord;
@@ -843,12 +854,12 @@ test "a failure's own words name it in the wait and the resend, and a failure wi
     try testing.expectEqual(@as(u8, 0), restored.cause_text.len);
 
     const dropped = fail(&state, .dropped, named_retry.at_ms + 500);
-    try testing.expect(startsWith(dropped.status.?.text.slice(), "Connection lost · next try in "));
+    try testing.expect(startsWith(dropped.status.?.text.slice(), "Connection lost · retrying in "));
     const dropped_retry = tickUntilSend(&state, named_retry.at_ms + 500);
     try testing.expectEqualStrings("Connection lost · retrying (try 3)", dropped_retry.plan.status.?.text.slice());
 
     const server = fail(&state, .server, dropped_retry.at_ms + 500);
-    try testing.expect(startsWith(server.status.?.text.slice(), "Gateway error · next try in "));
+    try testing.expect(startsWith(server.status.?.text.slice(), "Gateway error · retrying in "));
 }
 
 test "words longer than the status line takes leave the kind's name" {
@@ -856,7 +867,7 @@ test "words longer than the status line takes leave the kind's name" {
     var state: State = .{};
     _ = startNew(&state, 10_000, false);
     const failed = step(&state, .{ .failed = .{ .kind = .dropped, .cause_text = &words } }, 19_000);
-    try testing.expectEqualStrings("Connection lost · next try in 1s · attempt 1", failed.status.?.text.slice());
+    try testing.expectEqualStrings("Connection lost · retrying in 1s (try 2)", failed.status.?.text.slice());
 }
 
 test "an unreadable reply waits and resends as a dropped connection does, under its own name" {
@@ -864,7 +875,7 @@ test "an unreadable reply waits and resends as a dropped connection does, under 
     _ = startNew(&state, 10_000, false);
     const failed = fail(&state, .unreadable, 19_000);
     try testing.expect(failed.send == null);
-    try testing.expectEqualStrings("Unreadable reply · next try in 1s · attempt 1", failed.status.?.text.slice());
+    try testing.expectEqualStrings("Unreadable reply · retrying in 1s (try 2)", failed.status.?.text.slice());
     const retry = tickUntilSend(&state, 19_000);
     try testing.expectEqualStrings("Unreadable reply · retrying (try 2)", retry.plan.status.?.text.slice());
     const restored = decode(encode(&state, retry.at_ms)) orelse return error.TestExpectedRecord;
@@ -882,7 +893,7 @@ test "a dropped connection waits, retries, and clears at the first byte" {
     try testing.expect(failed.save != null);
     try testing.expect(failed.send == null);
     try testing.expectEqual(Status.Kind.waiting, failed.status.?.kind);
-    try testing.expectEqualStrings("Connection lost · next try in 1s · attempt 1", failed.status.?.text.slice());
+    try testing.expectEqualStrings("Connection lost · retrying in 1s (try 2)", failed.status.?.text.slice());
 
     const retry = tickUntilSend(&state, 19_000);
     try testing.expect(retry.plan.save != null);
@@ -903,10 +914,10 @@ test "the countdown updates once a second while waiting" {
     var state: State = .{};
     _ = startNew(&state, 0, false);
     const failed = step(&state, .{ .failed = .{ .kind = .rate_limited, .retry_after_ms = 5_000 } }, 1_000);
-    try testing.expectEqualStrings("Rate limited · next try in 5s · attempt 1", failed.status.?.text.slice());
+    try testing.expectEqualStrings("Rate limited · retrying in 5s (try 2)", failed.status.?.text.slice());
     try testing.expectEqual(Plan{}, step(&state, .tick, 1_000));
     const later = step(&state, .tick, 2_000);
-    try testing.expectEqualStrings("Rate limited · next try in 4s · attempt 1", later.status.?.text.slice());
+    try testing.expectEqualStrings("Rate limited · retrying in 4s (try 2)", later.status.?.text.slice());
 }
 
 test "a resend keeps its retry status while the model is silent, until the first byte" {
@@ -958,6 +969,64 @@ test "a resend after the user's sign-in or a compaction is no try the module mad
     try testing.expectEqual(@as(?u16, 3), nextAutomaticTry(&blocked));
 }
 
+test "a cause is named by fx's words, else its kind's, and a kind the status line asks about is unnamed" {
+    var state: State = .{};
+    try testing.expectEqual(@as(?[]const u8, null), causeName(&state));
+    const names = [_]struct { kind: Failure.Kind, name: ?[]const u8 }{
+        .{ .kind = .offline, .name = "Offline" },
+        .{ .kind = .dropped, .name = "Connection lost" },
+        .{ .kind = .unreadable, .name = "Unreadable reply" },
+        .{ .kind = .server, .name = "Gateway error" },
+        .{ .kind = .refused, .name = "Gateway refused the login" },
+        .{ .kind = .rate_limited, .name = "Rate limited" },
+        .{ .kind = .too_long, .name = "Conversation too long" },
+        .{ .kind = .content_filter, .name = "Blocked by the content filter" },
+        .{ .kind = .rejected, .name = null },
+        .{ .kind = .sign_in, .name = null },
+        .{ .kind = .quota, .name = null },
+        .{ .kind = .daily_limit, .name = null },
+    };
+    for (names) |entry| {
+        state.cause = entry.kind;
+        if (entry.name) |name| {
+            try testing.expectEqualStrings(name, causeName(&state).?);
+        } else {
+            try testing.expectEqual(@as(?[]const u8, null), causeName(&state));
+        }
+    }
+    noteCause(&state, .dropped, "local sent no first response");
+    try testing.expectEqualStrings("local sent no first response", causeName(&state).?);
+}
+
+test "the cause of the module's own resend is the status row's, and a send it does not make names none" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    try testing.expectEqual(@as(?[]const u8, null), automaticRetryCause(&state));
+    _ = step(&state, .{ .failed = .{ .kind = .server, .retry_after_ms = 4_000 } }, 1_000);
+    try testing.expectEqualStrings("Gateway error", automaticRetryCause(&state).?);
+    const retry = tickUntilSend(&state, 1_000);
+    try testing.expectEqualStrings("Gateway error · retrying (try 2)", retry.plan.status.?.text.slice());
+    try testing.expectEqualStrings("Gateway error", automaticRetryCause(&state).?);
+    _ = fail(&state, .dropped, retry.at_ms + 500);
+    try testing.expectEqualStrings("Connection lost", automaticRetryCause(&state).?);
+    const words = "local did not send a first response within 120 s";
+    _ = tickUntilSend(&state, retry.at_ms + 500);
+    _ = step(&state, .{ .failed = .{ .kind = .dropped, .cause_text = words } }, retry.at_ms + 10_000);
+    try testing.expectEqualStrings(words, automaticRetryCause(&state).?);
+    const named_retry = tickUntilSend(&state, retry.at_ms + 10_000);
+    _ = fail(&state, .quota, named_retry.at_ms + 500);
+    try testing.expectEqual(@as(?[]const u8, null), automaticRetryCause(&state));
+
+    var blocked: State = .{};
+    _ = startNew(&blocked, 0, false);
+    const resent = fail(&blocked, .content_filter, 1_000);
+    try testing.expectEqualStrings("Blocked by the content filter · retrying (1/3)", resent.status.?.text.slice());
+    try testing.expectEqualStrings("Blocked by the content filter", automaticRetryCause(&blocked).?);
+    _ = step(&blocked, .{ .failed = .{ .kind = .rejected, .updates_refused = true } }, 2_000);
+    try testing.expectEqual(@as(?u16, 3), nextAutomaticTry(&blocked));
+    try testing.expectEqual(@as(?[]const u8, null), automaticRetryCause(&blocked));
+}
+
 test "a resumed request's try goes on from the try that was cut off" {
     var state: State = .{};
     const first = step(&state, .{ .start = .{} }, 1_000);
@@ -966,7 +1035,7 @@ test "a resumed request's try goes on from the try that was cut off" {
     const plan = step(&resumed, .{ .start = .{ .resume_from = first.save.? } }, 60_000);
     try testing.expect(plan.send != null);
     try testing.expectEqual(@as(u16, 2), currentTry(&resumed));
-    try testing.expectEqualStrings("Resuming the interrupted request · attempt 2", plan.status.?.text.slice());
+    try testing.expectEqualStrings("Resuming the interrupted request (try 2)", plan.status.?.text.slice());
 }
 
 test "a quick refusal goes from the retry status straight to its countdown" {
@@ -977,7 +1046,7 @@ test "a quick refusal goes from the retry status straight to its countdown" {
     try testing.expectEqual(Plan{}, step(&state, .tick, retry.at_ms + 1_000));
     const refused = step(&state, .{ .failed = .{ .kind = .rate_limited, .retry_after_ms = 2_000 } }, retry.at_ms + 1_500);
     try testing.expectEqual(Status.Kind.waiting, refused.status.?.kind);
-    try testing.expectEqualStrings("Rate limited · next try in 2s · attempt 2", refused.status.?.text.slice());
+    try testing.expectEqualStrings("Rate limited · retrying in 2s (try 3)", refused.status.?.text.slice());
 }
 
 test "a resend that fails after a long silence shows its countdown again" {
@@ -988,8 +1057,8 @@ test "a resend that fails after a long silence shows its countdown again" {
     _ = step(&state, .tick, retry.at_ms + 2_000);
     const failed = fail(&state, .dropped, retry.at_ms + 45_000);
     try testing.expectEqual(Status.Kind.waiting, failed.status.?.kind);
-    try testing.expect(startsWith(failed.status.?.text.slice(), "Connection lost · next try in "));
-    try testing.expect(std.mem.endsWith(u8, failed.status.?.text.slice(), " · attempt 2"));
+    try testing.expect(startsWith(failed.status.?.text.slice(), "Connection lost · retrying in "));
+    try testing.expect(std.mem.endsWith(u8, failed.status.?.text.slice(), " (try 3)"));
 }
 
 test "a healthy request shows nothing" {
@@ -1045,7 +1114,7 @@ test "offline retries every few seconds and never escalates" {
     for (expected) |wait_ms| {
         const plan = fail(&state, .offline, now_ms);
         try testing.expectEqual(now_ms + wait_ms, state.wait_until_ms);
-        try testing.expect(startsWith(plan.status.?.text.slice(), "Offline · next try in "));
+        try testing.expect(startsWith(plan.status.?.text.slice(), "Offline · retrying in "));
         now_ms = tickUntilSend(&state, now_ms).at_ms;
     }
     try testing.expectEqual(Flags{}, state.flags);
@@ -1298,7 +1367,7 @@ test "a refused login waits and resends like a gateway error, and keeps Fast" {
         const plan = fail(&state, .refused, now_ms);
         try testing.expect(plan.send == null);
         try testing.expectEqual(Status.Kind.waiting, plan.status.?.kind);
-        try testing.expect(startsWith(plan.status.?.text.slice(), "Gateway refused the login · next try in "));
+        try testing.expect(startsWith(plan.status.?.text.slice(), "Gateway refused the login · retrying in "));
         if (i == 0) try testing.expect(state.wait_until_ms - now_ms >= 800 and state.wait_until_ms - now_ms <= 1_000);
         const retry = tickUntilSend(&state, now_ms);
         try testing.expect(!retry.plan.send.?.no_fast);
@@ -1385,7 +1454,7 @@ test "a closed window resumes without a question" {
         state = .{};
         const resumed = step(&state, .{ .start = .{ .resume_from = record } }, 100);
         try testing.expect(resumed.send != null);
-        try testing.expect(startsWith(resumed.status.?.text.slice(), "Resuming the interrupted request · attempt "));
+        try testing.expect(startsWith(resumed.status.?.text.slice(), "Resuming the interrupted request (try "));
     }
 }
 
@@ -1447,7 +1516,7 @@ test "two crashes resend at once with no question" {
     const plan = step(&state, .{ .start = .{ .resume_from = record, .crashes = 2 } }, 50);
     try testing.expectEqual(Send{}, plan.send.?);
     try testing.expectEqual(Status.Kind.retrying, plan.status.?.kind);
-    try testing.expect(startsWith(plan.status.?.text.slice(), "Resuming the interrupted request · attempt "));
+    try testing.expect(startsWith(plan.status.?.text.slice(), "Resuming the interrupted request (try "));
 }
 
 fn recordWithNeedByte(need_byte: u8) Record {
@@ -1468,14 +1537,14 @@ test "a record waiting on the old crash question resends at once" {
     var state: State = .{};
     const plan = step(&state, .{ .start = .{ .resume_from = recordWithNeedByte(6) } }, 50);
     try testing.expectEqual(Send{}, plan.send.?);
-    try testing.expect(startsWith(plan.status.?.text.slice(), "Resuming the interrupted request · attempt "));
+    try testing.expect(startsWith(plan.status.?.text.slice(), "Resuming the interrupted request (try "));
 }
 
 test "a record waiting on the old day-old question resends at once" {
     var state: State = .{};
     const plan = step(&state, .{ .start = .{ .resume_from = recordWithNeedByte(7) } }, 50);
     try testing.expectEqual(Send{}, plan.send.?);
-    try testing.expect(startsWith(plan.status.?.text.slice(), "Resuming the interrupted request · attempt "));
+    try testing.expect(startsWith(plan.status.?.text.slice(), "Resuming the interrupted request (try "));
 }
 
 test "a record an older fx saved with byte 7 set resumes and sends" {

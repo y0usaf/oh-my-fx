@@ -224,6 +224,10 @@ pub const CapabilityResolver = struct {
         return self.state != .idle and !self.accessChanged(provider, .init(access));
     }
 
+    pub fn refreshDue(self: *const CapabilityResolver, provider: model_catalog.Provider, access: credentials.CatalogAccess) bool {
+        return self.loadDue(provider, .init(access), model_catalog.clockMs());
+    }
+
     fn adopt(
         self: *CapabilityResolver,
         alloc: Allocator,
@@ -271,7 +275,7 @@ pub const CapabilityResolver = struct {
         fallback: model_capabilities.Capabilities,
         wait_ms: i64,
     ) model_capabilities.ResolveError!model_capabilities.Capabilities {
-        if (self.state == .idle) try self.loadWithin(alloc, provider, input, wait_ms);
+        if (!self.holdsCatalogFor(provider, input.access)) try self.loadWithin(alloc, provider, input, wait_ms);
         return self.resolve(alloc, provider, input, model, fallback);
     }
 
@@ -397,7 +401,7 @@ pub const CapabilityResolver = struct {
         model: []const u8,
         fallback: model_capabilities.Capabilities,
     ) model_capabilities.ResolveError!model_capabilities.Capabilities {
-        if (self.state == .idle) {
+        if (!self.holdsCatalogFor(provider, input.access)) {
             try self.refreshIfDue(alloc, provider, input);
         }
 
@@ -630,6 +634,7 @@ const FakeCatalog = struct {
         cancelled,
         unavailable,
         authenticated_rejected_then_ready,
+        needs_credential,
         ready,
     },
     calls: usize = 0,
@@ -656,11 +661,14 @@ const FakeCatalog = struct {
                 input.access.publicOnlyReason() == .authenticated_credential_rejected;
             self.outcome = .ready;
         }
+        if (self.outcome == .needs_credential and input.access.authorizationCredential() == null) {
+            return .{ .failure = .{ .category = .authentication, .http_status = .unauthorized } };
+        }
         switch (self.outcome) {
             .cancelled => return .{ .failure = .{ .category = .cancellation } },
             .unavailable => return .{ .failure = .{ .category = .transport } },
             .authenticated_rejected_then_ready => unreachable,
-            .ready => {
+            .ready, .needs_credential => {
                 var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
                 errdefer model_catalog.freeModelCatalog(alloc, &entries);
                 const id = try alloc.dupe(u8, "provider/model");
@@ -791,6 +799,25 @@ test "capability refresh keys host-managed catalogs by provider" {
     try resolver.refreshIfDue(alloc, provider, input);
     try std.testing.expectEqual(@as(usize, 3), fake.calls);
     try std.testing.expect(resolver.catalogEntries() == null);
+}
+
+test "a catalog that failed before sign-in loads again once the credential is there" {
+    const alloc = std.testing.allocator;
+    var fake = FakeCatalog{ .outcome = .needs_credential };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    const before = try resolver.resolveWithin(alloc, fake.provider(), .{ .endpoint = "https://example.invalid" }, "provider/model", .{}, 1_000);
+    try std.testing.expectEqual(@as(?u32, null), before.context_window);
+    try std.testing.expectEqual(CapabilityResolverState.failed, resolver.state);
+    const signed_in: model_catalog.FetchInput = .{
+        .endpoint = "https://example.invalid",
+        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null),
+    };
+    const after = try resolver.resolveWithin(alloc, fake.provider(), signed_in, "provider/model", .{}, 1_000);
+    try std.testing.expectEqual(@as(?u32, 256_000), after.context_window);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    _ = try resolver.resolveWithin(alloc, fake.provider(), signed_in, "provider/model", .{}, 1_000);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }
 
 test "available capabilities never fetch and use a completed catalog snapshot" {

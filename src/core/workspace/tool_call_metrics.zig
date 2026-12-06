@@ -692,15 +692,16 @@ fn expectCutLaws(value: []const u8, budget: usize, valid_utf8: bool) !void {
 }
 
 test "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzTraceCuts, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "plain text",
-            "\xc3\xa9\xc3\xa9\xc3\xa9",
-            "\xf0\x9f\x91\x8d\xf0\x9f\x91\x8d",
-            "\x80\x80\xff\xc3",
-        }) ++ @import("fuzz_corpus").trace_cuts.*),
-    });
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 3 }}, &.{.{ .int = 600 }} };
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "",
+        "plain text",
+        "\xc3\xa9\xc3\xa9\xc3\xa9",
+        "\xf0\x9f\x91\x8d\xf0\x9f\x91\x8d",
+        "\x80\x80\xff\xc3",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzTraceCuts, &seeds);
+    try std.testing.fuzz({}, fuzzTraceCuts, .{ .corpus = &(seeds ++ @import("fuzz_corpus").trace_cuts.*) });
 }
 
 test "every saved input of the trace_cuts fuzz target starts with the length of the bytes it holds" {

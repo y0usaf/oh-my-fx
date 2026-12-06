@@ -32,7 +32,7 @@ async function waitUntil(condition: () => boolean, timeoutMs: number): Promise<b
 interface Fixture {
   root: string; home: string; workspace: string;
   gateway: any;
-  env: Record<string, string>;
+  env: Record<string, string | undefined>;
   catalogRequests: Array<{ authorized: boolean; status: number }>;
   catalogServed: () => boolean;
   rejectedModels: string[];
@@ -73,9 +73,7 @@ function fixture(s: Scenario): Fixture {
       return response;
     },
   });
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(fxChildEnv())) if (value !== undefined && key !== "FX_MODEL") env[key] = value;
-  Object.assign(env, {
+  const env: Record<string, string | undefined> = {
     HOME: home, TMPDIR: root,
     AI_GATEWAY_API_KEY: "fake-mfv-key", FX_PROVIDER: "gateway",
     FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
@@ -83,7 +81,8 @@ function fixture(s: Scenario): Fixture {
     FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
     FX_TRACE_LOG: join(root, "trace.log"), FX_TRACE_SCOPES: "agent,core,gateway,auth,session",
-  });
+    FX_MODEL: undefined,
+  };
   return { root, home, workspace, gateway, env, catalogRequests, catalogServed: () => served, rejectedModels };
 }
 
@@ -122,8 +121,10 @@ async function observeAsk(s: Scenario): Promise<Observation> {
   const f = fixture(s);
   try {
     const argv = ["ask", "--no-save", "--auto", ...flagArgs(s), PROMPT];
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(fxChildEnv(f.env))) if (value !== undefined) env[key] = value;
     const child = Bun.spawn([binary, ...argv], {
-      cwd: f.workspace, env: f.env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+      cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
     });
     const timer = setTimeout(() => child.kill(), 60_000);
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
