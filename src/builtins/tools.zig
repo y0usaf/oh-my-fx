@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const mcp_call_capability = @import("../core/tooling/mcp_call_capability.zig");
 const build_options = @import("build_options");
 const host_target = @import("../core/hosts/target.zig");
 const builtin_gateway = @import("gateway.zig");
@@ -62,10 +63,14 @@ const shell_base_description =
     "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. In zsh, quote globs meant for another program.";
 const shell_file_tools_sentence =
     " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat.";
-const shell_process_description = shell_base_description ++ shell_file_tools_sentence;
+const shell_tool_call_sentence = if (mcp_call_capability.supported)
+    " In a command, fx tool NAME '<json>' runs read_file, glob_files, grep_files, web_fetch, or web_search as your own call and prints its result, so one command can chain tools with pipes, loops, and & with wait."
+else
+    "";
+const shell_process_description = shell_base_description ++ shell_file_tools_sentence ++ shell_tool_call_sentence;
 const shell_description = shell_base_description ++
     " For an interactive program, run it with tty=true, then type into it with action=interact and chars." ++
-    shell_file_tools_sentence;
+    shell_file_tools_sentence ++ shell_tool_call_sentence;
 
 const shell_executable_schema = model_tool_schema.ObjectSchemaSpec{
     .properties = &.{

@@ -34,7 +34,10 @@
               install -Dm444 LICENSE "$out/share/licenses/fx/LICENSE"
               install -Dm444 THIRD_PARTY_NOTICES.md "$out/share/licenses/fx/THIRD_PARTY_NOTICES.md"
             '';
-            postFixup = "wrapProgram $out/bin/omfx --set-default FX_AUTO_UPGRADE 0";
+            postFixup = ''
+              wrapProgram $out/bin/omfx --set-default FX_AUTO_UPGRADE 0
+              ln -s omfx "$out/bin/fx"
+            '';
             meta = {
               description = "Tiny, open, embeddable, native coding agent";
               homepage = "https://fx.sh";
