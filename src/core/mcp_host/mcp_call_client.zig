@@ -242,6 +242,7 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
         .call => |value| .{ .call = .{
             .tool = value.tool,
             .arguments_json = (try readArguments(arena, err, value.arguments)) orelse return exit.usage,
+            .cwd = io_mod.realpathAlloc(arena, ".") catch null,
         } },
         .list => |server| .{ .list = server },
         .search => |query| .{ .search = query },

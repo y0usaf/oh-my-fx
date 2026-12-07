@@ -43,8 +43,8 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         .failure => |body| return .{ .failure = body },
     };
     const line_count: ?usize = switch (try parseOptionalPositive(ctx.allocator, parsed.value.object, "line_count")) {
-        .missing => null,
-        .value => |value| @min(value, max_line_count),
+        .missing => if (ctx.output_view == .data) std.math.maxInt(usize) else null,
+        .value => |value| if (ctx.output_view == .data) value else @min(value, max_line_count),
         .failure => |body| return .{ .failure = body },
     };
 
@@ -136,6 +136,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         return readFileFailure(ctx.allocator, err, target);
     };
     const text = content[0..actual_len];
+    if (ctx.output_view == .data) return dataResult(ctx, input, target, text, truncated_by_size or actual_len != stat.size);
     const rel = pathing.workspaceRelativePath(arena, ctx.workspace_root, target) catch target;
 
     if (!text_utils.isModelSafeText(text)) {
@@ -164,6 +165,27 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     });
 
     return .{ .success = try formatReadOutput(ctx.allocator, rel, &selected, records.items, scan, snapshot_covers_full_file) };
+}
+
+fn dataResult(ctx: tool_dispatch.DispatchContext, input: *const Input, target: []const u8, text: []const u8, partial: bool) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    if (partial) return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "{s} is larger than {d} bytes; read it with cat or sed.", .{ target, max_snapshot_file_bytes }) };
+    if (!text_utils.isModelSafeText(text)) return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "{s} is binary or not UTF-8; read it with cat.", .{target}) };
+    var line_number: usize = 1;
+    var start: usize = text.len;
+    var cursor: usize = 0;
+    while (cursor < text.len) : (line_number += 1) {
+        if (line_number == input.start_line) {
+            start = cursor;
+            break;
+        }
+        cursor = if (std.mem.findScalarPos(u8, text, cursor, '\n')) |newline| newline + 1 else text.len;
+    }
+    var end = start;
+    var taken: usize = 0;
+    while (end < text.len and taken < input.line_count) : (taken += 1) {
+        end = if (std.mem.findScalarPos(u8, text, end, '\n')) |newline| newline + 1 else text.len;
+    }
+    return .{ .success = try ctx.allocator.dupe(u8, text[start..end]) };
 }
 
 fn readFileFailure(alloc: Allocator, err: anyerror, path: []const u8) tool_dispatch.DispatchError!tool_dispatch.ToolResult {

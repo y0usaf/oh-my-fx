@@ -73,8 +73,8 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     } else .matches;
 
     const head_limit = switch (try parseOptionalInteger(ctx.allocator, object, "head_limit", 1, "positive")) {
-        .missing => output_cap,
-        .value => |value| @min(value, output_cap),
+        .missing => if (ctx.output_view == .data) std.math.maxInt(usize) else output_cap,
+        .value => |value| if (ctx.output_view == .data) value else @min(value, output_cap),
         .failure => |body| return .{ .failure = body },
     };
     const offset = switch (try parseOptionalInteger(ctx.allocator, object, "offset", 0, "non-negative")) {
@@ -244,8 +244,11 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
 
     return switch (try searchGrepRoot(ctx, arena, input, absolute_root, root_stat, include_pattern, ops)) {
         .failure => |body| .{ .failure = body },
-        .count => |count_result| .{ .success = try formatCount(ctx.allocator, input.pattern, count_result) },
-        .matches => |search_result| switch (input.mode) {
+        .count => |count_result| if (ctx.output_view == .data)
+            .{ .success = try fmt_rt.allocPrint(ctx.allocator, "{d}\n", .{count_result.matching_lines}) }
+        else
+            .{ .success = try formatCount(ctx.allocator, input.pattern, count_result) },
+        .matches => |search_result| if (ctx.output_view == .data) try formatData(ctx.allocator, arena, input, search_result) else switch (input.mode) {
             .matches => .{ .success = try formatMatches(ctx.allocator, arena, ctx.workspace_root, input.pattern, search_result, input.head_limit, input.offset, input.context_lines, ctx.max_list_entries, ctx.max_read_file_line_len) },
             .files_with_matches => .{ .success = try formatFilesWithMatches(ctx.allocator, arena, ctx.workspace_root, input.pattern, search_result, input.head_limit, input.offset, ctx.max_list_entries) },
             .count => unreachable,
@@ -484,6 +487,49 @@ fn formatFilesWithMatches(
     try writeGrepResultNotes(&out.writer, result);
 
     return try out.toOwnedSlice();
+}
+
+fn formatData(alloc: Allocator, arena: Allocator, input: *const Input, result: grep_search.Result) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    if (result.truncated_reason != null) {
+        return .{ .failure = try fmt_rt.allocPrint(alloc, "More than {d} lines match {s}; narrow the pattern, the path, or include.", .{ grep_search.collection_cap, input.pattern }) };
+    }
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var emitted: usize = 0;
+    var skipped: usize = 0;
+    var seen: std.array_hash_map.String(void) = .empty;
+    defer seen.deinit(arena);
+    for (result.matches) |match| {
+        if (input.mode == .files_with_matches) {
+            if (seen.contains(match.absolute_path)) continue;
+            try seen.put(arena, match.absolute_path, {});
+        }
+        if (skipped < input.offset) {
+            skipped += 1;
+            continue;
+        }
+        if (emitted == input.head_limit) break;
+        emitted += 1;
+        if (input.mode == .files_with_matches) {
+            out.writer.print("{s}\n", .{match.absolute_path}) catch return error.OutOfMemory;
+            continue;
+        }
+        const content = if (input.context_lines > 0) try readContextContent(arena, match.absolute_path) else null;
+        if (content) |text| try writeDataContext(&out.writer, match.absolute_path, text, match.line_number -| input.context_lines, match.line_number);
+        out.writer.print("{s}:{d}:{s}\n", .{ match.absolute_path, match.line_number, match.line }) catch return error.OutOfMemory;
+        if (content) |text| try writeDataContext(&out.writer, match.absolute_path, text, match.line_number + 1, match.line_number + input.context_lines + 1);
+    }
+    return .{ .success = try out.toOwnedSlice() };
+}
+
+fn writeDataContext(writer: *std.Io.Writer, path: []const u8, content: []const u8, start_line: usize, end_line_exclusive: usize) error{OutOfMemory}!void {
+    var line_number: usize = 1;
+    var cursor: usize = 0;
+    while (nextRealLine(content, &cursor)) |line| : (line_number += 1) {
+        if (line_number < @max(start_line, 1)) continue;
+        if (line_number >= end_line_exclusive) break;
+        writer.print("{s}-{d}-{s}\n", .{ path, line_number, line }) catch return error.OutOfMemory;
+    }
 }
 
 fn writeGrepResultNotes(

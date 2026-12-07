@@ -38,7 +38,7 @@ pub fn parseToken(hex: []const u8) ?mcp_call.Token {
 }
 
 pub const Operation = union(enum) {
-    call: struct { tool: []const u8, arguments_json: []const u8 },
+    call: struct { tool: []const u8, arguments_json: []const u8, cwd: ?[]const u8 = null },
     list: []const u8,
     search: []const u8,
     help: []const u8,
@@ -89,7 +89,11 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
             if (arguments != .object) return error.MalformedRequest;
             var out: std.Io.Writer.Allocating = .init(arena);
             text_utils.writeJsonCompact(arguments, &out.writer) catch return error.OutOfMemory;
-            break :blk .{ .call = .{ .tool = try nonEmptyString(object, "tool"), .arguments_json = out.written() } };
+            const cwd: ?[]const u8 = if (object.get("cwd")) |cwd_value| switch (cwd_value) {
+                .string => |text| if (text.len > 0) text else return error.MalformedRequest,
+                else => return error.MalformedRequest,
+            } else null;
+            break :blk .{ .call = .{ .tool = try nonEmptyString(object, "tool"), .arguments_json = out.written(), .cwd = cwd } };
         },
         .list => .{ .list = try nonEmptyString(object, "server") },
         .search => .{ .search = try nonEmptyString(object, "query") },
@@ -117,6 +121,7 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
             try text_utils.writeJsonCompact(value.tool, writer);
             try writer.writeAll(",\"arguments\":");
             try writer.writeAll(value.arguments_json);
+            if (value.cwd) |cwd| try writeField(writer, "cwd", cwd);
         },
         .list => |server| try writeField(writer, "server", server),
         .search => |query| try writeField(writer, "query", query),
