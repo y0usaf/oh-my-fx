@@ -118,6 +118,7 @@ fn callWithList(
     else
         requested_root;
     const root = maybe_root orelse {
+        if (ctx.output_view == .data) return .{ .success = try formatData(ctx.allocator, input.mode, &.{}, 0) };
         if (input.mode == .count) {
             return .{ .success = try formatCount(ctx.allocator, input.pattern, 0, .{}) };
         }
@@ -158,22 +159,41 @@ fn callWithList(
                 break;
             }
 
-            try matches.append(arena, try joinRelativeSearchPath(arena, root_relative, candidate));
+            try matches.append(arena, if (ctx.output_view == .data)
+                try std.Io.Dir.path.join(arena, &.{ root.absolute, candidate })
+            else
+                try joinRelativeSearchPath(arena, root_relative, candidate));
         }
     } else {
         const basename = std.Io.Dir.path.basename(root_relative);
         if (compiled_pattern.matchesPath(basename)) {
             match_count += 1;
             if (input.mode == .matches) {
-                try matches.append(arena, try arena.dupe(u8, root_relative));
+                try matches.append(arena, try arena.dupe(u8, if (ctx.output_view == .data) root.absolute else root_relative));
             }
         }
     }
 
+    if (ctx.output_view == .data) {
+        if (output_truncated) return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "More than {d} files match {s}; narrow the pattern or the path.", .{ ctx.max_list_entries, input.pattern }) };
+        return .{ .success = try formatData(ctx.allocator, input.mode, matches.items, match_count) };
+    }
     if (input.mode == .count) {
         return .{ .success = try formatCount(ctx.allocator, input.pattern, match_count, completeness) };
     }
     return .{ .success = try formatMatches(ctx.allocator, input.pattern, matches.items, output_truncated, completeness, ctx.max_list_entries) };
+}
+
+fn formatData(alloc: Allocator, mode: OutputMode, matches: []const []const u8, match_count: usize) tool_dispatch.DispatchError![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    switch (mode) {
+        .count => fmt_rt.print(&out.writer, "{d}\n", .{match_count}) catch return error.OutOfMemory,
+        .matches => for (matches) |match| {
+            out.writer.print("{s}\n", .{match}) catch return error.OutOfMemory;
+        },
+    }
+    return try out.toOwnedSlice();
 }
 
 fn formatCount(

@@ -75,6 +75,7 @@ pub const Opening = struct {
     agent_id: u32,
     row: ?RowTarget = null,
     root_user_intent_context: []const u8 = "",
+    cwd: ?[]const u8 = null,
 };
 
 pub const Capability = struct {

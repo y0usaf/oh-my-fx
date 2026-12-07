@@ -926,6 +926,10 @@ const Check = struct {
             .agent_id = registration.agent.id,
             .row = row,
             .root_user_intent_context = registration.root_user_intent_context,
+            .cwd = switch (operation) {
+                .call => |value| value.cwd,
+                .list, .search, .help => null,
+            },
         }) catch |err| return .{
             .capability = null,
             .authorization = .{ .deny = if (err == error.AgentEnded)

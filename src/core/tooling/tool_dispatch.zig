@@ -252,7 +252,10 @@ pub const RemoteSetupContext = struct {
     turn_id: u64 = 0,
 };
 
+pub const OutputView = enum { model, data };
+
 pub const DispatchContext = struct {
+    output_view: OutputView = .model,
     allocator: Allocator,
     permission_mode: permission_gate.PermissionMode = .ask,
     permission_decider: ?PermissionDecider = null,

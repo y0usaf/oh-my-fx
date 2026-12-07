@@ -152,6 +152,7 @@ pub const Context = struct {
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
     max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
+    output_view: tool_dispatch.OutputView = .model,
     auto_compact_percent: u8 = compactor.default_percent,
     api_key: []const u8,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
@@ -1016,6 +1017,7 @@ fn executeRegisteredTool(
 const McpCallBridgeState = struct {
     runtime: Context,
     prompt_later: bool = false,
+    cwd: ?[]const u8 = null,
 
     fn capability(self: *McpCallBridgeState) mcp_call_capability.Capability {
         return .{
@@ -1038,6 +1040,7 @@ pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_ca
     state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
     state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
     state.runtime.root_user_intent_context = opening.root_user_intent_context;
+    state.cwd = if (opening.cwd) |cwd| try arena.dupe(u8, cwd) else null;
     return state.capability();
 }
 
@@ -1054,7 +1057,7 @@ fn authorizeBridgeCall(
         if (!bridgeRunsBuiltin(spec.*)) {
             return .{ .deny = try arena.print("{f} can't run from a shell command; call it directly.", .{text_utils.terminalSafe(tool)}) };
         }
-        const builtin_call: ToolCall = .{ .id = request_id, .name = tool, .arguments_json = arguments_json };
+        const builtin_call: ToolCall = .{ .id = request_id, .name = tool, .arguments_json = try bridgeBuiltinArguments(arena, state.cwd, tool, arguments_json) };
         return switch (try checkNestedCall(ctx, arena, builtin_call, null)) {
             .allow => .{ .allow = .{} },
             .deny => |why| .{ .deny = why },
@@ -1301,8 +1304,9 @@ fn runBridgeCall(
 ) anyerror!mcp_call_capability.CallOutcome {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
     if (cancel.load(.acquire)) return bridge_call_cancelled;
-    const row = BridgeCallRow.start(state.runtime, arena, request_id, tool, arguments_json);
-    const outcome = callBridgeTool(state.runtime, arena, request_id, tool, arguments_json, allowed, cancel) catch |err| {
+    const arguments = if (state.runtime.tool_registry.lookup(tool) != null) try bridgeBuiltinArguments(arena, state.cwd, tool, arguments_json) else arguments_json;
+    const row = BridgeCallRow.start(state.runtime, arena, request_id, tool, arguments);
+    const outcome = callBridgeTool(state.runtime, arena, request_id, tool, arguments, allowed, cancel) catch |err| {
         if (row) |value| value.finish(arena, if (cancel.load(.acquire)) .cancelled else .failed);
         return err;
     };
@@ -1392,6 +1396,28 @@ fn callBridgeTool(
 }
 
 const bridge_builtin_tools = [_][]const u8{ "read_file", "glob_files", "grep_files", "web_fetch", "web_search" };
+const bridge_path_tools = [_][]const u8{ "read_file", "glob_files", "grep_files" };
+const bridge_search_tools = [_][]const u8{ "glob_files", "grep_files" };
+const bridge_max_list_entries: usize = 100_000;
+
+fn bridgeBuiltinArguments(arena: Allocator, cwd: ?[]const u8, tool: []const u8, arguments_json: []const u8) Allocator.Error![]const u8 {
+    const base = cwd orelse return arguments_json;
+    if (!containsName(&bridge_path_tools, tool)) return arguments_json;
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return arguments_json,
+    };
+    if (parsed != .object) return arguments_json;
+    const resolved: ?[]const u8 = if (parsed.object.get("path")) |path| switch (path) {
+        .string => |text| if (text.len == 0 or std.Io.Dir.path.isAbsolute(text)) null else try std.Io.Dir.path.resolve(arena, &.{ base, text }),
+        else => null,
+    } else if (containsName(&bridge_search_tools, tool)) base else null;
+    const value = resolved orelse return arguments_json;
+    try parsed.object.put(arena, "path", .{ .string = value });
+    var out: std.Io.Writer.Allocating = .init(arena);
+    text_utils.writeJsonCompact(parsed, &out.writer) catch return error.OutOfMemory;
+    return out.written();
+}
 
 fn bridgeRunsBuiltin(spec: tool_dispatch.Tool) bool {
     return spec.model_visible and containsName(&bridge_builtin_tools, spec.name);
@@ -1407,6 +1433,9 @@ fn callBridgeBuiltin(
 ) anyerror!mcp_call_capability.CallOutcome {
     var run_ctx = ctx;
     run_ctx.cancel_flag = cancel;
+    run_ctx.output_view = .data;
+    run_ctx.max_tool_result_bytes = mcp_call_capability.max_result_bytes;
+    run_ctx.max_list_entries = bridge_max_list_entries;
     const result = executeToolCall(run_ctx, arena, .{ .id = request_id, .name = tool, .arguments_json = arguments_json }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{ .status = .failed, .bytes = try arena.print("{f} failed: {s}", .{ text_utils.terminalSafe(tool), @errorName(err) }) },
@@ -1680,6 +1709,47 @@ test "a bridge call runs a built-in a command may use as the agent's own call, a
     const refused = try authorizeBridgeCall(@ptrCast(&state), arena, "call-2", "shell", "{\"action\":\"run\",\"command\":\"true\"}");
     try std.testing.expect(refused == .deny);
     try std.testing.expect(std.mem.find(u8, refused.deny, "can't run from a shell command") != null);
+}
+
+test "a bridge call's built-in reads paths from the command's folder and prints its data, not the model's view" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/sub");
+    try writeTestFile(tmp.dir, "workspace/sub/notes.txt", "alpha\nbeta\ngamma\n");
+    try writeTestFile(tmp.dir, "workspace/sub/other.md", "beta\n");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+    var runtime = TestRuntime{ .workspace_root = root };
+    defer runtime.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sub = try std.Io.Dir.path.join(arena, &.{ root, "sub" });
+    const notes = try std.Io.Dir.path.join(arena, &.{ sub, "notes.txt" });
+    var state = McpCallBridgeState{ .runtime = runtime.context(), .cwd = sub };
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    const Case = struct { tool: []const u8, args: []const u8, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .tool = "read_file", .args = "{\"path\":\"notes.txt\",\"start_line\":2,\"line_count\":1}", .expected = "beta\n" },
+        .{ .tool = "read_file", .args = "{\"path\":\"notes.txt\"}", .expected = "alpha\nbeta\ngamma\n" },
+        .{ .tool = "glob_files", .args = "{\"pattern\":\"*.txt\"}", .expected = try arena.print("{s}\n", .{notes}) },
+        .{ .tool = "grep_files", .args = "{\"pattern\":\"gam\"}", .expected = try arena.print("{s}:3:gamma\n", .{notes}) },
+        .{ .tool = "grep_files", .args = "{\"pattern\":\"beta\",\"mode\":\"count\"}", .expected = "2\n" },
+    };
+    for (cases, 0..) |case, index| {
+        const id = try arena.print("call-{d}", .{index});
+        const allowed = try authorizeBridgeCall(@ptrCast(&state), arena, id, case.tool, case.args);
+        try std.testing.expect(allowed == .allow);
+        const outcome = try runBridgeCall(@ptrCast(&state), arena, id, case.tool, case.args, allowed.allow, &cancel);
+        try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+        try std.testing.expectEqualStrings(case.expected, outcome.bytes);
+    }
+
+    try std.testing.expectEqualStrings("{\"url\":\"x\"}", try bridgeBuiltinArguments(arena, sub, "web_fetch", "{\"url\":\"x\"}"));
+    try std.testing.expectEqualStrings("{\"path\":\"/etc\"}", try bridgeBuiltinArguments(arena, sub, "read_file", "{\"path\":\"/etc\"}"));
+    try std.testing.expectEqualStrings("{\"path\":\"notes.txt\"}", try bridgeBuiltinArguments(arena, null, "read_file", "{\"path\":\"notes.txt\"}"));
 }
 
 test "a bridge call's row ends, then keeps its shell call, tool, and outcome for a resume, and never its arguments" {
@@ -2178,6 +2248,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
     capabilities.web_search_runtime_ready =
         ctx.web_search_runtime_ready and ctx.web_search_backend != null;
     return .{
+        .output_view = ctx.output_view,
         .allocator = arena,
         .observer = ctx.observer,
         .sandbox_policy = ctx.sandbox_policy,
