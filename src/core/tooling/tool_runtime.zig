@@ -1059,7 +1059,10 @@ fn authorizeBridgeCall(
         }
         const builtin_call: ToolCall = .{ .id = request_id, .name = tool, .arguments_json = try bridgeBuiltinArguments(arena, state.cwd, tool, arguments_json) };
         return switch (try checkNestedCall(ctx, arena, builtin_call, null)) {
-            .allow => .{ .allow = .{} },
+            .allow => |authority| .{ .allow = .{ .file_mutation = switch (authority) {
+                .file_mutation => |value| value,
+                else => null,
+            } } },
             .deny => |why| .{ .deny = why },
             .needs_person => |why| if (state.prompt_later) .needs_turn else .{ .deny = why },
         };
@@ -1097,7 +1100,7 @@ fn noMcpToolText(arena: Allocator, tool: []const u8) Allocator.Error![]const u8 
 }
 
 const NestedCheck = union(enum) {
-    allow: Context,
+    allow: command_admission.ToolExecutionAuthority,
     deny: []const u8,
     needs_person: []const u8,
 };
@@ -1126,7 +1129,7 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         if (outcome.decision == .always) {
             try retainNestedAlwaysGrants(check, arena, call, outcome);
         }
-        return .{ .allow = check };
+        return .{ .allow = outcome.execution_authority orelse .ordinary };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
     if (outcome.decision == .permission_required) return .{ .needs_person = try tool_result_errors.permissionDenialText(
@@ -1391,12 +1394,11 @@ fn callBridgeTool(
     allowed: @FieldType(mcp_call_capability.Authorization, "allow"),
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
-    if (ctx.tool_registry.lookup(tool) != null) return callBridgeBuiltin(ctx, arena, request_id, tool, arguments_json, cancel);
+    if (ctx.tool_registry.lookup(tool) != null) return callBridgeBuiltin(ctx, arena, request_id, tool, arguments_json, allowed, cancel);
     return callBridgeToolWithin(ctx, arena, request_id, tool, arguments_json, allowed, cancel, mcp_call_capability.roomWaitMs());
 }
 
-const bridge_builtin_tools = [_][]const u8{ "read_file", "glob_files", "grep_files", "web_fetch", "web_search" };
-const bridge_path_tools = [_][]const u8{ "read_file", "glob_files", "grep_files" };
+const bridge_path_tools = [_][]const u8{ "read_file", "glob_files", "grep_files", "edit_file", "write_file" };
 const bridge_search_tools = [_][]const u8{ "glob_files", "grep_files" };
 const bridge_max_list_entries: usize = 100_000;
 
@@ -1420,7 +1422,7 @@ fn bridgeBuiltinArguments(arena: Allocator, cwd: ?[]const u8, tool: []const u8, 
 }
 
 fn bridgeRunsBuiltin(spec: tool_dispatch.Tool) bool {
-    return spec.model_visible and containsName(&bridge_builtin_tools, spec.name);
+    return spec.model_visible and mcp_call_capability.isShellTool(spec.name);
 }
 
 fn callBridgeBuiltin(
@@ -1429,6 +1431,7 @@ fn callBridgeBuiltin(
     request_id: []const u8,
     tool: []const u8,
     arguments_json: []const u8,
+    allowed: @FieldType(mcp_call_capability.Authorization, "allow"),
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     var run_ctx = ctx;
@@ -1436,7 +1439,18 @@ fn callBridgeBuiltin(
     run_ctx.output_view = .data;
     run_ctx.max_tool_result_bytes = mcp_call_capability.max_result_bytes;
     run_ctx.max_list_entries = bridge_max_list_entries;
-    const result = executeToolCall(run_ctx, arena, .{ .id = request_id, .name = tool, .arguments_json = arguments_json }) catch |err| switch (err) {
+    var call_state = std.heap.ArenaAllocator.init(arena);
+    defer call_state.deinit();
+    const result = executeToolCallAuthorized(run_ctx, .{
+        .call_allocator = call_state.allocator(),
+        .result_allocator = arena,
+        .call = .{ .id = request_id, .name = tool, .arguments_json = arguments_json },
+        .authority = if (allowed.file_mutation) |authorization| .{ .file_mutation = authorization } else .ordinary,
+        .current_turn_messages = run_ctx.current_turn_messages,
+        .session_grants = run_ctx.session_grants,
+        .advertised_dynamic_tool_names = run_ctx.advertised_dynamic_tool_names,
+        .max_tool_result_bytes = run_ctx.max_tool_result_bytes,
+    }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{ .status = .failed, .bytes = try arena.print("{f} failed: {s}", .{ text_utils.terminalSafe(tool), @errorName(err) }) },
     };
@@ -1522,14 +1536,16 @@ fn lookupBridge(
     var out: std.Io.Writer.Allocating = .init(arena);
     switch (question) {
         .help => |tool| {
-            if (ctx.tool_registry.lookup(tool) != null) {
-                return .{ .status = .failed, .bytes = try arena.print("{f} is a built-in tool; fx mcp call runs MCP tools only.", .{text_utils.terminalSafe(tool)}) };
-            }
-            const resolved = switch (try resolveBridgeTool(ctx, arena, tool)) {
-                .found => |found| found,
+            const schema_json = if (ctx.tool_registry.lookup(tool)) |spec| builtin: {
+                if (!bridgeRunsBuiltin(spec.*)) {
+                    return .{ .status = .failed, .bytes = try arena.print("{f} can't run from a shell command; call it directly.", .{text_utils.terminalSafe(tool)}) };
+                }
+                break :builtin try model_tool_schema.builtinFunctionSchemaJsonAlloc(arena, spec.model_schema);
+            } else switch (try resolveBridgeTool(ctx, arena, tool)) {
+                .found => |found| found.schema_json,
                 .refused => |why| return .{ .status = .failed, .bytes = why },
             };
-            mcp_tool_lookup.writeHelp(arena, &out.writer, resolved.schema_json) catch |err| switch (err) {
+            mcp_tool_lookup.writeHelp(arena, &out.writer, schema_json) catch |err| switch (err) {
                 error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
                 error.InvalidToolSchema => return .{ .status = .failed, .bytes = try arena.print("The schema of {f} could not be read.", .{text_utils.terminalSafe(tool)}) },
             };
@@ -1681,6 +1697,43 @@ test "bridge messages name a requested tool as visible escapes, not raw bytes" {
     const failed = try callBridgeTool(failing.context(), arena, "call-1", name, "{}", .{}, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, failed.status);
     try expectBridgeNameQuoted(failed.bytes);
+}
+
+test "a bridge call writes and edits a file with the authority its permission check gave" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+    var runtime = TestRuntime{ .workspace_root = root, .permission_mode = .yolo };
+    defer runtime.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state = McpCallBridgeState{ .runtime = runtime.context() };
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    const calls = [_]struct { tool: []const u8, args: []const u8 }{
+        .{ .tool = "write_file", .args = "{\"path\":\"note.txt\",\"content\":\"one\\n\"}" },
+        .{ .tool = "edit_file", .args = "{\"path\":\"note.txt\",\"old_string\":\"one\",\"new_string\":\"two\"}" },
+    };
+    for (calls, 0..) |call, index| {
+        const id = try arena.print("call-{d}", .{index});
+        const allowed = try authorizeBridgeCall(@ptrCast(&state), arena, id, call.tool, call.args);
+        try std.testing.expect(allowed == .allow);
+        try std.testing.expect(allowed.allow.file_mutation != null);
+        const outcome = try runBridgeCall(@ptrCast(&state), arena, id, call.tool, call.args, allowed.allow, &cancel);
+        try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+    }
+    var note = try tmp.dir.openFile(io_mod.getIo(), "workspace/note.txt", .{});
+    defer note.close(io_mod.getIo());
+    const content = try io_mod.readFileToEnd(alloc, &note, 64);
+    defer alloc.free(content);
+    try std.testing.expectEqualStrings("two\n", content);
+
+    const refused = try authorizeBridgeCall(@ptrCast(&state), arena, "call-3", "subagent", "{}");
+    try std.testing.expect(refused == .deny);
 }
 
 test "a bridge call runs a built-in a command may use as the agent's own call, and refuses the others" {

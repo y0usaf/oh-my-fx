@@ -61,12 +61,22 @@ comptime {
 
 const shell_base_description =
     "Run a bash command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call.";
-const shell_file_tools_sentence =
+const shell_file_tools_sentence = if (mcp_call_capability.supported)
+    " To list, find, or read files, use fx tool with glob_files, grep_files, and read_file, not ls, find, grep, or cat; to change a file, use fx tool with edit_file or write_file."
+else
     " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat.";
 const shell_tool_call_sentence = if (mcp_call_capability.supported)
-    " In a command, fx tool NAME '<json>' runs read_file, glob_files, grep_files, web_fetch, or web_search as your own call and prints its result, so one command can chain tools with pipes, loops, and & with wait."
+    " In a command, fx tool NAME '<json>' runs " ++ shell_tool_list ++ " as your own call and prints its result, and fx tool help NAME shows its arguments. One command can chain tools with pipes, loops, and & with wait."
 else
     "";
+const shell_tool_list = blk: {
+    var out: []const u8 = "";
+    for (mcp_call_capability.shell_tools, 0..) |name, index| {
+        const separator = if (index == 0) "" else if (index + 1 == mcp_call_capability.shell_tools.len) ", or " else ", ";
+        out = out ++ separator ++ name;
+    }
+    break :blk out;
+};
 const shell_process_description = shell_base_description ++ shell_file_tools_sentence ++ shell_tool_call_sentence;
 const shell_description = shell_base_description ++
     " For an interactive program, run it with tty=true, then type into it with action=interact and chars." ++

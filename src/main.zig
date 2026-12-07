@@ -2230,6 +2230,7 @@ const App = struct {
             .monitor_available = self.runsMonitors(agent),
             .subagent_profiles = subagent_profiles,
             .behind_toolbox = self.toolbox_behind.slice(),
+            .behind_shell = self.toolbox_behind.shellSlice(),
         }, .{ .runner = self.sandbox_policy != null });
     }
 

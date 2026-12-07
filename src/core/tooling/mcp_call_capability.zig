@@ -3,6 +3,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const types = @import("../shared/types.zig");
 const io_mod = @import("../shared/io.zig");
+const file_mutation_contract = @import("file_mutation_contract.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -13,8 +14,19 @@ pub const supported = switch (builtin.target.os.tag) {
 
 pub const max_result_bytes: usize = 16 * 1024 * 1024;
 
+pub const shell_tools = [_][]const u8{ "read_file", "glob_files", "grep_files", "edit_file", "write_file", "read_tool_result", "web_fetch", "web_search" };
+
+pub fn isShellTool(name: []const u8) bool {
+    if (comptime !supported) return false;
+    for (shell_tools) |tool| if (std.mem.eql(u8, tool, name)) return true;
+    return false;
+}
+
 pub const Authorization = union(enum) {
-    allow: struct { binding: ?types.McpToolBinding = null },
+    allow: struct {
+        binding: ?types.McpToolBinding = null,
+        file_mutation: ?file_mutation_contract.FileExecutionAuthorization = null,
+    },
     deny: []const u8,
     needs_turn,
 };

@@ -5300,9 +5300,9 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.InvalidProviderValue => "--provider accepts " ++ provider_catalog.provider_name_list ++ ", or a configured provider name",
         error.InvalidProviderOrderValue => "--provider-order accepts comma-separated provider slugs (letters, digits, '-')",
         error.InvalidPermissionModeValue => "--permission-mode accepts ask, auto, or full-access",
-        error.InvalidToolPlacementOverride => "--tool-placement takes <tool>=toolbox or <tool>=direct",
+        error.InvalidToolPlacementOverride => "--tool-placement takes <tool>=toolbox, <tool>=direct, or <tool>=shell",
         error.UnknownToolPlacementTool => "--tool-placement names a built-in tool that can move: " ++ config_runtime.tool_placement.movable_list,
-        error.InvalidToolPlacementValue => "--tool-placement puts a tool in toolbox or direct",
+        error.InvalidToolPlacementValue => "--tool-placement puts a tool in toolbox, direct, or shell",
         else => null,
     };
 }

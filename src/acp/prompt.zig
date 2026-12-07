@@ -2240,6 +2240,7 @@ pub fn handlePromptWithInputId(
         .permission_rules = session.permission_rules,
         .subagent_available = state.subagent_host != null,
         .behind_toolbox = state.toolbox_behind.slice(),
+        .behind_shell = state.toolbox_behind.shellSlice(),
     }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
     scope.tool_projection = &tool_projection;
 
@@ -2540,6 +2541,7 @@ pub fn runSubagentChild(
             .permission_rules = admission.rules,
             .subagent_available = true,
             .behind_toolbox = state.toolbox_behind.slice(),
+            .behind_shell = state.toolbox_behind.shellSlice(),
         },
         .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null },
     ) catch return error.OutOfMemory;

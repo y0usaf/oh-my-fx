@@ -1,10 +1,12 @@
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const toolbox = @import("../tooling/toolbox.zig");
+const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
 
 pub const Placement = enum {
     toolbox,
     direct,
+    shell,
 
     pub fn parse(text: []const u8) ?Placement {
         inline for (@typeInfo(Placement).@"enum".field_names) |name| {
@@ -57,11 +59,12 @@ pub fn toolOfKey(key: []const u8) ?Tool {
 }
 
 pub fn placementOf(settings: Overrides, tool: Tool) Placement {
-    if (settings.get(tool)) |placement| return placement;
+    const runs_in_shell = mcp_call_capability.isShellTool(@tagName(tool));
+    if (settings.get(tool)) |placement| return if (placement == .shell and !runs_in_shell) .direct else placement;
     for (toolbox.default_behind) |name| {
         if (std.mem.eql(u8, name, @tagName(tool))) return .toolbox;
     }
-    return .direct;
+    return if (runs_in_shell) .shell else .direct;
 }
 
 pub const Override = struct {
@@ -120,9 +123,15 @@ pub fn parseJsonObject(value: std.json.Value) ParseError!Overrides {
 pub const Behind = struct {
     names: [tool_count][]const u8 = undefined,
     len: usize = 0,
+    shell_names: [tool_count][]const u8 = undefined,
+    shell_len: usize = 0,
 
     pub fn slice(self: *const Behind) []const []const u8 {
         return self.names[0..self.len];
+    }
+
+    pub fn shellSlice(self: *const Behind) []const []const u8 {
+        return self.shell_names[0..self.shell_len];
     }
 };
 
@@ -131,18 +140,49 @@ pub fn behindToolbox(settings: Overrides, command_line: []const Override) Behind
     for (command_line) |override| placements.set(override.tool, override.placement);
     var behind: Behind = .{};
     inline for (@typeInfo(Tool).@"enum".field_names) |name| {
-        if (placementOf(placements, @field(Tool, name)) == .toolbox) {
-            behind.names[behind.len] = name;
-            behind.len += 1;
+        switch (placementOf(placements, @field(Tool, name))) {
+            .toolbox => {
+                behind.names[behind.len] = name;
+                behind.len += 1;
+            },
+            .shell => {
+                behind.shell_names[behind.shell_len] = name;
+                behind.shell_len += 1;
+            },
+            .direct => {},
         }
     }
     return behind;
 }
 
-test "the defaults put install_skill behind toolbox and leave the rest direct" {
+test "the defaults put install_skill behind toolbox, the tools a command calls behind the shell, and leave the rest direct" {
     const behind = behindToolbox(.{}, &.{});
     try std.testing.expectEqual(@as(usize, 1), behind.len);
     try std.testing.expectEqualStrings("install_skill", behind.slice()[0]);
+    if (comptime !mcp_call_capability.supported) {
+        try std.testing.expectEqual(@as(usize, 0), behind.shell_len);
+        return;
+    }
+    try std.testing.expectEqual(mcp_call_capability.shell_tools.len, behind.shell_len);
+    for (behind.shellSlice()) |name| try std.testing.expect(mcp_call_capability.isShellTool(name));
+    for ([_]Tool{ .shell, .subagent, .ask_user_question, .monitor }) |tool| {
+        try std.testing.expectEqual(Placement.direct, placementOf(.{}, tool));
+    }
+}
+
+test "a tool a command can't call stays direct when placed behind the shell" {
+    var settings: Overrides = .{};
+    settings.set(.subagent, .shell);
+    settings.set(.read_file, .direct);
+    const behind = behindToolbox(settings, &.{.{ .tool = .shell, .placement = .shell }});
+    try std.testing.expectEqual(Placement.direct, placementOf(settings, .subagent));
+    try std.testing.expectEqual(Placement.direct, placementOf(settings, .read_file));
+    for (behind.shellSlice()) |name| {
+        try std.testing.expect(!std.mem.eql(u8, name, "subagent"));
+        try std.testing.expect(!std.mem.eql(u8, name, "shell"));
+        try std.testing.expect(!std.mem.eql(u8, name, "read_file"));
+    }
+    try std.testing.expectEqual(Override{ .tool = .edit_file, .placement = .shell }, try parseOverride("edit_file=shell"));
 }
 
 test "settings move tools either way, and the command line wins over them" {
