@@ -1732,7 +1732,7 @@ test "a bridge call writes and edits a file with the authority its permission ch
     defer alloc.free(content);
     try std.testing.expectEqualStrings("two\n", content);
 
-    const refused = try authorizeBridgeCall(@ptrCast(&state), arena, "call-3", "subagent", "{}");
+    const refused = try authorizeBridgeCall(@ptrCast(&state), arena, "call-3", "shell", "{\"action\":\"run\",\"command\":\"true\"}");
     try std.testing.expect(refused == .deny);
 }
 

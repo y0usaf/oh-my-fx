@@ -165,20 +165,20 @@ test "the defaults put install_skill behind toolbox, the tools a command calls b
     }
     try std.testing.expectEqual(mcp_call_capability.shell_tools.len, behind.shell_len);
     for (behind.shellSlice()) |name| try std.testing.expect(mcp_call_capability.isShellTool(name));
-    for ([_]Tool{ .shell, .subagent, .ask_user_question, .monitor }) |tool| {
+    for ([_]Tool{ .shell, .monitor }) |tool| {
         try std.testing.expectEqual(Placement.direct, placementOf(.{}, tool));
     }
 }
 
 test "a tool a command can't call stays direct when placed behind the shell" {
     var settings: Overrides = .{};
-    settings.set(.subagent, .shell);
+    settings.set(.monitor, .shell);
     settings.set(.read_file, .direct);
     const behind = behindToolbox(settings, &.{.{ .tool = .shell, .placement = .shell }});
-    try std.testing.expectEqual(Placement.direct, placementOf(settings, .subagent));
+    try std.testing.expectEqual(Placement.direct, placementOf(settings, .monitor));
     try std.testing.expectEqual(Placement.direct, placementOf(settings, .read_file));
     for (behind.shellSlice()) |name| {
-        try std.testing.expect(!std.mem.eql(u8, name, "subagent"));
+        try std.testing.expect(!std.mem.eql(u8, name, "monitor"));
         try std.testing.expect(!std.mem.eql(u8, name, "shell"));
         try std.testing.expect(!std.mem.eql(u8, name, "read_file"));
     }

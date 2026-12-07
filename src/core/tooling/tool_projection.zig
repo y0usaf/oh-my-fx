@@ -548,10 +548,12 @@ fn appendBuiltinTool(
 ) !void {
     if (!builtinOffered(tool, kind, tool_set, options)) return;
     if (toolNameInSet(options.behind_toolbox, tool.name)) return;
-    if (toolNameInSet(options.behind_shell, tool.name)) return;
-    try advertised_names.append(alloc, tool.name);
-    if (!tool.provider_executed and tool.write_provider_advertisement_fn == null) {
-        try advertised_functions.append(alloc, tool.model_schema);
+    const behind_shell = toolNameInSet(options.behind_shell, tool.name);
+    if (!behind_shell) {
+        try advertised_names.append(alloc, tool.name);
+        if (!tool.provider_executed and tool.write_provider_advertisement_fn == null) {
+            try advertised_functions.append(alloc, tool.model_schema);
+        }
     }
     if (std.mem.eql(u8, tool.name, "subagent") and options.subagent_profiles.len > 0) {
         if (first_custom_guidance.*) {
@@ -561,6 +563,7 @@ fn appendBuiltinTool(
         }
         try writeProfileGuidance(guidance_writer, options.subagent_profiles);
     }
+    if (behind_shell) return;
     if (tool.write_provider_advertisement_fn != null) {
         if (first_custom_guidance.*) {
             first_custom_guidance.* = false;
@@ -795,6 +798,20 @@ test "a projection leaves out the tools behind the shell and keeps the shell" {
     try expectNotContainsName(projection.advertised_names, "read_file");
     try expectNotContainsName(projection.advertised_names, "glob_files");
     try expectNotContainsName(projection.toolbox_builtins, "read_file");
+}
+
+test "subagent behind the shell keeps its profile guidance" {
+    const alloc = std.testing.allocator;
+    const entries = [_]profiles.Entry{.{ .name = "reviewer", .description = "Reviews a diff", .source = .home }};
+    const behind_shell = [_][]const u8{"subagent"};
+    var projection = try buildModelToolProjectionForSet(alloc, test_tool_set, .{
+        .subagent_available = true,
+        .subagent_profiles = &entries,
+        .behind_shell = &behind_shell,
+    });
+    defer projection.deinit(alloc);
+    try expectNotContainsName(projection.advertised_names, "subagent");
+    try std.testing.expect(std.mem.find(u8, projection.custom_guidance, "reviewer") != null);
 }
 
 test "with toolbox denied, the tools behind it stay out too" {

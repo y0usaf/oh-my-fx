@@ -14,7 +14,7 @@ pub const supported = switch (builtin.target.os.tag) {
 
 pub const max_result_bytes: usize = 16 * 1024 * 1024;
 
-pub const shell_tools = [_][]const u8{ "read_file", "glob_files", "grep_files", "edit_file", "write_file", "read_tool_result", "web_fetch", "web_search" };
+pub const shell_tools = [_][]const u8{ "read_file", "glob_files", "grep_files", "edit_file", "write_file", "read_tool_result", "web_fetch", "web_search", "subagent", "ask_user_question" };
 
 pub fn isShellTool(name: []const u8) bool {
     if (comptime !supported) return false;
