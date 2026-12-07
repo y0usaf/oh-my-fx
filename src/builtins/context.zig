@@ -2945,7 +2945,7 @@ fn writeTurnContext(
     const cwd = if (workspace_root.len > 0) workspace_root else currentWorkingDirectory(arena) catch "(unavailable)";
     const os_text = try host.operatingSystemText(arena);
     const date_text = try todayUtcText(arena);
-    const shell = shellPath(arena) orelse "(unknown)";
+    const shell = shell_resolver.model_shell_name;
     const home = homeDir() orelse "(unknown)";
     const git = collectGitInfo(arena, workspace_root) catch GitInfo{};
 
@@ -3032,18 +3032,6 @@ fn buildTurnContextFragmentForHost(
 
 fn currentWorkingDirectory(arena: Allocator) ![]const u8 {
     return std.process.currentPathAlloc(io_mod.getIo(), arena);
-}
-
-fn shellPath(arena: Allocator) ?[]const u8 {
-    var login_shell_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const login_shell = shell_resolver.configuredLoginShellInto(&login_shell_buffer);
-    if (shell_resolver.environment(arena, login_shell, .user)) |resolved| {
-        switch (resolved) {
-            .user => |path| return path,
-            else => {},
-        }
-    } else |_| {}
-    return io_mod.getenv("SHELL") orelse io_mod.getenv("COMSPEC");
 }
 
 fn homeDir() ?[]const u8 {
@@ -3683,20 +3671,11 @@ test "FXC-2591: a rules file that is itself a FIFO is omitted at once" {
     try std.testing.expectEqual(RuleLoad{ .omitted = .non_regular }, loaded);
 }
 
-test "turn context reports the shell tool's login shell" {
+test "turn context names the built-in shell as bash" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const login_shell = shell_resolver.configuredLoginShellInto(&buffer) orelse
-        return error.SkipZigTest;
-    const expected = switch (try shell_resolver.environment(arena, login_shell, .user)) {
-        .user => |path| path,
-        else => return error.TestUnexpectedResult,
-    };
-    const fragment = try buildTurnContextFragment(arena, "/tmp", "");
-    const line = try arena.print("shell_path: {s}\n", .{expected});
-    try std.testing.expect(std.mem.find(u8, fragment, line) != null);
+    const fragment = try buildTurnContextFragment(arena_state.allocator(), "/tmp", "");
+    try std.testing.expect(std.mem.find(u8, fragment, "shell_path: bash\n") != null);
 }
 
 test "turn context keeps branch metadata inside its field" {
