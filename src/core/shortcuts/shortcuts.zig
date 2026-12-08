@@ -32,9 +32,3 @@ pub const max_command_bytes = shortcut_map.max_command_bytes;
 pub const PresetRefusal = check.Refusal;
 pub const PresetFacts = check.Facts;
 pub const checkPreset = check.check;
-
-test {
-    _ = chord;
-    _ = shortcut_map;
-    _ = check;
-}

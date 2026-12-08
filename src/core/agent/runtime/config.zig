@@ -76,24 +76,3 @@ pub const Config = struct {
         return routing.apply(options, .agent);
     }
 };
-
-test "a request's provider options keep what its model takes and add the provider's caching and the turn's routing" {
-    var cancel = std.atomic.Value(bool).init(false);
-    const order = [_][]const u8{ "azure", "anthropic" };
-    const config: Config = .{
-        .system_prompt = "",
-        .gateway_retry_count = 0,
-        .gateway_chat_url = "",
-        .agent_step_limit = 1,
-        .cancel_flag = &cancel,
-        .provider_capabilities = .{ .gateway_prompt_caching = false },
-        .provider_order = &order,
-        .provider_strict = true,
-    };
-    const options = config.requestProviderOptions(.{ .fast = true, .parallel_tool_calls = false, .prompt_caching = true });
-    try std.testing.expect(options.fast);
-    try std.testing.expectEqual(@as(?bool, false), options.parallel_tool_calls);
-    try std.testing.expect(!options.prompt_caching);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &order), options.provider_order);
-    try std.testing.expect(options.provider_strict);
-}

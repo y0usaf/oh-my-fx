@@ -129,21 +129,6 @@ fn readDisk(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8) !Disk
     };
 }
 
-test "the disk abstraction counts a torn tail and parses seqs" {
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    const io = std.testing.io;
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "log",
-        .data = "{\"v\":1,\"seq\":1,\"ts\":0,\"kind\":\"item\"}\ngarbage\n{\"v\":1,\"se",
-    });
-    const disk = try readDisk(std.testing.allocator, io, tmp.dir, "log");
-    defer std.testing.allocator.free(disk.seqs);
-    try std.testing.expectEqual(@as(u64, 3), disk.log_len);
-    try std.testing.expect(!disk.tail_done);
-    try std.testing.expectEqualSlices(i64, &.{ 1, -1 }, disk.seqs);
-}
-
 const session_mod = @import("session.zig");
 const log_mod = @import("log.zig");
 
@@ -347,41 +332,4 @@ fn readSessionLog(gpa: std.mem.Allocator, io: Io, root: Io.Dir, id: []const u8) 
     if (root.readFileAlloc(io, direct, gpa, .limited(64 << 20))) |bytes| return bytes else |_| {}
     const staged = std.mem.print(&buf, ".tmp/{s}/log.jsonl", .{id}) catch return null;
     return root.readFileAlloc(io, staged, gpa, .limited(64 << 20)) catch null;
-}
-
-test "specKind leaves input records out of TurnLifecycle trace kinds" {
-    try std.testing.expectEqual(@as(?[]const u8, null), TurnTraces.specKind(.input_accepted));
-    try std.testing.expectEqual(@as(?[]const u8, null), TurnTraces.specKind(.input_delivered));
-    try std.testing.expectEqual(@as(?[]const u8, null), TurnTraces.specKind(.input_withdrawn));
-    try std.testing.expectEqualStrings("item", TurnTraces.specKind(.item).?);
-}
-
-test "TurnTraces.adoptAfterKill frees owned memory and closes its trace on allocation failure" {
-    const testing_allocator = @import("testing_allocator.zig");
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    const Case = struct {
-        fn run(alloc: std.mem.Allocator, run_io: Io, root: Io.Dir, dir: []const u8) !void {
-            try root.writeFile(run_io, .{
-                .sub_path = "TurnLifecycle--adopt-s1.ndjson",
-                .data = "{\"event\":\"Create\",\"log\":[\"created\"],\"status\":\"open\",\"fresh\":false}\n",
-            });
-            var tracer: TurnTraces = .{
-                .gpa = alloc,
-                .io = run_io,
-                .root = root,
-                .dir = dir,
-                .case = "adopt",
-            };
-            defer tracer.deinit();
-            try tracer.adoptAfterKill("s1");
-            try tracer.finish();
-        }
-    };
-    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{ io, tmp.dir, dir_path });
 }

@@ -26,15 +26,3 @@ pub var on_connections_reaped: if (builtin.is_test) ?*const fn (io: std.Io, reap
 pub var poll_ms_override: if (builtin.is_test) ?u32 else void = if (builtin.is_test) null else {};
 
 pub var held_configs: if (builtin.is_test) ?*std.atomic.Value(usize) else void = if (builtin.is_test) null else {};
-
-test "a test build starts with empty owner test hooks" {
-    try std.testing.expect(spawn_hook == null);
-    try std.testing.expect(on_listening_hook == null);
-    try std.testing.expect(on_connect_attempt == null);
-    try std.testing.expect(on_ready_outcome == null);
-    try std.testing.expect(now_ms_hook == null);
-    try std.testing.expect(sleep_ms_hook == null);
-    try std.testing.expect(on_connections_reaped == null);
-    try std.testing.expect(poll_ms_override == null);
-    try std.testing.expect(held_configs == null);
-}

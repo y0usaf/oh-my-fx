@@ -127,38 +127,3 @@ fn unexpectedCall(result: std.Io.Operation.Result) ?Call {
         else => null,
     };
 }
-
-test "notes keep the call and errno and drop the oldest past capacity" {
-    if (comptime !supported) return error.SkipZigTest;
-    const io = std.testing.io;
-    reset(io);
-    defer reset(io);
-    note(io, .connect, @backingInt(std.posix.E.HOSTDOWN));
-    for (0..capacity) |_| note(io, .read, @backingInt(std.posix.E.INVAL));
-
-    var out: [capacity]Note = undefined;
-    try std.testing.expectEqual(@as(usize, capacity), snapshot(io, &out));
-    try std.testing.expectEqual(@as(u64, capacity + 1), count(io));
-    for (out) |kept| {
-        try std.testing.expectEqual(Call.read, kept.call);
-        try std.testing.expectEqualStrings("INVAL", kept.errnoName().?);
-        try std.testing.expect(kept.at_ms > 0);
-    }
-}
-
-test "an errno without a name has no name" {
-    try std.testing.expectEqual(@as(?[]const u8, null), (Note{ .errno = 0 }).errnoName());
-    try std.testing.expectEqual(@as(?[]const u8, null), (Note{ .errno = std.math.maxInt(u16) }).errnoName());
-}
-
-test "only network results that are error.Unexpected are noted" {
-    try std.testing.expectEqual(@as(?Call, .read), unexpectedCall(.{ .net_read = error.Unexpected }));
-    try std.testing.expectEqual(@as(?Call, null), unexpectedCall(.{ .net_read = error.ConnectionResetByPeer }));
-    try std.testing.expectEqual(@as(?Call, null), unexpectedCall(.{ .net_read = .{ .data_len = 1 } }));
-    try std.testing.expectEqual(@as(?Call, .write), unexpectedCall(.{ .net_write = error.Unexpected }));
-    try std.testing.expectEqual(@as(?Call, null), unexpectedCall(.{ .net_write = 3 }));
-    try std.testing.expectEqual(@as(?Call, .receive), unexpectedCall(.{ .net_receive = .{ error.Unexpected, 0 } }));
-    try std.testing.expectEqual(@as(?Call, null), unexpectedCall(.{ .net_receive = .{ null, 1 } }));
-    try std.testing.expectEqual(@as(?Call, .send), unexpectedCall(.{ .net_send = .{ error.Unexpected, 0 } }));
-    try std.testing.expectEqual(@as(?Call, null), unexpectedCall(.{ .file_read_streaming = error.Unexpected }));
-}

@@ -115,14 +115,3 @@ pub const Capability = struct {
         return self.lookup_fn(self.context, arena, question, cancel);
     }
 };
-
-test "the room wait is 2 minutes unless a test names a positive one" {
-    try std.testing.expectEqual(room_wait_ms, parseRoomWaitMs(null));
-    try std.testing.expectEqual(@as(u32, 250), parseRoomWaitMs("250"));
-    try std.testing.expectEqual(room_wait_ms, parseRoomWaitMs("0"));
-    try std.testing.expectEqual(room_wait_ms, parseRoomWaitMs("soon"));
-    var buffer: [32]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    try formatWait(room_wait_ms, &writer);
-    try std.testing.expectEqualStrings("2 minutes", writer.buffered());
-}

@@ -1,5 +1,4 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -103,31 +102,3 @@ pub const View = struct {
         return null;
     }
 };
-
-test "MCP view clone cleans up every partial allocation" {
-    try std.testing.checkAllAllocationFailures(
-        testing_allocator.no_resize,
-        checkViewCloneAllocationFailures,
-        .{},
-    );
-}
-
-fn checkViewCloneAllocationFailures(alloc: Allocator) !void {
-    var source = View{
-        .runtime_generation = 7,
-        .owner_id = try std.testing.allocator.dupe(u8, "child"),
-        .parent_id = try std.testing.allocator.dupe(u8, "parent"),
-        .servers = try std.testing.allocator.alloc(ServerIdentity, 1),
-        .tools = try std.testing.allocator.alloc(ToolIdentity, 1),
-    };
-    source.servers[0] = .{
-        .name = try std.testing.allocator.dupe(u8, "server"),
-    };
-    source.tools[0] = .{
-        .name = try std.testing.allocator.dupe(u8, "mcp_server_tool"),
-        .server_name = try std.testing.allocator.dupe(u8, "server"),
-    };
-    defer source.deinit(std.testing.allocator);
-    var cloned = try source.clone(alloc);
-    defer cloned.deinit(alloc);
-}

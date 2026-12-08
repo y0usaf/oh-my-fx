@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const cold_blobs = @import("cold_blobs");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
@@ -128,83 +127,4 @@ pub const browser_callback_logo_len: usize = cold_blobs.browser_callback_spans[0
 
 pub fn themeIndex(comptime name: []const u8) u8 {
     return cold_blobs.themeIndex(name);
-}
-
-test "cold_blob inflates each blob once and stays idempotent" {
-    const before_all = inflationCount();
-    const policy_a = review_policy.get();
-    const policy_b = review_policy.get();
-    try std.testing.expectEqual(policy_a.ptr, policy_b.ptr);
-    try std.testing.expectEqual(cold_blobs.review_policy_raw_len, policy_a.len);
-    const after_policy = inflationCount();
-    try std.testing.expect(after_policy >= before_all);
-
-    const bb_a = bring_back.get();
-    const bb_b = bring_back.get();
-    try std.testing.expectEqual(bb_a.ptr, bb_b.ptr);
-    try std.testing.expectEqual(cold_blobs.bring_back_raw_len, bb_a.len);
-
-    const zsh_a = shell_capture.slice(0);
-    const bash_a = shell_capture.slice(1);
-    try std.testing.expectEqual(shell_capture.slice(0).ptr, zsh_a.ptr);
-    try std.testing.expectEqual(shell_capture.slice(1).ptr, bash_a.ptr);
-
-    for (0..cold_blobs.themes_spans.len) |i| {
-        const t = themes.slice(i);
-        try std.testing.expect(t.len > 0);
-        try std.testing.expectEqual(themes.slice(i).ptr, t.ptr);
-    }
-
-    for (0..cold_blobs.completion_scripts_spans.len) |i| {
-        const s = completion_scripts.slice(i);
-        try std.testing.expect(s.len > 0);
-        try std.testing.expectEqual(completion_scripts.slice(i).ptr, s.ptr);
-    }
-
-    for (0..cold_blobs.browser_callback_spans.len) |i| {
-        const c = browser_callback.slice(i);
-        try std.testing.expect(c.len > 0);
-        try std.testing.expectEqual(browser_callback.slice(i).ptr, c.ptr);
-    }
-
-    const after_first_pass = inflationCount();
-    _ = review_policy.get();
-    _ = bring_back.get();
-    _ = shell_capture.slice(0);
-    _ = themes.slice(0);
-    _ = completion_scripts.slice(0);
-    _ = browser_callback.slice(0);
-    try std.testing.expectEqual(after_first_pass, inflationCount());
-}
-
-test "cold_blob LazyBlob is thread-safe on concurrent first access" {
-    if (comptime builtin.single_threaded) return error.SkipZigTest;
-
-    const ProbeBlob = LazyBlob(
-        "thread_probe",
-        cold_blobs.review_policy_compressed,
-        cold_blobs.review_policy_raw_len,
-    );
-
-    const Worker = struct {
-        fn run(expected: []const u8, start: *std.atomic.Value(bool), ok: *std.atomic.Value(bool)) void {
-            while (!start.load(.acquire)) std.atomic.spinLoopHint();
-            const got = ProbeBlob.get();
-            if (!std.mem.eql(u8, got, expected)) ok.store(false, .release);
-        }
-    };
-
-    const expected = review_policy.get();
-    const before = inflationCount();
-    var start = std.atomic.Value(bool).init(false);
-    var ok = std.atomic.Value(bool).init(true);
-    var threads: [4]std.Thread = undefined;
-    for (&threads) |*t| {
-        t.* = try std.Thread.spawn(.{}, Worker.run, .{ expected, &start, &ok });
-    }
-    start.store(true, .release);
-    for (threads) |t| t.join();
-
-    try std.testing.expect(ok.load(.acquire));
-    try std.testing.expectEqual(before + 1, inflationCount());
 }

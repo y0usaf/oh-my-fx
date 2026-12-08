@@ -1,7 +1,6 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
-const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const apply = @import("apply.zig");
@@ -178,8 +177,6 @@ fn traceFailure(step: []const u8, err: anyerror) void {
 }
 
 const testing = std.testing;
-const block_answer = "{\"records\":[{\"owner\":{\"pid\":7}}]}";
-const gone_deadline_ms: i64 = 1000;
 
 const Fake = struct {
     tmp: testing.TmpDir,
@@ -222,118 +219,6 @@ const Fake = struct {
     }
 };
 
-fn expectGone(pid: std.posix.pid_t) !void {
-    const started = io_mod.awakeMilliTimestamp();
-    while (true) {
-        if (std.c.errno(std.c.kill(pid, @fromBackingInt(@intCast(0)))) == .SRCH) return;
-        if (io_mod.awakeMilliTimestamp() - started > gone_deadline_ms) return error.ProcessStillRunning;
-        io_mod.sleep(poll_step_ms * std.time.ns_per_ms);
-    }
-}
-
-const answer_script =
-    \\#!/bin/sh
-    \\if [ "$1" = block ]; then printf '%s' '{"records":[{"owner":{"pid":7}}]}'; fi
-    \\exit 0
-    \\
-;
-
-const check_script =
-    \\#!/bin/sh
-    \\if [ "$1" = config ] && [ "$2" = check ] && grep -q BROKEN "$3"; then exit 1; fi
-    \\exit 0
-    \\
-;
-
-test "rex resume cli records returns the block answer" {
-    var fake = try Fake.create(answer_script);
-    defer fake.deinit();
-    var cancel = std.atomic.Value(bool).init(false);
-    var cli = try fake.cli(&cancel);
-    var r = cli.rex();
-    var buf: [records.max_answer_bytes]u8 = undefined;
-    const got = r.records(r.ctx, &buf) orelse return error.TestUnexpectedNull;
-    try testing.expectEqualStrings(block_answer, got);
-}
-
-test "rex resume cli check is true for a good file and false for a broken one" {
-    var fake = try Fake.create(check_script);
-    defer fake.deinit();
-    const io = io_mod.getIo();
-    try fake.tmp.dir.writeFile(io, .{ .sub_path = "good.lua", .data = "return {}\n" });
-    try fake.tmp.dir.writeFile(io, .{ .sub_path = "broken.lua", .data = "BROKEN\n" });
-    var cancel = std.atomic.Value(bool).init(false);
-    var cli = try fake.cli(&cancel);
-    var r = cli.rex();
-    try testing.expect(r.check(r.ctx, try fake.join("good.lua")));
-    try testing.expect(!r.check(r.ctx, try fake.join("broken.lua")));
-}
-
-test "rex resume cli reload is true when rex exits 0" {
-    var fake = try Fake.create(check_script);
-    defer fake.deinit();
-    var cancel = std.atomic.Value(bool).init(false);
-    var cli = try fake.cli(&cancel);
-    var r = cli.rex();
-    try testing.expect(r.reload(r.ctx));
-}
-
-test "rex resume cli refuses an answer over the 64 KiB cap" {
-    var fake = try Fake.create(
-        \\#!/bin/sh
-        \\head -c 70000 /dev/zero
-        \\exit 0
-        \\
-    );
-    defer fake.deinit();
-    var cancel = std.atomic.Value(bool).init(false);
-    var cli = try fake.cli(&cancel);
-    var r = cli.rex();
-    var buf: [records.max_answer_bytes]u8 = undefined;
-    try testing.expect(r.records(r.ctx, &buf) == null);
-}
-
-test "rex resume cli gives up at its deadline and leaves no child behind" {
-    var fake = try Fake.create("");
-    defer fake.deinit();
-    const pid_path = try fake.join("pid");
-    const script = try fake.arena.allocator().print("#!/bin/sh\necho $$ > \"{s}\"\nexec sleep 10\n", .{pid_path});
-    try fake.writeRex(script);
-
-    var cancel = std.atomic.Value(bool).init(false);
-    var cli = try fake.cli(&cancel);
-    cli.deadline_ms = 300;
-    var r = cli.rex();
-    var buf: [records.max_answer_bytes]u8 = undefined;
-    const started = io_mod.awakeMilliTimestamp();
-    try testing.expect(r.records(r.ctx, &buf) == null);
-    try testing.expect(io_mod.awakeMilliTimestamp() - started < 2000);
-
-    try expectGone(try fake.readPid("pid"));
-}
-
-test "rex resume cli kills background children of the call at its deadline" {
-    var fake = try Fake.create("");
-    defer fake.deinit();
-    const script = try fake.arena.allocator().print(
-        "#!/bin/sh\necho $$ > \"{s}\"\nsleep 10 & echo $! > \"{s}\"\nexec sleep 10\n",
-        .{ try fake.join("child.pid"), try fake.join("bg.pid") },
-    );
-    try fake.writeRex(script);
-
-    var cancel = std.atomic.Value(bool).init(false);
-    var cli = try fake.cli(&cancel);
-    cli.deadline_ms = 300;
-    var r = cli.rex();
-    var buf: [records.max_answer_bytes]u8 = undefined;
-    const started = io_mod.awakeMilliTimestamp();
-    try testing.expect(r.records(r.ctx, &buf) == null);
-    try testing.expect(io_mod.awakeMilliTimestamp() - started < 2000);
-
-    try expectGone(try fake.readPid("child.pid"));
-    try expectGone(try fake.readPid("bg.pid"));
-}
-
 const CancelLater = struct {
     cancel: *std.atomic.Value(bool),
 
@@ -342,85 +227,3 @@ const CancelLater = struct {
         self.cancel.store(true, .release);
     }
 };
-
-test "rex resume cli returns quickly when cancel is set during a call" {
-    var fake = try Fake.create(
-        \\#!/bin/sh
-        \\exec sleep 10
-        \\
-    );
-    defer fake.deinit();
-    var cancel = std.atomic.Value(bool).init(false);
-    var cli = try fake.cli(&cancel);
-    var r = cli.rex();
-    var canceller: CancelLater = .{ .cancel = &cancel };
-    const canceller_thread = try std.Thread.spawn(.{}, CancelLater.run, .{&canceller});
-    var buf: [records.max_answer_bytes]u8 = undefined;
-    const started = io_mod.awakeMilliTimestamp();
-    const got = r.records(r.ctx, &buf);
-    canceller_thread.join();
-    try testing.expect(got == null);
-    try testing.expect(io_mod.awakeMilliTimestamp() - started < 2000);
-}
-
-test "rex resume cli pause returns false at once when cancel is already set" {
-    var fake = try Fake.create(answer_script);
-    defer fake.deinit();
-    var cancel = std.atomic.Value(bool).init(true);
-    var cli = try fake.cli(&cancel);
-    var r = cli.rex();
-    try testing.expect(!r.pause(r.ctx, 60_000));
-}
-
-test "rex resume cli records keeps the answer when rex closes stdout and exits 0 later" {
-    var fake = try Fake.create(
-        \\#!/bin/sh
-        \\if [ "$1" = block ]; then printf '%s' '{"records":[{"owner":{"pid":7}}]}'; fi
-        \\exec 1>&-
-        \\sleep 0.05
-        \\exit 0
-        \\
-    );
-    defer fake.deinit();
-    var cancel = std.atomic.Value(bool).init(false);
-    var cli = try fake.cli(&cancel);
-    var r = cli.rex();
-    var buf: [records.max_answer_bytes]u8 = undefined;
-    const got = r.records(r.ctx, &buf) orelse return error.TestUnexpectedNull;
-    try testing.expectEqualStrings(block_answer, got);
-}
-
-test "rex resume cli stops a rex that closed stdout and then hangs, at its deadline" {
-    var fake = try Fake.create("");
-    defer fake.deinit();
-    const script = try fake.arena.allocator().print(
-        "#!/bin/sh\necho $$ > \"{s}\"\nprintf '%s' '{{\"records\":[{{\"owner\":{{\"pid\":7}}}}]}}'\nexec 1>&-\nexec sleep 60\n",
-        .{try fake.join("pid")},
-    );
-    try fake.writeRex(script);
-
-    var cancel = std.atomic.Value(bool).init(false);
-    var cli = try fake.cli(&cancel);
-    cli.deadline_ms = 300;
-    var r = cli.rex();
-    var buf: [records.max_answer_bytes]u8 = undefined;
-    const started = io_mod.awakeMilliTimestamp();
-    try testing.expect(r.records(r.ctx, &buf) == null);
-    try testing.expect(io_mod.awakeMilliTimestamp() - started < 2000);
-
-    try expectGone(try fake.readPid("pid"));
-}
-
-test "rex resume cli holds at the process door once a close saved" {
-    var fake = try Fake.create(answer_script);
-    defer fake.deinit();
-    var cancel = std.atomic.Value(bool).init(false);
-    var cli = try fake.cli(&cancel);
-    const Call = struct {
-        fn run(rex_cli: *Cli) void {
-            var r = rex_cli.rex();
-            _ = r.reload(r.ctx);
-        }
-    };
-    try testing.expect(try testing_close_hold.heldAfterSave(Call.run, .{&cli}));
-}

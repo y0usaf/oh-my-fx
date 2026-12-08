@@ -224,12 +224,6 @@ pub const CallStatus = enum {
     }
 };
 
-test "MCP hook statuses normalize tool and protocol failures" {
-    try std.testing.expectEqual(observation.McpStatus.success, CallStatus.success.observed());
-    try std.testing.expectEqual(observation.McpStatus.failure, CallStatus.tool_failure.observed());
-    try std.testing.expectEqual(observation.McpStatus.failure, CallStatus.protocol_failure.observed());
-}
-
 pub const CallResult = struct {
     model_output: []const u8,
     images: []types.ToolImage = &.{},
@@ -362,12 +356,4 @@ pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8) !model_context
         "{f} is not one of the tools in this request. Open it with toolbox to see its arguments, then call toolbox with run: \"{f}\" and those arguments.",
         .{ shown, shown },
     );
-}
-
-test "a direct call of a tool the request didn't send names it as visible text" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const text = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y")).model;
-    try std.testing.expect(std.mem.find(u8, text, "mcp_x&#x00;y is not one of the tools") != null);
-    for (text) |byte| try std.testing.expect(byte >= 0x20);
 }

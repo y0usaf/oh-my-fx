@@ -165,31 +165,3 @@ pub fn hasPairIgnoreCase(packed_pairs: []const u8, first: []const u8, second: []
     }
     return false;
 }
-
-test "pack and packPairs round-trip every entry without pointers" {
-    const words_src = [_][]const u8{ "alpha", "", "beta-2" };
-    const words = pack(words_src);
-    try std.testing.expectEqual(u8, @typeInfo(@TypeOf(words)).array.child);
-
-    var iter: Iter = .{ .bytes = &words };
-    for (words_src, 0..) |expected, i| {
-        try std.testing.expectEqualStrings(expected, iter.next().?);
-        try std.testing.expectEqualStrings(expected, (Iter{ .bytes = &words }).at(i).?);
-    }
-    try std.testing.expect(iter.next() == null);
-    try std.testing.expectEqual(@as(usize, 3), (Iter{ .bytes = &words }).count());
-    try std.testing.expect(contains(&words, "beta-2"));
-    try std.testing.expect(!contains(&words, "BETA-2"));
-    try std.testing.expect(containsIgnoreCase(&words, "BETA-2"));
-    try std.testing.expect(startsWithAny(&words, "alpha-extra"));
-    try std.testing.expect(startsWithAnyIgnoreCase(&words, "ALPHA-extra"));
-    try std.testing.expect(endsWithAnyIgnoreCase(&words, "file-BETA-2"));
-
-    const pairs_src = [_][2][]const u8{ .{ "amp", "&" }, .{ "api", "key" } };
-    const pairs = packPairs(pairs_src);
-    try std.testing.expectEqual(u8, @typeInfo(@TypeOf(pairs)).array.child);
-    try std.testing.expectEqualStrings("&", lookup(&pairs, "amp").?);
-    try std.testing.expect(lookup(&pairs, "missing") == null);
-    try std.testing.expect(hasPairIgnoreCase(&pairs, "API", "Key"));
-    try std.testing.expect(!hasPairIgnoreCase(&pairs, "api", "token"));
-}

@@ -38,11 +38,3 @@ pub const Storm = struct {
 };
 
 fn ignoreSignal(_: std.posix.SIG) callconv(.c) void {}
-
-test "the wait between signals is worked out in u64, so a long interval does not overflow" {
-    const narrow = @mulWithOverflow(@as(u32, 5_000), std.time.ns_per_ms);
-    try std.testing.expect(narrow[1] != 0);
-    try std.testing.expectEqual(@as(u64, 5_000_000_000), @as(u64, 5_000) * std.time.ns_per_ms);
-    const widest = @as(u64, std.math.maxInt(u32)) * std.time.ns_per_ms;
-    try std.testing.expect(widest > std.math.maxInt(u32));
-}

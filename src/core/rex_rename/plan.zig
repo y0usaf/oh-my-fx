@@ -1,6 +1,5 @@
 const std = @import("std");
 const display_width = @import("../shared/display_width.zig");
-const text_utils = @import("../shared/text_utils.zig");
 
 pub const max_label_chars = 128;
 pub const max_label_bytes = max_label_chars * 4;
@@ -71,60 +70,4 @@ pub fn decide(current: []const u8, wanted: []const u8, last_applied: ?[]const u8
         if (std.mem.eql(u8, current, label)) return .rename;
     }
     return .named_by_someone_else;
-}
-
-test "Rex's made-up labels are two lowercase words joined by one hyphen" {
-    for ([_][]const u8{ "morning-atoll", "quiet-meadow", "a-b" }) |label| {
-        try std.testing.expect(isRexMadeUpLabel(label));
-    }
-    for ([_][]const u8{
-        "",
-        "-",
-        "morning",
-        "morning-",
-        "-atoll",
-        "morning--atoll",
-        "morning-atoll-sea",
-        "Morning-atoll",
-        "morning-at0ll",
-        "morning atoll",
-        "Fix login redirect",
-        "caf\u{e9}-bar",
-    }) |label| {
-        try std.testing.expect(!isRexMadeUpLabel(label));
-    }
-}
-
-test "a title becomes a label without control characters or outer spaces" {
-    var out: [max_label_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("Fix login redirect", labelFromTitle("  Fix login redirect \t", &out).?);
-    try std.testing.expectEqualStrings("ab]2;xc", labelFromTitle("a\x07b\x1b]2;x\x7fc", &out).?);
-    try std.testing.expectEqualStrings("ab", labelFromTitle("a\u{9b}b", &out).?);
-    try std.testing.expectEqualStrings("caf\u{e9} ok", labelFromTitle("caf\u{e9}\xff ok", &out).?);
-    try std.testing.expectEqualStrings("one two", labelFromTitle("one\ntwo", &out).?);
-    try std.testing.expect(labelFromTitle("", &out) == null);
-    try std.testing.expect(labelFromTitle(" \x1b\x07 ", &out) == null);
-}
-
-test "a long title is cut at a whole character after the label limit" {
-    var out: [max_label_bytes]u8 = undefined;
-    const ascii = labelFromTitle(text_utils.repeat("x", max_label_chars + 12), &out).?;
-    try std.testing.expectEqual(@as(usize, max_label_chars), ascii.len);
-
-    const wide = labelFromTitle(text_utils.repeat("\u{1f600}", max_label_chars + 1), &out).?;
-    try std.testing.expectEqual(@as(usize, max_label_chars * 4), wide.len);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(wide));
-
-    const spaced = labelFromTitle(text_utils.repeat("y", max_label_chars - 1) ++ " tail", &out).?;
-    try std.testing.expectEqualStrings(text_utils.repeat("y", max_label_chars - 1), spaced);
-}
-
-test "fx renames only Rex's own label or the label it last applied" {
-    try std.testing.expectEqual(Decision.rename, decide("morning-atoll", "Fix login", null));
-    try std.testing.expectEqual(Decision.rename, decide("Fix login", "Fix logout", "Fix login"));
-    try std.testing.expectEqual(Decision.already_named, decide("Fix login", "Fix login", null));
-    try std.testing.expectEqual(Decision.already_named, decide("Fix login", "Fix login", "Old"));
-    try std.testing.expectEqual(Decision.named_by_someone_else, decide("my project", "Fix login", null));
-    try std.testing.expectEqual(Decision.named_by_someone_else, decide("my project", "Fix login", "Old title"));
-    try std.testing.expectEqual(Decision.named_by_someone_else, decide("Other chat", "Fix login", null));
 }

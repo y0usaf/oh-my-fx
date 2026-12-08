@@ -1,6 +1,5 @@
 const std = @import("std");
 const acp_types = @import("types.zig");
-const io_mod = @import("../core/shared/io.zig");
 const session_child_store = @import("../core/session/session_child_store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -123,81 +122,4 @@ pub fn compose(alloc: Allocator, host_instructions: []const u8, client_prompt: [
         client_prompt,
         "\n</client_instructions>",
     });
-}
-
-test "client system prompt parses RFD text blocks in append mode" {
-    const alloc = std.testing.allocator;
-    const text = (try parse(alloc,
-        \\{"cwd":"/tmp","systemPrompt":[{"type":"text","text":"You run inside Mini."},{"type":"text","text":"Use browser tools."}],"systemPromptMode":"append"}
-    )).?;
-    defer alloc.free(text);
-    try std.testing.expectEqualStrings("You run inside Mini.\n\nUse browser tools.", text);
-
-    const meta = (try parse(alloc,
-        \\{"_meta":{"fx":{"systemPrompt":[{"type":"text","text":"From meta."}]}}}
-    )).?;
-    defer alloc.free(meta);
-    try std.testing.expectEqualStrings("From meta.", meta);
-
-    try std.testing.expect((try parse(alloc, "{\"cwd\":\"/tmp\"}")) == null);
-}
-
-test "client system prompt rejects invalid combinations before a session exists" {
-    const alloc = std.testing.allocator;
-    const cases = [_]struct { json: []const u8, expected: ParseError }{
-        .{ .json = "{\"systemPrompt\":[]}", .expected = error.EmptySystemPrompt },
-        .{ .json = "{\"systemPrompt\":[{\"type\":\"text\",\"text\":\" \"}]}", .expected = error.BlankSystemPrompt },
-        .{ .json = "{\"systemPrompt\":\"text\"}", .expected = error.InvalidSystemPrompt },
-        .{ .json = "{\"systemPrompt\":[{\"type\":\"image\",\"data\":\"x\"}]}", .expected = error.UnsupportedSystemPromptBlock },
-        .{ .json = "{\"systemPromptMode\":\"append\"}", .expected = error.SystemPromptModeWithoutPrompt },
-        .{ .json = "{\"systemPrompt\":[{\"type\":\"text\",\"text\":\"x\"}],\"systemPromptMode\":\"override\"}", .expected = error.UnsupportedSystemPromptMode },
-        .{ .json = "{\"systemPrompt\":[{\"type\":\"text\",\"text\":\"a\"}],\"_meta\":{\"fx\":{\"systemPrompt\":[{\"type\":\"text\",\"text\":\"b\"}]}}}", .expected = error.DuplicateSystemPrompt },
-        .{ .json = "{\"systemPrompt\":[{\"type\":\"text\",\"text\":\"a\\u0000b\"}]}", .expected = error.InvalidSystemPromptText },
-    };
-    for (cases) |case| {
-        try std.testing.expectError(case.expected, parse(alloc, case.json));
-    }
-
-    const oversized = try alloc.alloc(u8, max_bytes + 1);
-    defer alloc.free(oversized);
-    @memset(oversized, 'x');
-    const json = try alloc.print("{{\"systemPrompt\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}", .{oversized});
-    defer alloc.free(json);
-    try std.testing.expectError(error.SystemPromptTooLarge, parse(alloc, json));
-}
-
-test "client system prompt composes after host instructions" {
-    const alloc = std.testing.allocator;
-    const only_host = try compose(alloc, "host", "");
-    defer alloc.free(only_host);
-    try std.testing.expectEqualStrings("host", only_host);
-
-    const both = try compose(alloc, "host", "client");
-    defer alloc.free(both);
-    try std.testing.expectEqualStrings("host\n\n<client_instructions>\nclient\n</client_instructions>", both);
-
-    const only_client = try compose(alloc, "", "client");
-    defer alloc.free(only_client);
-    try std.testing.expectEqualStrings("<client_instructions>\nclient\n</client_instructions>", only_client);
-}
-
-test "client system prompt of exactly the size limit survives a restore" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
-    var session_dir = try tmp.dir.openDir(std.testing.io, "session", .{ .iterate = true, .follow_symlinks = false });
-    defer session_dir.close(std.testing.io);
-    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
-    defer alloc.free(session_path);
-    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir, session_path, .writable, .{});
-    defer capability.deinit();
-
-    const text = try alloc.alloc(u8, max_bytes);
-    defer alloc.free(text);
-    @memset(text, 'a');
-    try persist(alloc, &capability, text);
-    const restored = (try load(alloc, &capability)).?;
-    defer alloc.free(restored);
-    try std.testing.expectEqual(max_bytes, restored.len);
 }

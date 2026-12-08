@@ -1,7 +1,6 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const poll_once = @import("../shared/poll_once.zig");
-const signal_storm = @import("../shared/testing_signal_storm.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
@@ -38,67 +37,6 @@ fn groupGoneWith(comptime Killer: type, group: std.posix.pid_t) bool {
     }
     return false;
 }
-
-test "FXC-2431: a group that answers EPERM and then ProcessNotFound counts as gone" {
-    ScriptedKill.reset(&.{
-        .{ .failed = error.PermissionDenied },
-        .{ .failed = error.PermissionDenied },
-        .{ .failed = error.ProcessNotFound },
-    });
-    try std.testing.expect(groupGoneWith(ScriptedKill, 7));
-    try std.testing.expectEqual(@as(usize, 3), ScriptedKill.calls);
-}
-
-test "FXC-2431: a group that still accepts signal 0 is not gone and is asked once" {
-    ScriptedKill.reset(&.{.alive});
-    try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
-    try std.testing.expectEqual(@as(usize, 1), ScriptedKill.calls);
-}
-
-test "FXC-2431: a group that keeps answering EPERM is not gone after the settle bound" {
-    ScriptedKill.reset(&.{.{ .failed = error.PermissionDenied }});
-    try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
-    try std.testing.expectEqual(@as(usize, settle_max_polls), ScriptedKill.calls);
-}
-
-test "a group that names no one group is not gone and is never asked" {
-    for ([_]std.posix.pid_t{ 1, 0, -1, std.math.minInt(std.posix.pid_t) }) |group| {
-        ScriptedKill.reset(&.{.alive});
-        try std.testing.expect(!groupGoneWith(ScriptedKill, group));
-        try std.testing.expectEqual(@as(usize, 0), ScriptedKill.calls);
-    }
-}
-
-test "FXC-2431: an unexpected kill error is not gone and is not polled again" {
-    ScriptedKill.reset(&.{.{ .failed = error.Unexpected }});
-    try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
-    try std.testing.expectEqual(@as(usize, 1), ScriptedKill.calls);
-}
-
-const ScriptedKill = struct {
-    const Step = union(enum) {
-        alive,
-        failed: std.posix.KillError,
-    };
-    var steps: []const Step = &.{};
-    var calls: usize = 0;
-
-    fn reset(script: []const Step) void {
-        steps = script;
-        calls = 0;
-    }
-
-    fn pause() void {}
-
-    fn call(_: std.posix.pid_t) std.posix.KillError!void {
-        const step = steps[@min(calls, steps.len - 1)];
-        calls += 1;
-        return switch (step) {
-            .alive => {},
-            .failed => |err| err,
-        };
-    }
-};
 
 pub const Signal = struct {
     path: [:0]u8,
@@ -140,56 +78,3 @@ pub const Signal = struct {
         }
     }
 };
-
-test "a signal returns the line its writer sends, without the newline" {
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(dir);
-    var signal = try Signal.create(alloc, dir, "pid");
-    defer signal.deinit(alloc);
-
-    const writer = try std.Io.Dir.openFileAbsolute(io, signal.path, .{ .mode = .write_only });
-    defer writer.close(io);
-    try writer.writeStreamingAll(io, "4242\n");
-
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("4242", try signal.waitLine(&buf, 5000));
-}
-
-test "a signal with no writer times out" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(dir);
-    var signal = try Signal.create(alloc, dir, "pid");
-    defer signal.deinit(alloc);
-
-    var buf: [64]u8 = undefined;
-    try std.testing.expectError(error.Timeout, signal.waitLine(&buf, 10));
-}
-
-test "a signal with no writer keeps its deadline while SIGUSR1 interrupts the wait" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(dir);
-    var signal = try Signal.create(alloc, dir, "pid");
-    defer signal.deinit(alloc);
-
-    var storm: signal_storm.Storm = .{};
-    try storm.start();
-    defer storm.stop();
-    var buf: [64]u8 = undefined;
-    const started_ms = io_mod.milliTimestamp();
-    try std.testing.expectError(error.Timeout, signal.waitLine(&buf, 300));
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
-    std.testing.expect(elapsed_ms < 1_000) catch |err| {
-        std.debug.print("the line wait took {d} ms against its 300 ms deadline\n", .{elapsed_ms});
-        return err;
-    };
-}

@@ -65,35 +65,3 @@ pub fn heldForTest() u32 {
     if (comptime !builtin.is_test) @compileError("heldForTest is test-only");
     return held_for_test.load(.seq_cst);
 }
-
-test "a hold waits only while the latch is set" {
-    resetForTest();
-    defer resetForTest();
-    holdWhileClosing("test");
-    try std.testing.expectEqual(@as(u32, 0), heldForTest());
-
-    const Closer = struct {
-        fn run() void {
-            close();
-        }
-    };
-    const closer = try std.Thread.spawn(.{}, Closer.run, .{});
-    closer.join();
-    const Holder = struct {
-        returned: std.atomic.Value(bool) = .init(false),
-        fn run(self: *@This()) void {
-            holdWhileClosing("test");
-            self.returned.store(true, .seq_cst);
-        }
-    };
-    var holder = Holder{};
-    const thread = try std.Thread.spawn(.{}, Holder.run, .{&holder});
-    while (heldForTest() == 0) {
-        std.Thread.yield() catch {};
-    }
-    const returned_while_closing = holder.returned.load(.seq_cst);
-    resetForTest();
-    thread.join();
-    try std.testing.expect(!returned_while_closing);
-    try std.testing.expect(holder.returned.load(.seq_cst));
-}

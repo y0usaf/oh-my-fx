@@ -43,36 +43,3 @@ pub const core = struct {
     pub const elicitation = @import("core/elicitation.zig");
     pub const engine = @import("core/engine.zig");
 };
-
-test {
-    _ = wire;
-    _ = tools;
-    _ = mrtr;
-    _ = subscriptions;
-    _ = elicitation;
-    _ = elicitation_url;
-    _ = auth.discovery;
-    _ = auth.oauth;
-    _ = auth.client;
-    _ = http_headers;
-    _ = @import("protocol/sse.zig");
-    _ = trace;
-    _ = stdio;
-    _ = http;
-    _ = server;
-    _ = engine;
-    _ = @import("io/lines.zig");
-    _ = @import("io/bell.zig");
-    _ = @import("io/budget.zig");
-    _ = core.request;
-    _ = core.stdio_conn;
-    _ = core.era;
-    _ = core.catalog;
-    _ = core.http_modern;
-    _ = core.http_legacy;
-    _ = core.mrtr;
-    _ = core.auth;
-    _ = core.subscription;
-    _ = core.elicitation;
-    _ = core.engine;
-}

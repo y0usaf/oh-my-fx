@@ -11,7 +11,8 @@ upstream-stripped branch, one commit per sync with no upstream parents, so
 `git merge upstream-stripped` merges stripped code into stripped code and
 conflicts only where the fork changed what upstream changed. REVISION defaults
 to upstream/main after a fetch. The fork's .cleankerignore applies to the strip,
-and zig fmt (ZIG, or zig on PATH) formats what the strip leaves.
+the fork's scripts/strip_tests.py then removes upstream's tests and CI, and
+zig fmt (ZIG, or zig on PATH) formats what the strips leave.
 
   --bootstrap   start upstream-stripped at REVISION, the upstream commit the
                 current branch was last synced to, and record it as merged
@@ -87,6 +88,12 @@ fi
 (CDPATH='' cd -- "$work/tree" && cleanker clean . >"$work/clean.log" 2>&1) || {
   cat "$work/clean.log" >&2
   printf 'sync-upstream: cleanker failed on upstream %s\n' "$upstream_sha" >&2
+  exit 1
+}
+git show HEAD:scripts/strip_tests.py > "$work/strip_tests.py"
+(CDPATH='' cd -- "$work/tree" && git add -A && python3 "$work/strip_tests.py" >"$work/strip.log" 2>&1) || {
+  cat "$work/strip.log" >&2
+  printf 'sync-upstream: strip_tests.py failed on upstream %s\n' "$upstream_sha" >&2
   exit 1
 }
 git -C "$work/tree" ls-files -z '*.zig' | (CDPATH='' cd -- "$work/tree" && xargs -0 "$zig" fmt >/dev/null)

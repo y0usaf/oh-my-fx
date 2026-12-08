@@ -1,5 +1,3 @@
-const std = @import("std");
-
 pub const active_ms: i32 = 8;
 pub const focused_ms: i32 = 1;
 pub const idle_ms: i32 = 250;
@@ -48,50 +46,4 @@ pub fn timeoutMs(facts: Facts) i32 {
     if (facts.focused()) return @min(active_ms, focused_ms);
     if (facts.active()) return active_ms;
     return idle_ms;
-}
-
-test "focused UI workers retain a bounded native poll timeout" {
-    try std.testing.expectEqual(@as(i32, 250), timeoutMs(.{}));
-    try std.testing.expectEqual(@as(i32, 1), timeoutMs(.{ .first_frame_pending = true }));
-    try std.testing.expectEqual(@as(i32, 1), timeoutMs(.{ .auth_refresh_active = true }));
-    try std.testing.expectEqual(@as(i32, 1), timeoutMs(.{ .skills_refresh_active = true }));
-    try std.testing.expectEqual(@as(i32, 1), timeoutMs(.{ .transcript_page_work_active = true }));
-    try std.testing.expectEqual(@as(i32, 1), timeoutMs(.{ .file_listing_hold_pending = true }));
-    try std.testing.expectEqual(@as(i32, 1), timeoutMs(.{ .pending_input_restore_active = true }));
-    try std.testing.expectEqual(@as(i32, 1), timeoutMs(.{
-        .first_frame_pending = true,
-        .auth_refresh_active = true,
-        .skills_refresh_active = true,
-        .transcript_page_work_active = true,
-        .file_listing_hold_pending = true,
-        .pending_input_restore_active = true,
-        .render_pending = true,
-    }));
-    try std.testing.expectEqual(@as(i32, 0), timeoutMs(.{ .next_iteration_due = true }));
-    try std.testing.expectEqual(@as(i32, 0), timeoutMs(.{
-        .next_iteration_due = true,
-        .first_frame_pending = true,
-        .auth_refresh_active = true,
-        .skills_refresh_active = true,
-        .transcript_page_work_active = true,
-        .file_listing_hold_pending = true,
-        .pending_input_restore_active = true,
-        .render_pending = true,
-    }));
-}
-
-test "timeoutMs returns active 8 ms timeout for each active fact" {
-    const active_cases = [_]Facts{
-        .{ .render_pending = true },
-        .{ .animation_visible = true },
-        .{ .pacer_pending = true },
-        .{ .agent_active = true },
-        .{ .input_pending = true },
-        .{ .gesture_armed = true },
-        .{ .resize_pending = true },
-        .{ .open_ui_waiting = true },
-    };
-    for (active_cases) |facts| {
-        try std.testing.expectEqual(@as(i32, 8), timeoutMs(facts));
-    }
 }

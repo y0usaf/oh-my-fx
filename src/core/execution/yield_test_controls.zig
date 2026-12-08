@@ -27,8 +27,3 @@ fn pathExists(path: []const u8) bool {
     std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
     return true;
 }
-
-test "a test build holds a run's timed yield only through its hook" {
-    try std.testing.expect(test_hold == null);
-    holdTimedYield();
-}

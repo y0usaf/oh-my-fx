@@ -23,34 +23,3 @@ pub fn parse(wiping: *secret.Wiping, token: []const u8) Error!std.json.Parsed(st
     if (parsed.value != .object) return error.InvalidJwt;
     return parsed;
 }
-
-fn testToken(buf: []u8, claims: []const u8) []const u8 {
-    const encoder = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null);
-    const header = "eyJhbGciOiJSUzI1NiJ9.";
-    @memcpy(buf[0..header.len], header);
-    const payload = encoder.encode(buf[header.len..][0..encoder.calcSize(claims.len)], claims);
-    const signature = ".c2lnbmF0dXJl";
-    @memcpy(buf[header.len + payload.len ..][0..signature.len], signature);
-    return buf[0 .. header.len + payload.len + signature.len];
-}
-
-test "jwt claims: a three-part token yields its claims, and anything else is refused" {
-    var wiping: secret.Wiping = .init(std.testing.allocator);
-    var buf: [256]u8 = undefined;
-    var claims = try parse(&wiping, testToken(&buf, "{\"sub\":\"account_example\",\"exp\":1700000000}"));
-    defer claims.deinit();
-    try std.testing.expectEqualStrings("account_example", claims.value.object.get("sub").?.string);
-    try std.testing.expectEqual(@as(i64, 1700000000), claims.value.object.get("exp").?.integer);
-
-    var array_buf: [256]u8 = undefined;
-    for ([_][]const u8{
-        "",
-        "only-one-part",
-        "two.parts",
-        "four.parts.in.all",
-        "header.%%%.signature",
-        testToken(&array_buf, "[\"not\",\"an\",\"object\"]"),
-    }) |token| {
-        try std.testing.expectError(error.InvalidJwt, parse(&wiping, token));
-    }
-}

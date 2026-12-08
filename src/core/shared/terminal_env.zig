@@ -58,24 +58,3 @@ fn nonEmpty(value: ?[]const u8) bool {
     const set = value orelse return false;
     return set.len > 0;
 }
-
-test "NO_COLOR counts only when it is set to something" {
-    try std.testing.expect(noColorValue("1"));
-    try std.testing.expect(noColorValue("0"));
-    try std.testing.expect(!noColorValue(""));
-    try std.testing.expect(!noColorValue(null));
-}
-
-test "only TERM=dumb is a dumb terminal" {
-    try std.testing.expect(dumbTerminalValue("dumb"));
-    try std.testing.expect(!dumbTerminalValue("xterm-256color"));
-    try std.testing.expect(!dumbTerminalValue("dumb-ish"));
-    try std.testing.expect(!dumbTerminalValue(null));
-}
-
-test "either SSH variable marks an SSH session" {
-    try std.testing.expect(sshSessionValues("10.0.0.2 52144 10.0.0.9 22", null));
-    try std.testing.expect(sshSessionValues(null, "/dev/pts/3"));
-    try std.testing.expect(!sshSessionValues("", ""));
-    try std.testing.expect(!sshSessionValues(null, null));
-}

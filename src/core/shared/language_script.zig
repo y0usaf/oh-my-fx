@@ -44,14 +44,6 @@ pub fn profile(text: []const u8) Profile {
     return profile_with_filter(text, false, true);
 }
 
-fn profile_prose(text: []const u8) Profile {
-    return profile_with_filter(text, true, true);
-}
-
-fn profile_non_latin_prose(text: []const u8) Profile {
-    return profile_with_filter(text, true, false);
-}
-
 pub const ProsePair = struct { all: Profile, non_latin: Profile };
 
 pub fn profile_prose_pair(text: []const u8) ProsePair {
@@ -339,95 +331,4 @@ fn is_han_codepoint(codepoint: u21) bool {
         (codepoint >= 0x2A700 and codepoint <= 0x2B73F) or
         (codepoint >= 0x2B740 and codepoint <= 0x2B81F) or
         (codepoint >= 0x2B820 and codepoint <= 0x2CEAF);
-}
-
-test "paired prose profiles preserve both existing language views" {
-    const samples = [_][]const u8{
-        "",
-        "English response with sparse 界 markers.",
-        "次にロックファイルを確認します。 English identifiers.",
-        "Сначала проверим файл. Then inspect it.",
-        "한국어 응답 and English text.",
-        "English `日本語 code` (quoted 中文) \"Русский\" prose.",
-        "English “中文” {日本語 [nested]} prose.",
-        "\xff invalid \xe3\x81",
-    };
-    for (samples) |text| {
-        const pair = profile_prose_pair(text);
-        try std.testing.expectEqual(profile_prose(text), pair.all);
-        try std.testing.expectEqual(profile_non_latin_prose(text), pair.non_latin);
-    }
-    try std.testing.expectEqual(Profile{ .script = .latin, .letters = 5, .dominant_letters = 3 }, profile_prose_pair("abc中文").all);
-    try std.testing.expectEqual(Profile{ .script = .han, .letters = 2, .dominant_letters = 2 }, profile_prose_pair("abc中文").non_latin);
-}
-
-test "language script profile preserves session inference semantics" {
-    try std.testing.expectEqual(Script.latin, profile("a").script.?);
-    try std.testing.expectEqual(Script.japanese, profile("資料を確認").script.?);
-    try std.testing.expectEqual(Script.hangul, profile("파일 A").script.?);
-    try std.testing.expect(profile("aя").script == null);
-    try std.testing.expect(profile("1234").script == null);
-}
-
-test "language script prose profile excludes code identifiers and quoted data" {
-    const chinese_with_packages =
-        "接下来我将检查项目中的锁文件（如 package-lock.json、Cargo.lock、Pipfile.lock 等）及其对应的清单文件。";
-    try std.testing.expectEqual(Script.han, profile_prose(chinese_with_packages).script.?);
-
-    const english_with_quote =
-        "The command failed with the quoted message ‘锁文件已损坏’, so I will inspect the lockfile.";
-    try std.testing.expectEqual(Script.latin, profile_prose(english_with_quote).script.?);
-
-    const english_after_code =
-        "```zig\nconst причина = true;\n```\nI will inspect the lockfile next.";
-    try std.testing.expectEqual(Script.latin, profile_prose(english_after_code).script.?);
-
-    const chinese_with_identifiers =
-        "我将检查 lockfile 和 dependency manifest，查找损坏问题。";
-    const non_latin = profile_non_latin_prose(chinese_with_identifiers);
-    try std.testing.expectEqual(Script.han, non_latin.script.?);
-    try std.testing.expect(non_latin.dominant_letters >= 8);
-}
-
-fn is_test_word(word: []const u8) bool {
-    return std.mem.eql(u8, word, "the") or std.mem.eql(u8, word, "don't");
-}
-
-test "language script prose word matcher reads words of the prose only" {
-    try std.testing.expect(prose_word_matches("我会先检查 the 锁文件", &is_test_word));
-    try std.testing.expect(!prose_word_matches("2the", &is_test_word));
-    try std.testing.expect(!prose_word_matches("zig-the/bin", &is_test_word));
-    try std.testing.expect(!prose_word_matches("parse_the_slice", &is_test_word));
-    try std.testing.expect(prose_word_matches("the.", &is_test_word));
-    try std.testing.expect(prose_word_matches("'the'", &is_test_word));
-    try std.testing.expect(prose_word_matches("it don't", &is_test_word));
-    try std.testing.expect(!prose_word_matches("`the` (the) \"the\"", &is_test_word));
-    try std.testing.expect(!prose_word_matches("theory and 中文", &is_test_word));
-}
-
-test "language script counts the letters around a bad lead byte" {
-    try std.testing.expectEqual(@as(usize, 3), profile("\xf0abc").letters);
-    try std.testing.expectEqual(Script.latin, profile("\xf0abc").script.?);
-    try std.testing.expectEqual(@as(usize, 2), profile("\xf0ab").letters);
-    try std.testing.expectEqual(@as(usize, 3), profile("ab\xe4\xb8c").letters);
-}
-
-test "language script prose word matcher reads a word after a bad lead byte" {
-    try std.testing.expect(prose_word_matches("\xf0the", &is_test_word));
-    try std.testing.expect(prose_word_matches("\xe4\xb8the", &is_test_word));
-}
-
-test "language script does not count the multiplication and division signs as Latin letters" {
-    try std.testing.expect(!is_latin_codepoint(0x00D7));
-    try std.testing.expect(!is_latin_codepoint(0x00F7));
-    try std.testing.expect(is_latin_codepoint(0x00C0));
-    try std.testing.expectEqual(@as(?Script, null), profile("×÷×÷×").script);
-}
-
-test "language script prose profile closes a code span only at a backtick run of the same length" {
-    const lone_backtick = "```\nunexpected ` here\n```\n我会先检查锁文件。";
-    try std.testing.expectEqual(Profile{ .script = .han, .letters = 8, .dominant_letters = 8 }, profile_prose(lone_backtick));
-    const inline_span = "Run `` a`b `` and I will inspect it.";
-    try std.testing.expectEqual(@as(usize, 20), profile_prose(inline_span).letters);
-    try std.testing.expectEqual(@as(usize, 3), profile_prose("Run ``zig build").letters);
 }

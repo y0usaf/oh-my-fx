@@ -52,31 +52,3 @@ pub const Prompter = struct {
         return true;
     }
 };
-
-test "approval observer pairs actual prompt attempts without changing their decisions" {
-    const Fixture = struct {
-        decision: types.ToolPermissionDecision = .once,
-        failure: bool = false,
-        fn request(raw: *anyopaque, alloc: Allocator, _: permission_request.PermissionRequest, _: types.ToolCall, _: ?*const diff_mod.FileReview, _: ?[]const types.PermissionGrant) !permission_request.OwnedPermissionResponse {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.failure) return error.Cancelled;
-            return permission_request.OwnedPermissionResponse.init(alloc, self.decision, null);
-        }
-    };
-    var capture: @import("../agent/runtime/observation_testing.zig").Capture = .{ .expected_call = "approval-call" };
-    var observer = capture.observer();
-    var fixture: Fixture = .{};
-    const prompter = Prompter{ .context = &fixture, .request_fn = Fixture.request, .observer = &observer };
-    const call = types.ToolCall{ .id = "approval-call", .name = "shell", .arguments_json = "{}" };
-    for ([_]types.ToolPermissionDecision{ .once, .deny }) |decision| {
-        fixture.decision = decision;
-        var response = try prompter.request(std.testing.allocator, .{ .id = 42, .label = "Allow?" }, call, null, null);
-        defer response.deinit();
-        try std.testing.expectEqual(decision, response.decision);
-    }
-    fixture.failure = true;
-    try std.testing.expectError(error.Cancelled, prompter.request(std.testing.allocator, .{ .label = "Allow?" }, call, null, null));
-    try std.testing.expectEqual(@as(usize, 3), capture.count(.wait_start));
-    try std.testing.expectEqual(capture.count(.wait_start), capture.count(.wait_end));
-    try std.testing.expect(!capture.invalid);
-}
