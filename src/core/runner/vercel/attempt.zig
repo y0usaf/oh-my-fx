@@ -1,5 +1,3 @@
-const std = @import("std");
-
 pub const Step = enum { user, setup, generation, marker, push, patch, extend, exec };
 
 pub const Mode = enum { remote, isolated };
@@ -53,71 +51,4 @@ pub fn plan(step: Step, mode: Mode, outcome: Outcome, used: Used) Plan {
             .resume_session,
         .failed => .{ .refuse = .failed },
     };
-}
-
-test "a successful answer ends the call, whatever the step, mode, or budget" {
-    const used: Used = .{ .repaired = true, .recovered = true };
-    try std.testing.expectEqual(Plan.done, plan(.push, .remote, .ok, used));
-    try std.testing.expectEqual(Plan.done, plan(.exec, .isolated, .ok, .{}));
-}
-
-test "a missing folder is repaired once for a push, then refused (V5)" {
-    try std.testing.expectEqual(Plan.repair, plan(.push, .remote, .cannot_open, .{}));
-    try std.testing.expectEqual(Plan.repair, plan(.push, .isolated, .cannot_open, .{}));
-    try std.testing.expectEqual(
-        Plan{ .refuse = .folder_missing },
-        plan(.push, .remote, .cannot_open, .{ .repaired = true }),
-    );
-    try std.testing.expectEqual(Plan{ .refuse = .failed }, plan(.marker, .remote, .cannot_open, .{}));
-}
-
-test "a gone session resumes once for a remote step before exec (V3)" {
-    try std.testing.expectEqual(Plan.resume_session, plan(.push, .remote, .{ .gone = 410 }, .{}));
-    try std.testing.expectEqual(Plan.resume_session, plan(.marker, .remote, .{ .gone = 404 }, .{}));
-    try std.testing.expectEqual(Plan.resume_session, plan(.patch, .remote, .{ .gone = 410 }, .{}));
-    try std.testing.expectEqual(Plan.resume_session, plan(.extend, .remote, .{ .gone = 410 }, .{}));
-    try std.testing.expectEqual(
-        Plan{ .refuse = .session_ended },
-        plan(.push, .remote, .{ .gone = 410 }, .{ .recovered = true }),
-    );
-    try std.testing.expectEqual(
-        Plan{ .refuse = .session_ended },
-        plan(.extend, .remote, .{ .gone = 410 }, .{ .recovered = true }),
-    );
-}
-
-test "an isolated step never resumes a gone session (I3)" {
-    try std.testing.expectEqual(
-        Plan{ .refuse = .session_ended },
-        plan(.push, .isolated, .{ .gone = 410 }, .{}),
-    );
-    try std.testing.expectEqual(
-        Plan{ .refuse = .session_ended },
-        plan(.setup, .isolated, .{ .gone = 404 }, .{}),
-    );
-}
-
-test "an exec answered 404 or 410 before its command line resumes once when the run's recovery is unused (V3, V6)" {
-    try std.testing.expectEqual(Plan.resume_session, plan(.exec, .remote, .{ .gone = 410 }, .{}));
-    try std.testing.expectEqual(Plan.resume_session, plan(.exec, .remote, .{ .gone = 404 }, .{}));
-}
-
-test "an exec answered 404 or 410 is refused when the run's recovery is spent, or the run is isolated (V3, V6)" {
-    try std.testing.expectEqual(
-        Plan{ .refuse = .not_sent },
-        plan(.exec, .remote, .{ .gone = 410 }, .{ .recovered = true }),
-    );
-    try std.testing.expectEqual(Plan{ .refuse = .not_sent }, plan(.exec, .isolated, .{ .gone = 404 }, .{}));
-}
-
-test "any other failure is refused with the caller's detail" {
-    try std.testing.expectEqual(Plan{ .refuse = .failed }, plan(.push, .remote, .{ .failed = 500 }, .{}));
-    try std.testing.expectEqual(Plan{ .refuse = .failed }, plan(.exec, .remote, .{ .failed = 409 }, .{}));
-}
-
-test "only 404 and 410 are gone statuses (V3)" {
-    try std.testing.expectEqual(Outcome{ .gone = 404 }, statusOutcome(404));
-    try std.testing.expectEqual(Outcome{ .gone = 410 }, statusOutcome(410));
-    try std.testing.expectEqual(Outcome{ .failed = 409 }, statusOutcome(409));
-    try std.testing.expectEqual(Outcome{ .failed = 500 }, statusOutcome(500));
 }

@@ -12,13 +12,3 @@ fn parseIdleMs(text: ?[]const u8) u32 {
     const ms = std.fmt.parseInt(u32, value, 10) catch return default_idle_ms;
     return if (ms > 0) ms else default_idle_ms;
 }
-
-test "the idle limit is ten minutes unless a positive number of milliseconds is given" {
-    try std.testing.expectEqual(@as(u32, 600_000), parseIdleMs(null));
-    try std.testing.expectEqual(@as(u32, 300), parseIdleMs("300"));
-    try std.testing.expectEqual(@as(u32, 600_000), parseIdleMs("0"));
-    try std.testing.expectEqual(@as(u32, 600_000), parseIdleMs("-5"));
-    try std.testing.expectEqual(@as(u32, 600_000), parseIdleMs("abc"));
-    try std.testing.expectEqual(@as(u32, 600_000), parseIdleMs(""));
-    try std.testing.expectEqual(@as(u32, 600_000), parseIdleMs("99999999999"));
-}

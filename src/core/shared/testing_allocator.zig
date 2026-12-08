@@ -10,15 +10,6 @@ pub fn restore(saved: std.heap.SafeAllocator) void {
     std.testing.allocator_instance = saved;
 }
 
-test "refuse makes the testing allocator refuse until restore" {
-    const saved = refuse();
-    const refused = std.testing.allocator.alloc(u8, 4);
-    restore(saved);
-    try std.testing.expectError(error.OutOfMemory, refused);
-    const memory = try std.testing.allocator.alloc(u8, 4);
-    std.testing.allocator.free(memory);
-}
-
 pub const no_resize: std.mem.Allocator = .{
     .ptr = undefined,
     .vtable = &.{
@@ -69,17 +60,6 @@ pub const OneShotFailure = struct {
     }
 };
 
-test "OneShotFailure refuses its one allocation and forwards the rest" {
-    var once: OneShotFailure = .{ .child = std.testing.allocator, .fail_index = 1 };
-    const a = once.allocator();
-    const first = try a.alloc(u8, 4);
-    defer a.free(first);
-    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 4));
-    try std.testing.expect(once.induced);
-    const third = try a.alloc(u8, 4);
-    a.free(third);
-}
-
 pub const LiveBytes = struct {
     child: std.mem.Allocator,
     live: usize = 0,
@@ -124,25 +104,6 @@ pub const LiveBytes = struct {
     }
 };
 
-test "no_resize refuses in-place growth" {
-    const memory = try no_resize.alloc(u8, 4);
-    defer no_resize.free(memory);
-    try std.testing.expect(!no_resize.resize(memory, 8));
-    try std.testing.expect(no_resize.remap(memory, 8) == null);
-}
-
-test "LiveBytes counts what its child holds now and at most" {
-    var counted: LiveBytes = .{ .child = std.testing.allocator };
-    const counting = counted.allocator();
-    const first = try counting.alloc(u8, 10);
-    const second = try counting.alloc(u8, 30);
-    counting.free(first);
-    try std.testing.expectEqual(@as(usize, 30), counted.live);
-    try std.testing.expectEqual(@as(usize, 40), counted.peak);
-    counting.free(second);
-    try std.testing.expectEqual(@as(usize, 0), counted.live);
-}
-
 pub const ReleaseScan = struct {
     needle: []const u8,
     released: usize = 0,
@@ -183,23 +144,6 @@ pub const ReleaseScan = struct {
         std.testing.allocator.rawFree(memory, alignment, ret_addr);
     }
 };
-
-test "ReleaseScan counts the blocks given back that still hold the needle" {
-    var scan: ReleaseScan = .{ .needle = "needle" };
-    const a = scan.allocator();
-    const kept = try a.dupe(u8, "a needle");
-    a.rawFree(kept, .of(u8), @returnAddress());
-    const wiped = try a.dupe(u8, "a needle");
-    @memset(wiped, 0);
-    a.rawFree(wiped, .of(u8), @returnAddress());
-    const grown = try a.dupe(u8, "a needle");
-    try std.testing.expect(!a.resize(grown, 64));
-    const moved = a.remap(grown, 64).?;
-    @memset(moved, 0);
-    a.rawFree(moved, .of(u8), @returnAddress());
-    try std.testing.expectEqual(@as(usize, 4), scan.released);
-    try std.testing.expectEqual(@as(usize, 2), scan.holding);
-}
 
 pub const TurnArena = struct {
     arena: std.heap.ArenaAllocator,
@@ -248,16 +192,6 @@ pub const TurnArena = struct {
         self.arena.allocator().rawFree(memory, alignment, ret_addr);
     }
 };
-
-test "a turn arena counts what it is asked for and keeps it until deinit" {
-    var turn: TurnArena = .init();
-    defer turn.deinit();
-    const turn_alloc = turn.allocator();
-    const first = try turn_alloc.alloc(u8, 100);
-    turn_alloc.free(first);
-    _ = try turn_alloc.alloc(u8, 28);
-    try std.testing.expectEqual(@as(usize, 128), turn.requested_bytes);
-}
 
 pub const Counting = struct {
     requested_bytes: usize = 0,

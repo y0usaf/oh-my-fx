@@ -67,39 +67,3 @@ pub fn paysFor(model: []const u8) bool {
     const current = snapshot();
     return current.paysFor(model);
 }
-
-test "token pass team: marks answer until AI Gateway does, and an answer from this run wins" {
-    defer clear();
-    clear();
-    var entries = [_]model_catalog.ModelCatalogEntry{
-        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
-        .{ .id = @constCast("acme/new-pass-model"), .model_type = @constCast("language"), .token_pass = true },
-        .{ .id = @constCast("openai/gpt-6-sol"), .model_type = @constCast("language") },
-    };
-
-    publishAnswer(.no_pass, false);
-    publishCatalog(&entries);
-    try std.testing.expect(catalogAnswers());
-    try std.testing.expect(paysFor("zai/glm-5.3"));
-    try std.testing.expect(paysFor("acme/new-pass-model"));
-    try std.testing.expect(!paysFor("openai/gpt-6-sol"));
-
-    publishAnswer(.no_pass, true);
-    try std.testing.expect(!catalogAnswers());
-    try std.testing.expect(!snapshot().has_pass);
-    try std.testing.expect(!paysFor("zai/glm-5.3"));
-    try std.testing.expectEqual(@as(u8, 2), snapshot().models.count);
-
-    clear();
-    publishAnswer(.has_pass, false);
-    entries[0].token_pass = false;
-    entries[1].token_pass = false;
-    publishCatalog(&entries);
-    try std.testing.expect(!catalogAnswers());
-    try std.testing.expect(snapshot().has_pass);
-    try std.testing.expect(!paysFor("zai/glm-5.3"));
-
-    clear();
-    try std.testing.expect(!snapshot().has_pass);
-    try std.testing.expectEqual(@as(u8, 0), snapshot().models.count);
-}

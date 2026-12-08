@@ -1,6 +1,5 @@
 const std = @import("std");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
-const builtin_commands = @import("../../builtins/commands.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const profile_shortcuts = @import("../config/profile_shortcuts.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -30,81 +29,6 @@ pub fn formatInvalidNotice(writer: *std.Io.Writer, invalid: profile_shortcuts.In
         return writer.print("profile shortcut \"{s}\" is invalid; {s}", .{ invalid.chord(), outcome });
     }
     try writer.print("profile shortcut \"{s}\" is invalid; {s}; {s}", .{ invalid.chord(), invalid.reason(), outcome });
-}
-
-test "invalid profile notice names the chord and keeps the previous shortcuts" {
-    var buffer: [256]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    var named: profile_shortcuts.Invalid = .{};
-    @memcpy(named.chord_bytes[0..14], "ctrl+not-a-key");
-    named.chord_len = 14;
-    try formatInvalidNotice(&writer, named, 1);
-    try std.testing.expectEqualStrings(
-        "profile shortcut \"ctrl+not-a-key\" is invalid; your previous shortcuts stay active",
-        writer.buffered(),
-    );
-
-    var unnamed: std.Io.Writer = .fixed(&buffer);
-    try formatInvalidNotice(&unnamed, .{}, 2);
-    try std.testing.expectEqualStrings(
-        "profile shortcuts could not be read; your previous shortcuts stay active",
-        unnamed.buffered(),
-    );
-}
-
-test "invalid profile notice never claims previous shortcuts when none are active" {
-    var buffer: [256]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    var named: profile_shortcuts.Invalid = .{};
-    @memcpy(named.chord_bytes[0..14], "ctrl+not-a-key");
-    named.chord_len = 14;
-    try formatInvalidNotice(&writer, named, 0);
-    try std.testing.expectEqualStrings(
-        "profile shortcut \"ctrl+not-a-key\" is invalid; no shortcuts are active",
-        writer.buffered(),
-    );
-
-    var unnamed: std.Io.Writer = .fixed(&buffer);
-    try formatInvalidNotice(&unnamed, .{}, 0);
-    try std.testing.expectEqualStrings(
-        "profile shortcuts could not be read; no shortcuts are active",
-        unnamed.buffered(),
-    );
-}
-
-test "the profile notice names a refused command and says what stays active" {
-    var buffer: [256]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    const invalid = profile_shortcuts.invalidFor(.{ .chord = "ctrl+u", .command = "/permissions ask" });
-    try formatInvalidNotice(&writer, invalid, 1);
-    try std.testing.expectEqualStrings(
-        "profile shortcut \"ctrl+u\" is invalid; /permissions ask is not available from shortcuts; your previous shortcuts stay active",
-        writer.buffered(),
-    );
-}
-
-test "reconcile clears only on a real absence and keeps the last good map" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"alt+m\":\"/model\"}", .{});
-    defer parsed.deinit();
-
-    var first = std.mem.zeroes(profile_shortcuts.Stamp);
-    first.size = 1;
-    var second = first;
-    second.size = 2;
-
-    var state: State = .{};
-    try shortcut_rules.parseJsonObjectInto(parsed.value, builtin_commands.shortcutMayBind, &state.map);
-    reconcile(&state, first, .loaded);
-    try std.testing.expect(state.map.find(shortcut_rules.Chord.parse("alt+m").?) != null);
-    try std.testing.expectEqual(first.size, state.stamp.?.size);
-
-    reconcile(&state, second, .{ .invalid = .{} });
-    try std.testing.expect(state.map.find(shortcut_rules.Chord.parse("alt+m").?) != null);
-    try std.testing.expectEqual(second.size, state.stamp.?.size);
-
-    reconcile(&state, null, .absent);
-    try std.testing.expect(state.map.find(shortcut_rules.Chord.parse("alt+m").?) == null);
-    try std.testing.expectEqual(@as(?profile_shortcuts.Stamp, null), state.stamp);
 }
 
 pub fn Runtime(comptime App: type) type {

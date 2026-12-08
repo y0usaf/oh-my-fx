@@ -1,6 +1,5 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
-const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -79,53 +78,4 @@ fn isLowerHex(text: []const u8) bool {
         if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return false;
     }
     return true;
-}
-
-test "content addressed artifact handles authenticate exact bytes" {
-    const alloc = std.testing.allocator;
-    var digest: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash("saved output", &digest, .{});
-    const handle = try contentAddressedHandle(
-        alloc,
-        "fx-command-123.log",
-        ".log",
-        digest,
-    );
-    defer alloc.free(handle);
-    try std.testing.expectEqualStrings(
-        "fx-command-123-1b2a9cb5a0298dcb.log",
-        handle,
-    );
-    try std.testing.expect(handleMatchesContentDigest(
-        handle,
-        ".log",
-        digest,
-    ));
-    try std.testing.expectEqual(@as(?[]const u8, null), blobHash(handle));
-    Sha256.hash("xaved output", &digest, .{});
-    try std.testing.expect(!handleMatchesContentDigest(
-        handle,
-        ".log",
-        digest,
-    ));
-}
-
-test "a v2 handle names its blob by the whole digest and authenticates it" {
-    const alloc = std.testing.allocator;
-    var digest: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash("saved output", &digest, .{});
-    const handle = try blobHandle(alloc, "fx-command-replay-", digest, ".bin");
-    defer alloc.free(handle);
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    try std.testing.expectEqualStrings(&hex, blobHash(handle).?);
-    try std.testing.expect(hasContentDigest(handle, ".bin"));
-    try std.testing.expect(handleMatchesContentDigest(handle, ".bin", digest));
-    const image = try blobHandle(alloc, "image-result-", digest, "");
-    defer alloc.free(image);
-    try std.testing.expectEqualStrings(&hex, blobHash(image).?);
-    Sha256.hash("xaved output", &digest, .{});
-    try std.testing.expect(!handleMatchesContentDigest(handle, ".bin", digest));
-    for ([_][]const u8{ "result-x.txt", "nodash", "result-" ++ text_utils.repeat("A", 64) ++ ".txt", "result-" ++ text_utils.repeat("a", 63) ++ ".txt" }) |other| {
-        try std.testing.expectEqual(@as(?[]const u8, null), blobHash(other));
-    }
 }

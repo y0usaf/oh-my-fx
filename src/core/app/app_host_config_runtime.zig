@@ -88,9 +88,3 @@ fn configIdForPermissionMode(mode: PermissionMode) []const u8 {
         .yolo => "full-access",
     };
 }
-
-test "host config maps permission modes to restorable product modes" {
-    try std.testing.expectEqualStrings("auto", configIdForPermissionMode(.auto));
-    try std.testing.expectEqualStrings("ask", configIdForPermissionMode(.ask));
-    try std.testing.expectEqualStrings("full-access", configIdForPermissionMode(.yolo));
-}

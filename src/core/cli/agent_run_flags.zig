@@ -86,39 +86,3 @@ fn freeOrder(alloc: Allocator, order: [][]const u8) void {
     for (order) |slug| alloc.free(@constCast(slug));
     if (order.len > 0) alloc.free(order);
 }
-
-test "agent-run flags keep the last value and keep Fast and Ultra apart" {
-    const alloc = std.testing.allocator;
-    var overrides: Overrides = .{};
-    defer overrides.deinit(alloc);
-
-    try overrides.apply(alloc, .auto, "");
-    try overrides.apply(alloc, .permission_mode, "full-access");
-    try std.testing.expectEqual(types.PermissionMode.yolo, overrides.permission.?);
-    try overrides.apply(alloc, .model, " first ");
-    try overrides.apply(alloc, .model, "second");
-    try std.testing.expectEqualStrings("second", overrides.model.?);
-    try overrides.apply(alloc, .ultrafast, "");
-    try overrides.apply(alloc, .fast, "");
-    try std.testing.expect(overrides.fast.? and !overrides.ultrafast.?);
-    try overrides.apply(alloc, .provider_order, "a,b");
-    try overrides.apply(alloc, .provider_order, "c");
-    try std.testing.expectEqual(@as(usize, 1), overrides.provider_order.?.len);
-    try overrides.apply(alloc, .effort, "high");
-    try overrides.apply(alloc, .provider, "codex");
-    try std.testing.expectEqualStrings("codex", overrides.provider.?.label());
-
-    for ([_]struct { flag: Flag, value: []const u8 }{
-        .{ .flag = .permission_mode, .value = "sometimes" },
-        .{ .flag = .model, .value = "  " },
-        .{ .flag = .effort, .value = "high effort" },
-        .{ .flag = .provider_order, .value = "" },
-    }) |case| try std.testing.expectError(error.InvalidAgentRunValue, overrides.apply(alloc, case.flag, case.value));
-}
-
-test "command flag ids map onto the shared flags by name" {
-    const Local = enum { model, create, no_fast };
-    try std.testing.expectEqual(Flag.model, fromId(Local.model).?);
-    try std.testing.expectEqual(Flag.no_fast, fromId(Local.no_fast).?);
-    try std.testing.expect(fromId(Local.create) == null);
-}

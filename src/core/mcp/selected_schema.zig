@@ -7,7 +7,6 @@ const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const McpTool = @import("catalog_state.zig").McpTool;
 const Allocator = std.mem.Allocator;
-const testing_allocator = @import("../shared/testing_allocator.zig");
 const encodeScalarAlloc = model_context_encoding.scalarAlloc;
 
 pub const AlwaysLoadedTools = struct {
@@ -155,40 +154,3 @@ fn renderSchemaNotice(
 }
 
 const testing = std.testing;
-
-fn loadFour(alloc: Allocator) !void {
-    var loaded: AlwaysLoaded = .init(.{});
-    errdefer loaded.deinit(alloc);
-    var names = [_][5]u8{ "srv_a".*, "srv_b".*, "srv_c".*, "srv_d".* };
-    var description = "Echoes text.".*;
-    var schema = "{\"type\":\"object\"}".*;
-    for (&names) |*name| {
-        const tool: McpTool = .{ .original_name = name[4..], .prefixed_name = name, .description = &description, .input_schema_json = &schema, .tags = &.{} };
-        loaded.add(alloc, tool, null, .{ .runtime_generation = 1, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 }, .{}) catch |err| return switch (err) {
-            error.WriteFailed => error.OutOfMemory,
-            else => err,
-        };
-    }
-    var tools = try loaded.finish(alloc);
-    defer tools.deinit(alloc);
-    try testing.expectEqual(@as(usize, 4), tools.tools.len);
-}
-
-test "a description's trailing whitespace stays out of its join with the server's instructions" {
-    const alloc = testing.allocator;
-    var name = "srv_read".*;
-    var schema = "{\"type\":\"object\"}".*;
-    for ([_][]const u8{ "Reads a file.\n\x0b", "Reads a file.\r\n\x0c", "Reads a file. \t" }) |text| {
-        const description = try alloc.dupe(u8, text);
-        defer alloc.free(description);
-        const tool: McpTool = .{ .original_name = name[4..], .prefixed_name = &name, .description = description, .input_schema_json = &schema, .tags = &.{} };
-        var result = try project(alloc, tool, "be kind", .{});
-        defer result.deinit(alloc);
-        try testing.expect(result == .selected);
-        try testing.expect(std.mem.find(u8, result.selected.model_output, "Reads a file.\\n\\nServer instructions: be kind") != null);
-    }
-}
-
-test "always-loaded tools are freed whole when memory runs out partway" {
-    try testing.checkAllAllocationFailures(testing_allocator.no_resize, loadFour, .{});
-}

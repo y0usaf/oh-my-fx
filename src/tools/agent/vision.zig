@@ -2,8 +2,6 @@ const std = @import("std");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const vision_contracts = @import("../../core/agent/runtime/vision_contracts.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -69,36 +67,4 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
 
 pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
     return false;
-}
-
-test "vision decode failure says how to fix the call" {
-    const alloc = std.testing.allocator;
-    const decoded = try decode(.{ .allocator = alloc }, "{\"image_ids\":[1],\"paths\":[\"a.png\"],\"focus\":\"read it\"}");
-    switch (decoded) {
-        .input => |input| {
-            input.deinit(alloc);
-            return error.TestUnexpectedResult;
-        },
-        .failure => |failure| {
-            defer alloc.free(failure);
-            try std.testing.expectEqualStrings(
-                "vision arguments are invalid: InvalidVisionRequest. Send focus and exactly one of paths or image_ids, each a list.",
-                failure,
-            );
-        },
-    }
-}
-
-test "vision decode leaves only its failure text in the turn when a padded call is refused" {
-    const arguments = "{\"focus\":\"x\",\"paths\":[\"a.png\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
-    var turn: testing_allocator.TurnArena = .init();
-    defer turn.deinit();
-    switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
-        .input => return error.TestUnexpectedResult,
-        .failure => |failure| try std.testing.expectEqualStrings(
-            "vision arguments are invalid: InvalidVisionRequest. Send focus and exactly one of paths or image_ids, each a list.",
-            failure,
-        ),
-    }
-    try std.testing.expect(turn.requested_bytes < 4096);
 }

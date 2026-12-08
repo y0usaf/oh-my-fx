@@ -2,7 +2,6 @@ const credentials = @import("credentials.zig");
 const transport = @import("transport.zig");
 const api = @import("api.zig");
 const stream = @import("stream.zig");
-const reply = @import("reply.zig");
 const sandbox = @import("sandbox.zig");
 const attempt = @import("attempt.zig");
 const sync = @import("sync.zig");
@@ -92,19 +91,3 @@ pub const deleteSandboxNamed = sandbox.deleteSandboxNamed;
 pub const prepareIsolatedRoot = sandbox.prepareIsolatedRoot;
 pub const pushIsolated = sync.pushIsolated;
 pub const bringBackIsolated = bring_back.runIsolated;
-
-test {
-    _ = credentials;
-    _ = transport;
-    _ = api;
-    _ = stream;
-    _ = reply;
-    _ = sandbox;
-    _ = attempt;
-    _ = sync;
-    _ = @import("journal.zig");
-    _ = @import("setup_retry.zig");
-    _ = exec;
-    _ = bring_back;
-    _ = isolated;
-}

@@ -5,7 +5,6 @@ const trust = @import("trust.zig");
 const loader = @import("loader.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 
 pub const trust_lock_wait_ms: u32 = 3000;
@@ -198,91 +197,4 @@ pub fn refusalText(refusal: trust.FolderRefusal) []const u8 {
         .parent_of_home => "fx doesn't trust a folder that holds your home folder as a whole.",
         .inside_profile => "fx doesn't trust a folder inside its profile as a whole.",
     };
-}
-
-test "an argv command shows each item as the shell reads it back, so the list shows what runs" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var items = [_][]u8{
-        try arena.dupe(u8, "sh"),
-        try arena.dupe(u8, "-c"),
-        try arena.dupe(u8, "a b"),
-        try arena.dupe(u8, "it's"),
-        try arena.dupe(u8, ""),
-        try arena.dupe(u8, "./guard.sh"),
-    };
-    try std.testing.expectEqualStrings(
-        "sh -c 'a b' 'it'\\''s' '' ./guard.sh",
-        try commandText(arena, .{ .argv = &items }),
-    );
-    var shell_text = "echo 'a b' | grep a".*;
-    try std.testing.expectEqualStrings("echo 'a b' | grep a", try commandText(arena, .{ .shell = &shell_text }));
-}
-
-test "a review lists each waiting source with its hooks, and apply records exactly what it listed" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = io_mod.getIo();
-    try tmp.dir.createDirPath(io, "home");
-    try tmp.dir.createDirPath(io, "workspace/.fx");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const project = try std.Io.Dir.path.join(alloc, &.{ workspace, ".fx/hooks.json" });
-    defer alloc.free(project);
-    try io_mod.writeFileAtomic(alloc, project, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"./guard.sh\"}]}]}}");
-
-    var first = try review(alloc, .{ .home = home, .workspace_root = workspace });
-    defer first.deinit();
-    try std.testing.expect(first.trust_folder);
-    try std.testing.expectEqual(@as(usize, 1), first.files.len);
-    try std.testing.expectEqualStrings(".fx/hooks.json", first.files[0].shown);
-    try std.testing.expectEqualStrings("./guard.sh", first.files[0].hooks[0].command);
-
-    var listing: std.Io.Writer.Allocating = .init(alloc);
-    defer listing.deinit();
-    try writeListing(&listing.writer, first.files);
-    try std.testing.expectEqualStrings("  .fx/hooks.json\n    guard  PreToolUse shell: ./guard.sh\n", listing.written());
-
-    try std.testing.expect(try apply(alloc, home, &first));
-
-    var after = try review(alloc, .{ .home = home, .workspace_root = workspace });
-    defer after.deinit();
-    try std.testing.expect(after.isEmpty());
-
-    try std.testing.expect(try untrust(alloc, home, workspace));
-    var again = try review(alloc, .{ .home = home, .workspace_root = workspace });
-    defer again.deinit();
-    try std.testing.expect(again.trust_folder);
-    try std.testing.expectEqual(@as(usize, 1), again.files.len);
-}
-
-test "apply refuses a listing whose file changed after the review, and records nothing" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = io_mod.getIo();
-    try tmp.dir.createDirPath(io, "home");
-    try tmp.dir.createDirPath(io, "workspace/.fx");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const project = try std.Io.Dir.path.join(alloc, &.{ workspace, ".fx/hooks.json" });
-    defer alloc.free(project);
-    try io_mod.writeFileAtomic(alloc, project, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"a\"}]}]}}");
-
-    var listed = try review(alloc, .{ .home = home, .workspace_root = workspace });
-    defer listed.deinit();
-    try io_mod.writeFileAtomic(alloc, project, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"b\"}]}]}}");
-    try std.testing.expectError(error.HooksChanged, apply(alloc, home, &listed));
-
-    const trust_file = try trust.path(alloc, home);
-    defer alloc.free(trust_file);
-    var store = try trust.load(alloc, trust_file);
-    defer store.deinit(alloc);
-    try std.testing.expect(!store.isFolderTrusted(workspace));
 }

@@ -170,13 +170,6 @@ fn failureText(err: anyerror) []const u8 {
     };
 }
 
-test "instance failures read as sentences, not error names" {
-    try std.testing.expectEqualStrings("its saved session is gone", failureText(error.SessionNotFound));
-    try std.testing.expect(std.mem.find(u8, failureText(error.SessionBusy), "another fx") != null);
-    try std.testing.expect(std.mem.find(u8, failureText(error.Unexpected), "FX_TRACE=1") != null);
-    try std.testing.expect(std.mem.find(u8, failureText(error.ThreadQuotaExceeded), "Thread") == null);
-}
-
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AgentsRuntime = app_agents_runtime.Runtime(App);

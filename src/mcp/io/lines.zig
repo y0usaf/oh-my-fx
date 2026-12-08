@@ -59,47 +59,6 @@ pub fn skipRest(reader: *std.Io.Reader) error{ReadFailed}!bool {
 
 const testing = std.testing;
 
-test "reads lines, strips one CR, and stops at an over-long line without reading on" {
-    var reader: std.Io.Reader = .fixed("one\r\n\ntwo\r\r\nxxxxxxxxxxxxxxxx\nlast");
-    var line: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer line.deinit();
-    try testing.expectEqualStrings("one", (try read(&reader, &line, 8)).bytes);
-    try testing.expectEqualStrings("", (try read(&reader, &line, 8)).bytes);
-    try testing.expectEqualStrings("two\r", (try read(&reader, &line, 8)).bytes);
-    const long = try read(&reader, &line, 8);
-    try testing.expect(long.too_long);
-    try testing.expectEqualStrings("xxxxxxxx", long.bytes);
-    try testing.expect(!try skipRest(&reader));
-    const last = try read(&reader, &line, 8);
-    try testing.expect(last.at_end);
-    try testing.expectEqualStrings("last", last.bytes);
-}
-
 const NoCount = struct {
     pub fn grow(_: *NoCount, _: usize) error{}!void {}
 };
-
-test "event stream lines end at CR, LF, or CRLF at once, and a LF after a CR read earlier is skipped" {
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(testing.allocator);
-    var none: NoCount = .{};
-    var s: SseLines = .{};
-    var mixed: std.Io.Reader = .fixed("a\r\rb\r\n\r\nc\n\nxxxxxxxxx\n");
-    for ([_][]const u8{ "a", "", "b", "", "c", "" }) |want| {
-        buf.clearRetainingCapacity();
-        const got = try s.read(&mixed, testing.allocator, &buf, 8, &none);
-        try testing.expect(!got.at_end and !got.too_long);
-        try testing.expectEqualStrings(want, got.bytes);
-    }
-    buf.clearRetainingCapacity();
-    try testing.expect((try s.read(&mixed, testing.allocator, &buf, 8, &none)).too_long);
-    buf.clearRetainingCapacity();
-    var first: std.Io.Reader = .fixed("data: x\r");
-    try testing.expectEqualStrings("data: x", (try s.read(&first, testing.allocator, &buf, 64, &none)).bytes);
-    var second: std.Io.Reader = .fixed("\ndata: y\r\n");
-    try testing.expectEqualStrings("data: y", (try s.read(&second, testing.allocator, &buf, 64, &none)).bytes);
-    try testing.expectEqualStrings("data: xdata: y", buf.items);
-    const end = try s.read(&second, testing.allocator, &buf, 64, &none);
-    try testing.expect(end.at_end);
-    try testing.expectEqualStrings("", end.bytes);
-}

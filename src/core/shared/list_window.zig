@@ -1,5 +1,3 @@
-const std = @import("std");
-
 pub const default_max_picker_rows: u16 = 6;
 
 pub const Window = struct {
@@ -64,53 +62,4 @@ pub fn updateEdgeStart(current_start: usize, count: usize, selected: usize, max_
         start = clamped_selected - rows + 1;
     }
     return start;
-}
-
-test "selection scrolls only past the picker's own row count" {
-    var index: usize = 0;
-    var start: usize = 0;
-    const rows: u16 = 10;
-    for (0..9) |_| advanceSelectionWithin(&index, &start, 30, 1, rows);
-    try std.testing.expectEqual(@as(usize, 9), index);
-    try std.testing.expectEqual(@as(usize, 0), start);
-    advanceSelectionWithin(&index, &start, 30, 1, rows);
-    try std.testing.expectEqual(@as(usize, 10), index);
-    try std.testing.expectEqual(@as(usize, 1), start);
-    index = 0;
-    start = 0;
-    for (0..6) |_| advanceSelectionWithin(&index, &start, 30, 1, default_max_picker_rows);
-    try std.testing.expectEqual(@as(usize, 1), start);
-}
-
-test "a window set for six rows moves from the three rows a short terminal draws" {
-    var index: usize = 4;
-    var start = updateEdgeStart(0, 10, index, 6);
-    try std.testing.expectEqual(@as(usize, 0), start);
-    try std.testing.expectEqual(@as(usize, 2), updateEdgeStart(start, 10, index, 3));
-    advanceSelectionWithin(&index, &start, 10, -1, 3);
-    try std.testing.expectEqual(@as(usize, 3), index);
-    try std.testing.expectEqual(@as(usize, 2), start);
-}
-
-test "edge window start lets selection move back up before reverse scrolling" {
-    const rows: u16 = 6;
-
-    var start = updateEdgeStart(0, 11, 5, rows);
-    try std.testing.expectEqual(@as(usize, 0), start);
-    try std.testing.expectEqual(@as(usize, 5), 5 - start);
-
-    start = updateEdgeStart(start, 11, 6, rows);
-    try std.testing.expectEqual(@as(usize, 1), start);
-    try std.testing.expectEqual(@as(usize, 5), 6 - start);
-
-    start = updateEdgeStart(start, 11, 5, rows);
-    try std.testing.expectEqual(@as(usize, 1), start);
-    try std.testing.expectEqual(@as(usize, 4), 5 - start);
-}
-
-test "a list that overflows gives one row to its more row" {
-    try std.testing.expectEqual(@as(u16, 5), visibleRowsWithMore(40, 6));
-    try std.testing.expectEqual(@as(u16, 6), visibleRowsWithMore(6, 6));
-    try std.testing.expectEqual(@as(u16, 3), visibleRowsWithMore(3, 6));
-    try std.testing.expectEqual(@as(u16, 1), visibleRowsWithMore(40, 1));
 }

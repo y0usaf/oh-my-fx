@@ -91,35 +91,3 @@ pub fn waitLimitMs() u64 {
     const raw = io_mod.getenv("FX_TEST_SUBAGENT_START_WAIT_MS") orelse return default_wait_limit_ms;
     return std.fmt.parseInt(u64, raw, 10) catch default_wait_limit_ms;
 }
-
-test "a test build holds a work's start and sets the wait limit only through its hooks" {
-    try std.testing.expect(!armed());
-    var cancel = std.atomic.Value(bool).init(false);
-    holdStart("child", &cancel);
-    try std.testing.expectEqual(@as(u32, 0), holds.load(.seq_cst));
-    try std.testing.expectEqual(default_wait_limit_ms, waitLimitMs());
-    test_wait_limit_ms = 25;
-    defer test_wait_limit_ms = null;
-    try std.testing.expectEqual(@as(u64, 25), waitLimitMs());
-    try std.testing.expect(test_failed_start_ended == null);
-    failedStartEnded("child");
-    try std.testing.expect(!spawnFails());
-    test_fail_spawn = true;
-    defer test_fail_spawn = false;
-    try std.testing.expect(spawnFails());
-}
-
-test "a test build fails the save of a waiting message's work only through its hook" {
-    try std.testing.expect(!nextWorkFails());
-    test_fail_next_work = true;
-    defer test_fail_next_work = false;
-    try std.testing.expect(nextWorkFails());
-}
-
-test "a test build fails the queueing of a leftover message only through its hook" {
-    try std.testing.expect(!leftoverInsertFails(0));
-    test_fail_leftover_at = 1;
-    defer test_fail_leftover_at = null;
-    try std.testing.expect(!leftoverInsertFails(0));
-    try std.testing.expect(leftoverInsertFails(1));
-}

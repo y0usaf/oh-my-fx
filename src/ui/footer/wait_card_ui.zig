@@ -1,8 +1,6 @@
 const std = @import("std");
 const wait_card = @import("../../core/agent/wait_card.zig");
-const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const vt_emulator = @import("../../core/terminal/engine.zig");
 const ui_render = @import("../render.zig");
 const row_text = @import("row_text.zig");
 
@@ -64,67 +62,4 @@ fn appendTerminalSafe(alloc: Allocator, row: *std.ArrayList(u8), raw: []const u8
     const safe = try alloc.print("{f}", .{text_utils.terminalSafe(raw)});
     defer alloc.free(safe);
     try row_text.appendClipped(alloc, row, safe, width);
-}
-
-test "wait card: the rows name the subagent and the reason, number every choice, and keep an escape out of the screen" {
-    const alloc = std.testing.allocator;
-    var card: wait_card.WaitCardPrompt = .{};
-    card.kind = .sign_in;
-    card.name_len = 6;
-    @memcpy(card.name[0..6], "signer");
-    card.reason_len = 15;
-    @memcpy(card.reason[0..15], "Sign-in expired");
-    card.detail_len = 10;
-    @memcpy(card.detail[0..10], "waiting 1s");
-
-    var grid = try vt_emulator.Grid.init(alloc, 80, rowCount(&card, 40));
-    defer grid.deinit();
-    const rows = rowCount(&card, 40);
-    var row_index: u16 = 0;
-    while (row_index < rows) : (row_index += 1) {
-        var row = try composeRow(alloc, &card, row_index, 80);
-        defer row.deinit(alloc);
-        try grid.feed(row.items);
-        if (row_index + 1 < rows) try grid.feed("\r\n");
-    }
-
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(alloc);
-    try grid.rowTextTrimmed(1, &text);
-    try std.testing.expectEqualStrings("  \u{26a0} signer: Sign-in expired", text.items);
-    text.clearRetainingCapacity();
-    try grid.rowTextTrimmed(2, &text);
-    try std.testing.expectEqualStrings("  waiting 1s", text.items);
-    text.clearRetainingCapacity();
-    try grid.rowTextTrimmed(4, &text);
-    try std.testing.expectEqualStrings("  \u{25b8} 1 Retry", text.items);
-    text.clearRetainingCapacity();
-    try grid.rowTextTrimmed(5, &text);
-    try std.testing.expectEqualStrings("    2 Sign in", text.items);
-    text.clearRetainingCapacity();
-    try grid.rowTextTrimmed(8, &text);
-    try std.testing.expectEqualStrings("    5 Stop signer", text.items);
-    text.clearRetainingCapacity();
-    try grid.rowTextTrimmed(9, &text);
-    try std.testing.expectEqualStrings("  \u{2191}\u{2193} choose   enter run   esc cancel this turn   type after you choose", text.items);
-
-    var hostile: wait_card.WaitCardPrompt = .{};
-    hostile.kind = .rejected;
-    const name = "evil\x1b[2Jname";
-    hostile.name_len = name.len;
-    @memcpy(hostile.name[0..name.len], name);
-    const reason = "refused";
-    hostile.reason_len = reason.len;
-    @memcpy(hostile.reason[0..reason.len], reason);
-    var row = try composeRow(alloc, &hostile, 0, 80);
-    defer row.deinit(alloc);
-    try std.testing.expect(std.mem.findScalar(u8, row.items, 0x1b) != null);
-    var safe_grid = try vt_emulator.Grid.init(alloc, 80, 1);
-    defer safe_grid.deinit();
-    try safe_grid.feed(row.items);
-    text.clearRetainingCapacity();
-    try safe_grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(text_utils.isTerminalSafe(text.items));
-    try std.testing.expect(display_width.visibleWidth(text.items) > 0);
-    try std.testing.expect(std.mem.find(u8, text.items, "evil") != null);
 }

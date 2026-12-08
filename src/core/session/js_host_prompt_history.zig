@@ -119,17 +119,3 @@ fn clearWorkspace(
         return error.PromptHistoryHostFailure;
     }
 }
-
-test "a host's prompt history reads each prompt only from a JSON string" {
-    const alloc = std.testing.allocator;
-    const entries = try loadedEntries(alloc, "[\"first\",\"caf\\u00e9\"]");
-    defer {
-        for (entries) |entry| alloc.free(entry.text);
-        alloc.free(entries);
-    }
-    try std.testing.expectEqual(@as(usize, 2), entries.len);
-    try std.testing.expectEqualStrings("caf\u{e9}", entries[1].text);
-    for ([_][]const u8{ "[[255]]", "[[27,91,50,74]]", "[\"ok\",[72,105]]" }) |raw| {
-        try std.testing.expectError(error.UnexpectedToken, loadedEntries(alloc, raw));
-    }
-}

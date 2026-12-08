@@ -54,34 +54,6 @@ fn objectPath(root: std.json.Value, keys: []const []const u8) ?std.json.Value {
     return if (value == .object) value else null;
 }
 
-test "a provider 413 behind a Gateway fallback reports a size rejection" {
-    const alloc = std.testing.allocator;
-    const default_route =
-        \\{"error":{"message":"Bad Request","type":"AI_APICallError","param":{"statusCode":400}},
-        \\"providerMetadata":{"gateway":{"routing":{"resolvedProvider":"anthropic","modelAttemptCount":1,
-        \\"modelAttempts":[{"canonicalSlug":"anthropic/claude-haiku-4.5","success":false,"providerAttempts":[
-        \\{"provider":"anthropic","success":false,"error":"Payload Too Large","statusCode":413},
-        \\{"provider":"bedrock","success":false,"error":"Input is too long.","statusCode":400},
-        \\{"provider":"vertexAnthropic","success":false,"error":"Bad Request","statusCode":400}]}]}}}}
-    ;
-    const vertex_only =
-        \\{"error":{"message":"Bad Request","type":"AI_APICallError"},
-        \\"providerMetadata":{"gateway":{"routing":{"modelAttempts":[{"providerAttempts":[
-        \\{"provider":"vertexAnthropic","success":false,"error":"Bad Request","statusCode":400}]}]}}}}
-    ;
-    const bedrock_only =
-        \\{"error":{"message":"Input is too long."},
-        \\"providerMetadata":{"gateway":{"routing":{"modelAttempts":[{"providerAttempts":[
-        \\{"provider":"bedrock","success":false,"error":"Input is too long.","statusCode":400}]}]}}}}
-    ;
-    try std.testing.expect(providerRejectedRequestSize(alloc, default_route));
-    try std.testing.expect(!providerRejectedRequestSize(alloc, vertex_only));
-    try std.testing.expect(!providerRejectedRequestSize(alloc, bedrock_only));
-    try std.testing.expect(!providerRejectedRequestSize(alloc, "AI_APICallError: Bad Request"));
-    try std.testing.expect(!providerRejectedRequestSize(alloc, "{\"providerMetadata\":{\"gateway\":{\"routing\":{\"modelAttempts\":[{\"providerAttempts\":[{\"statusCode\":\"413\"}]}]}}}}"));
-    try std.testing.expect(!providerRejectedRequestSize(alloc, "{\"providerMetadata\":[]}"));
-}
-
 pub fn collect(alloc: Allocator, payload: []const u8, err_body: ?[]const u8) FailureDiagnostics {
     return .{
         .schema = if (err_body) |body| gateway_error_format.formatSchemaDiagnostic(alloc, body) catch null else null,

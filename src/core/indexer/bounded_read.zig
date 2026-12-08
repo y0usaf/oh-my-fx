@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
@@ -64,84 +63,6 @@ fn readSized(alloc: Allocator, file: std.Io.File, max_bytes: usize) Allocator.Er
         return null;
     }
     return .{ .content = try alloc.realloc(buffer, read) };
-}
-
-test "bounded reads return content, missing, oversize and non-regular outcomes" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "small", .data = "abc" });
-    try tmp.dir.createDirPath(std.testing.io, "dir");
-
-    const small = try readAt(alloc, tmp.dir, "small", 3);
-    defer alloc.free(small.content);
-    try std.testing.expectEqualStrings("abc", small.content);
-    try std.testing.expect(try readAt(alloc, tmp.dir, "absent", 16) == .missing);
-    try std.testing.expectEqualStrings("too_large", (try readAt(alloc, tmp.dir, "small", 2)).unavailable);
-    try std.testing.expect(try readAt(alloc, tmp.dir, "dir", 16) == .unavailable);
-
-    tmp.dir.symLink(std.testing.io, "small", "link", .{}) catch return error.SkipZigTest;
-    try std.testing.expect(try readAt(alloc, tmp.dir, "link", 16) == .unavailable);
-    try std.testing.expect(try readAbsolute(alloc, "relative", 16) == .unavailable);
-}
-
-test "bounded reads allocate the file's size, not a stream buffer" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "small", .data = "0123456789" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty", .data = "" });
-    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    const alloc = counting.allocator();
-
-    const small = try readAt(alloc, tmp.dir, "small", 1024 * 1024);
-    defer alloc.free(small.content);
-    try std.testing.expectEqualStrings("0123456789", small.content);
-    try std.testing.expect(counting.allocated_bytes <= 64);
-
-    const empty = try readAt(alloc, tmp.dir, "empty", 1024 * 1024);
-    defer alloc.free(empty.content);
-    try std.testing.expectEqual(@as(usize, 0), empty.content.len);
-}
-
-test "bounded reads stream a regular file whose stat reports no size" {
-    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    const status = try readUserAbsolute(alloc, "/proc/self/status", 1024 * 1024);
-    defer alloc.free(status.content);
-    try std.testing.expect(std.mem.startsWith(u8, status.content, "Name:"));
-}
-
-test "user reads follow a final symlink to a regular file and still refuse the rest" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "gitconfig", .data = "[core]\n" });
-    try tmp.dir.createDirPath(std.testing.io, "dir");
-    tmp.dir.symLink(std.testing.io, "gitconfig", "linked", .{}) catch return error.SkipZigTest;
-    try tmp.dir.symLink(std.testing.io, "dir", "linked-dir", .{});
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-
-    const linked = try std.Io.Dir.path.join(alloc, &.{ root, "linked" });
-    defer alloc.free(linked);
-    const followed = try readUserAbsolute(alloc, linked, 16);
-    defer alloc.free(followed.content);
-    try std.testing.expectEqualStrings("[core]\n", followed.content);
-    try std.testing.expect(try readAbsolute(alloc, linked, 16) == .unavailable);
-
-    const linked_dir = try std.Io.Dir.path.join(alloc, &.{ root, "linked-dir" });
-    defer alloc.free(linked_dir);
-    try std.testing.expect(try readUserAbsolute(alloc, linked_dir, 16) == .unavailable);
-    try std.testing.expectEqualStrings("too_large", (try readUserAbsolute(alloc, linked, 2)).unavailable);
-    try std.testing.expect(try readUserAbsolute(alloc, "relative", 16) == .unavailable);
-
-    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "fifo" });
-    defer alloc.free(fifo);
-    if (mkfifo(fifo, 0o600) != 0) return error.SkipZigTest;
-    try tmp.dir.symLink(std.testing.io, "fifo", "linked-fifo", .{});
-    const linked_fifo = try std.Io.Dir.path.join(alloc, &.{ root, "linked-fifo" });
-    defer alloc.free(linked_fifo);
-    try std.testing.expect(try readUserAbsolute(alloc, linked_fifo, 16) == .unavailable);
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;

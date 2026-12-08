@@ -22,37 +22,3 @@ pub fn manualCompactionNote(alloc: Allocator, route: stream_provider.Provider, m
         .{ text_utils.terminalSafe(model), hint.sentence() },
     );
 }
-
-const TestRoute = struct {
-    fn stream(_: ?*anyopaque, _: Allocator, _: stream_provider.ModelRequest) anyerror!stream_provider.Result {
-        return error.UnexpectedRequest;
-    }
-    fn openAIOrAnthropic(model: []const u8) bool {
-        return std.mem.startsWith(u8, model, "anthropic/") or std.mem.startsWith(u8, model, "openai/");
-    }
-    const route: stream_provider.Provider = .{ .stream_fn = stream, .from_openai_or_anthropic_fn = openAIOrAnthropic };
-};
-
-test "a manual compaction on an OpenAI or Anthropic model notes that their saved thinking can drop, and how to cancel" {
-    const alloc = std.testing.allocator;
-    const terminal = (try manualCompactionNote(alloc, TestRoute.route, "anthropic/claude-fable-5.2", .escape_key)).?;
-    defer alloc.free(terminal);
-    try std.testing.expectEqualStrings("Compaction can drop the saved thinking of anthropic/claude-fable-5.2, so the next reply may miss some context. Press Esc to cancel.", terminal);
-    const editor = (try manualCompactionNote(alloc, TestRoute.route, "openai/gpt-6.1-sol", .stop_prompt)).?;
-    defer alloc.free(editor);
-    try std.testing.expectEqualStrings("Compaction can drop the saved thinking of openai/gpt-6.1-sol, so the next reply may miss some context. Stop this prompt to cancel.", editor);
-}
-
-test "a manual compaction on another maker's model, or on a route that names no maker, shows no note" {
-    const alloc = std.testing.allocator;
-    try std.testing.expectEqual(@as(?[]u8, null), try manualCompactionNote(alloc, TestRoute.route, "google/gemini-3-flash", .escape_key));
-    const silent: stream_provider.Provider = .{ .stream_fn = TestRoute.stream };
-    try std.testing.expectEqual(@as(?[]u8, null), try manualCompactionNote(alloc, silent, "anthropic/claude-fable-5.2", .escape_key));
-}
-
-test "the note shows a model id that holds control bytes without them" {
-    const alloc = std.testing.allocator;
-    const note = (try manualCompactionNote(alloc, TestRoute.route, "openai/gpt-6.1-sol\x1b[2J", .escape_key)).?;
-    defer alloc.free(note);
-    try std.testing.expect(std.mem.findScalar(u8, note, 0x1b) == null);
-}

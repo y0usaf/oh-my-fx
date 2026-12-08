@@ -2,6 +2,8 @@
 
 Instructions for AI coding agents working with this codebase.
 
+This fork has no tests and no CI. `scripts/strip_tests.py` removes them, and `scripts/sync-upstream.sh` runs it on every upstream sync. Where the sections below mention tests, fuzz targets, TLA+ models, CI checks, or PGSO qualification, they describe upstream fx: verify a change by building it and running `./zig-out/bin/fx`.
+
 ## Rules
 
 Read `RULES.md` before any change, and cite its IDs. It wins over this file. Do not edit it unless @fazxes asks.

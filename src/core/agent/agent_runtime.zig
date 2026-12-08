@@ -52,30 +52,3 @@ pub const CompactorCaller = @import("runtime/text_completion.zig").CompactorCall
 pub const persistedStatusForCurrentFxLocalResult = runtime_execution_memory.persistedStatusForCurrentFxLocalResult;
 pub const classifyProviderExecutedResultStatus = runtime_execution_memory.classifyProviderExecutedResultStatus;
 pub const normalizeAssistantTextForDisplay = runtime_assistant_stream.normalizeAssistantTextForDisplay;
-
-test {
-    _ = @import("runtime/observation.zig");
-    _ = @import("runtime/gateway_step.zig");
-    _ = @import("stream_provider.zig");
-    _ = @import("../compactor/compactor.zig");
-    _ = @import("runtime/parallel_execution.zig");
-    _ = @import("runtime/tests/gateway_flow.zig");
-    _ = @import("runtime/tests/tool_flow.zig");
-    _ = @import("runtime/tests/interruption_flow.zig");
-    _ = @import("runtime/tests/finalization_flow.zig");
-    _ = @import("runtime/tests/assistant_tail_flow.zig");
-    _ = @import("runtime/agent.zig");
-    _ = @import("runtime/cache_warming.zig");
-    _ = @import("runtime/cache_warmer.zig");
-    _ = @import("runtime/config.zig");
-    _ = @import("runtime/finalization.zig");
-    _ = @import("runtime/model_call_record.zig");
-    _ = @import("runtime/orchestrator.zig");
-    _ = @import("runtime/output_limit.zig");
-    _ = @import("runtime/resend_strategy.zig");
-    _ = @import("runtime/request_recovery.zig");
-    _ = @import("runtime/request_image_budget.zig");
-    _ = @import("runtime/telemetry.zig");
-    _ = @import("runtime/text_completion.zig");
-    _ = @import("runtime/vision_contracts.zig");
-}

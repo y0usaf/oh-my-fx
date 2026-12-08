@@ -30,34 +30,3 @@ fn hasDotDotSegment(path: []const u8) bool {
     }
     return false;
 }
-
-test "resolve handles relative, bare, and absolute programs across bases and refuses .. escapes" {
-    const alloc = std.testing.allocator;
-    const link_base = "/tmp/fx-home/mods/glm";
-    const pinned_base = "/tmp/fx-home/mods/.store/glm-0123456789abcdef";
-
-    const rel_link = try resolve(alloc, "bin/helper", link_base);
-    defer alloc.free(rel_link);
-    try std.testing.expectEqualStrings("/tmp/fx-home/mods/glm/bin/helper", rel_link);
-
-    const dot_pinned = try resolve(alloc, "./bin/helper", pinned_base);
-    defer alloc.free(dot_pinned);
-    try std.testing.expectEqualStrings("/tmp/fx-home/mods/.store/glm-0123456789abcdef/bin/helper", dot_pinned);
-
-    const bare = try resolve(alloc, "node", pinned_base);
-    defer alloc.free(bare);
-    try std.testing.expectEqualStrings("node", bare);
-
-    const abs = try resolve(alloc, "/usr/local/bin/node", pinned_base);
-    defer alloc.free(abs);
-    try std.testing.expectEqualStrings("/usr/local/bin/node", abs);
-
-    try std.testing.expectError(error.InvalidProgram, resolve(alloc, "bin/helper", null));
-    const bare_no_base = try resolve(alloc, "node", null);
-    defer alloc.free(bare_no_base);
-    try std.testing.expectEqualStrings("node", bare_no_base);
-
-    for ([_][]const u8{ "", "../outside", "bin/../../outside", "bin/..", "./../outside", "bin/", "..", ".", "bin\x00x" }) |bad| {
-        try std.testing.expectError(error.InvalidProgram, resolve(alloc, bad, pinned_base));
-    }
-}

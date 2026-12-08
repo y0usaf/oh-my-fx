@@ -113,14 +113,3 @@ fn labelColumnWidth(projection: Projection) usize {
     for (projection.levels) |*level| widest = @max(widest, display_width.visibleWidth(level.displayLabel()));
     return widest;
 }
-
-test "effort menu draws the model id's escape bytes as text" {
-    const alloc = std.testing.allocator;
-    const levels = [_]@import("../../core/shared/types.zig").ReasoningEffort{.auto};
-    const projection: Projection = .{ .active = true, .model = "acme/\x1b[31mred\x1b]0;owned\x07", .levels = &levels };
-    var header = try composeEffortMenuRow(alloc, projection, 0, 80, menuRowCount(projection, 8));
-    defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "\x1b[31m") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "\x07") == null);
-    try std.testing.expect(std.mem.find(u8, header.items, "acme/\\x1b[31mred") != null);
-}

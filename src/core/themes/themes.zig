@@ -3,7 +3,6 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const shared_theme = @import("../shared/theme.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const io_mod = @import("../shared/io.zig");
 const source = @import("source.zig");
 const catalog = @import("catalog.zig");
 
@@ -172,101 +171,4 @@ pub fn fallbackNotice(alloc: std.mem.Allocator, origin: Origin, name: []const u8
     const wrote = writeFallbackNotice(&out.writer, origin, name, resolved, kept) catch return error.OutOfMemory;
     if (!wrote) return null;
     return try out.toOwnedSlice();
-}
-
-test "theme values read the reserved words in any case and keep every other name" {
-    try std.testing.expect(parseValue("") == null);
-    try std.testing.expect(parseValue("off").? == .off);
-    try std.testing.expect(parseValue("OFF").? == .off);
-    try std.testing.expect(parseValue("Fx").? == .fx);
-    try std.testing.expect(parseValue("light").? == .light);
-    try std.testing.expect(parseValue("Dark").? == .dark);
-    try std.testing.expectEqualStrings("cursor-dark", parseValue("cursor-dark").?.named);
-    try std.testing.expectEqualStrings("off", parseValue("OFF").?.text());
-    try std.testing.expectEqualStrings("geist", parseValue("geist").?.text());
-    for (reserved_values) |word| try std.testing.expect(parseValue(word).? != .named);
-    for (shared_theme.named_themes) |named| try std.testing.expect(parseValue(named.name).? == .named);
-}
-
-test "a theme fx cannot show says why and how to fix it, by where its name came from" {
-    const alloc = std.testing.allocator;
-    const Case = struct { origin: Origin, name: []const u8, resolved: Resolved, want: ?[]const u8 };
-    const cases = [_]Case{
-        .{ .origin = .settings, .name = "geist", .resolved = .missing, .want = "settings.json names geist, which this fx doesn't have, so fx uses its own colors · pick one with /theme, or run fx config set theme fx" },
-        .{ .origin = .env, .name = "typo", .resolved = .missing, .want = "FX_THEME names typo, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists" },
-        .{ .origin = .settings, .name = "mine", .resolved = .{ .broken = .init(.not_json, "mine", null) }, .want = "settings.json names mine, but ~/.fx/themes/mine.json is not valid JSON, so fx uses its own colors · fix the file, or pick another with /theme" },
-        .{ .origin = .settings, .name = "cursor-dark", .resolved = .{ .broken = .init(.too_large, "cursor-light", null) }, .want = "settings.json names cursor-dark, but ~/.fx/themes/cursor-light.json is over 1 MB, so fx uses its own colors · fix the file, or pick another with /theme" },
-        .{ .origin = .env, .name = "ocean", .resolved = .{ .broken = .init(.not_a_theme, "ocean", "oceanpack") }, .want = "FX_THEME names ocean, but mod oceanpack's ocean.json is not a theme fx can read, so fx uses its own colors · fix the file, or unset FX_THEME" },
-        .{ .origin = .settings, .name = "clash", .resolved = .{ .broken = .init(.in_two_mods, "clash", null) }, .want = "settings.json names clash, but more than one mod has it, so fx uses its own colors · pick another with /theme" },
-        .{ .origin = .settings, .name = "\x1b]0;x\x07", .resolved = .missing, .want = "settings.json names \\x1b]0;x\\x07, which this fx doesn't have, so fx uses its own colors · pick one with /theme, or run fx config set theme fx" },
-        .{ .origin = .settings, .name = "geist", .resolved = .other_mode, .want = null },
-    };
-    const kept = try fallbackNotice(alloc, .settings, "geist", &.missing, "cursor-dark");
-    defer alloc.free(kept.?);
-    try std.testing.expectEqualStrings("settings.json names geist, which this fx doesn't have, so fx keeps cursor-dark · pick one with /theme, or run fx config set theme fx", kept.?);
-    for (cases) |case| {
-        const got = try fallbackNotice(alloc, case.origin, case.name, &case.resolved, null);
-        defer if (got) |text| alloc.free(text);
-        if (case.want) |want| {
-            try std.testing.expectEqualStrings(want, got.?);
-        } else {
-            try std.testing.expect(got == null);
-        }
-    }
-}
-
-test "the choices name the reserved words and every theme that loads" {
-    var list = try catalog.scan(std.testing.allocator, .{}, null, null);
-    defer list.deinit();
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    try writeChoices(&out.writer, &list);
-    try std.testing.expectEqualStrings("off, fx, light, dark, geist, breadbin, dotmatrix, or beige", out.written());
-}
-
-test {
-    _ = source;
-    _ = catalog;
-}
-
-test "the theme that shows is the active one, or none when the active name does not load" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = io_mod.getIo();
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-    try tmp.dir.createDirPath(io, ".fx/themes");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/half.json", .data = "{ \"type\": \"dark\", \"colors\": " });
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("HOME", home);
-    io_mod.setEnvironMap(&env);
-    defer io_mod.resetEnvironForTest();
-    defer shared_theme.setSource(null, .none);
-
-    shared_theme.setSource(null, .none);
-    try std.testing.expectEqualStrings("fx", (try shownValue(alloc, false)).?);
-    shared_theme.setSource(null, .off);
-    try std.testing.expectEqualStrings("off", (try shownValue(alloc, false)).?);
-    shared_theme.setSource("geist", .none);
-    try std.testing.expectEqualStrings("geist", (try shownValue(alloc, false)).?);
-    shared_theme.setSource("nope", .none);
-    try std.testing.expect(try shownValue(alloc, false) == null);
-    shared_theme.setSource("half", .none);
-    try std.testing.expect(try shownValue(alloc, false) == null);
-}
-
-test "the /theme list marks a named theme current only while it shows" {
-    defer shared_theme.setSource(null, .none);
-    shared_theme.setSource(null, .none);
-    try std.testing.expectEqualStrings("fx", markedValue());
-    shared_theme.setSource(null, .off);
-    try std.testing.expectEqualStrings("off", markedValue());
-    shared_theme.setSource("pair-dark", .none);
-    try std.testing.expectEqualStrings("", markedValue());
-    shared_theme.noteSourceShown(true);
-    try std.testing.expectEqualStrings("pair-dark", markedValue());
-    shared_theme.noteSourceShown(false);
-    try std.testing.expectEqualStrings("", markedValue());
 }

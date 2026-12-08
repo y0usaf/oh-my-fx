@@ -24,28 +24,3 @@ pub fn matches(expected: []const u8, bytes: []const u8) bool {
     const actual = hexDigest(bytes);
     return std.crypto.timing_safe.eql([hex_len]u8, actual, expected[0..hex_len].*);
 }
-
-test "hexDigest of abc is the standard SHA-256 vector" {
-    try std.testing.expectEqualStrings(
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-        &hexDigest("abc"),
-    );
-}
-
-test "isHexDigest takes exactly 64 lowercase hex digits" {
-    try std.testing.expect(isHexDigest(&hexDigest("abc")));
-    try std.testing.expect(!isHexDigest("ba7816bf"));
-    try std.testing.expect(!isHexDigest("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"));
-    try std.testing.expect(!isHexDigest("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ag"));
-    try std.testing.expect(!isHexDigest(""));
-}
-
-test "matches accepts the digest of the same bytes and nothing else" {
-    const digest = hexDigest("token-one");
-    try std.testing.expect(matches(&digest, "token-one"));
-    try std.testing.expect(!matches(&digest, "token-two"));
-    try std.testing.expect(!matches("not-a-digest", "token-one"));
-    var upper = digest;
-    upper[0] = 'F';
-    try std.testing.expect(!matches(&upper, "token-one"));
-}

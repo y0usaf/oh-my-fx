@@ -1,4 +1,3 @@
-const std = @import("std");
 const activity_runtime = @import("activity_runtime.zig");
 const types = @import("../shared/types.zig");
 
@@ -142,74 +141,4 @@ fn store_label(buffer: []u8, len: *usize, label: []const u8) void {
         return;
     }
     len.* = label.len;
-}
-
-const testText = types.testRecoveryText;
-
-fn expectLabel(state: *const State, label: []const u8, short: ?[]const u8, tone: activity_runtime.ActivityProjection.Tone) !void {
-    switch (state.projection().?) {
-        .turn_thinking => |projection| {
-            try std.testing.expectEqualStrings(label, projection.label);
-            if (short) |expected| {
-                try std.testing.expectEqualStrings(expected, projection.short_label.?);
-            } else {
-                try std.testing.expect(projection.short_label == null);
-            }
-            try std.testing.expectEqual(tone, projection.tone);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
-}
-
-test "worker status shows the recovery module's text behind the sign its kind calls for" {
-    var state: State = .none;
-    state.set_route_recovery(.{
-        .kind = .waiting,
-        .text = testText("Connection lost · retrying in 4s (try 3) · 12s"),
-        .attempt = 2,
-    });
-    try expectLabel(&state, "⚠ Connection lost · retrying in 4s (try 3) · 12s", null, .warning);
-
-    state.set_route_recovery(.{
-        .kind = .retrying,
-        .text = testText("Connection lost · retrying (try 2) · 14s"),
-        .attempt = 2,
-    });
-    try expectLabel(&state, "• Connection lost · retrying (try 2) · 14s", null, .live);
-
-    state.set_route_recovery(.{
-        .kind = .need_user,
-        .need = .content_filter,
-        .text = testText("Blocked by the content filter · press Esc and rephrase"),
-        .short = testText("Blocked by content filter · Esc, then rephrase"),
-    });
-    try expectLabel(
-        &state,
-        "⚠ Blocked by the content filter · press Esc and rephrase",
-        "⚠ Blocked by content filter · Esc, then rephrase",
-        .warning,
-    );
-
-    try std.testing.expect(state.clear_route_recovery());
-    try std.testing.expect(state.projection() == null);
-}
-
-test "worker status keeps fx's wording for terminal outcomes" {
-    var state: State = .none;
-    state.set_route_recovery(.{
-        .kind = .terminal_provider_error,
-        .attempt = 3,
-        .cause = .response_interrupted,
-    });
-    try expectLabel(&state, "⚠ Response ended early · stopped after 3 attempts", null, .danger);
-}
-
-test "worker status API state is sticky until explicitly cleared" {
-    var state: State = .none;
-    state.set_api("⚠ API access denied · HTTP 403 · Provider: wafer", .danger);
-
-    try std.testing.expect(!state.clear_route_recovery());
-    try expectLabel(&state, "⚠ API access denied · HTTP 403 · Provider: wafer", null, .danger);
-    try std.testing.expect(state.clear());
-    try std.testing.expect(state.projection() == null);
 }

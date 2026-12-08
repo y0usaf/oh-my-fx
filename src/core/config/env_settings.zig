@@ -118,28 +118,6 @@ pub fn collect(arena: Allocator, provider: model_provider.ProviderId) ![]Overrid
     return list.toOwnedSlice(arena);
 }
 
-test "FX_SOUND presets and FX_AUTO_UPGRADE read the words fx accepts" {
-    try std.testing.expectEqual(SoundPreset.max, soundPreset(" MAX\n").?);
-    try std.testing.expectEqual(SoundPreset.off, soundPreset("0").?);
-    try std.testing.expectEqual(SoundPreset.off, soundPreset("Off").?);
-    try std.testing.expectEqual(SoundPreset.on, soundPreset("yes").?);
-    try std.testing.expect(soundPreset("  ") == null);
-    try std.testing.expect(autoUpgradeOff("0") and autoUpgradeOff("FALSE"));
-    try std.testing.expect(!autoUpgradeOff("1") and !autoUpgradeOff("no"));
-}
-
-test "a test switch is on for any value but blank, 0, or false" {
-    try std.testing.expect(!testSwitchOn(null));
-    try std.testing.expect(!testSwitchOn(""));
-    try std.testing.expect(!testSwitchOn(" \t"));
-    try std.testing.expect(!testSwitchOn("0"));
-    try std.testing.expect(!testSwitchOn("false"));
-    try std.testing.expect(!testSwitchOn("FALSE"));
-    try std.testing.expect(testSwitchOn("1"));
-    try std.testing.expect(testSwitchOn("yes"));
-    try std.testing.expect(testSwitchOn(" 1\n"));
-}
-
 var test_empty_environ: ?*std.process.Environ.Map = null;
 
 pub fn emptyTestEnviron() !*const std.process.Environ.Map {
@@ -148,43 +126,4 @@ pub fn emptyTestEnviron() !*const std.process.Environ.Map {
     map.* = .init(std.heap.page_allocator);
     test_empty_environ = map;
     return map;
-}
-
-test "collect shows each set override as the setting fx uses, and skips ignored values" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const restore = io_mod.environMap() orelse try emptyTestEnviron();
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    for ([_][2][]const u8{
-        .{ "FX_PROVIDER", "codex" },
-        .{ "FX_MODEL", " gpt-test " },
-        .{ "FX_MAX_AGENT_STEPS", "12" },
-        .{ "FX_AUTO_COMPACT_PERCENT", "5" },
-        .{ "FX_PERMISSION_MODE", "yolo" },
-        .{ "FX_SOUND", "max" },
-        .{ "FX_AUTO_UPGRADE", "1" },
-    }) |entry| try env.put(entry[0], entry[1]);
-    io_mod.setEnvironMap(&env);
-    defer io_mod.setEnvironMap(restore);
-
-    const found = try collect(arena.allocator(), .gateway);
-    const expected = [_]struct { variable: []const u8, key: []const u8 }{
-        .{ .variable = "FX_PROVIDER", .key = "provider" },
-        .{ .variable = "FX_MODEL", .key = "models.codex" },
-        .{ .variable = "FX_PERMISSION_MODE", .key = "permission_mode" },
-        .{ .variable = "FX_MAX_AGENT_STEPS", .key = "max_agent_steps" },
-        .{ .variable = "FX_SOUND", .key = "sound.turn_end" },
-        .{ .variable = "FX_SOUND", .key = "sound.attention_required" },
-        .{ .variable = "FX_SOUND", .key = "sound.max" },
-    };
-    try std.testing.expectEqual(expected.len, found.len);
-    for (expected, found) |want, got| {
-        try std.testing.expectEqualStrings(want.variable, got.variable);
-        try std.testing.expectEqualStrings(want.key, got.key);
-    }
-    try std.testing.expectEqualStrings("gpt-test", found[1].value.string);
-    try std.testing.expectEqualStrings("full-access", found[2].value.string);
-    try std.testing.expectEqual(@as(i64, 12), found[3].value.integer);
-    try std.testing.expect(found[6].value.bool);
 }

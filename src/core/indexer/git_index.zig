@@ -1,6 +1,5 @@
 const std = @import("std");
 const bounded_read = @import("bounded_read.zig");
-const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -199,99 +198,4 @@ fn appendVarint(alloc: Allocator, out: *std.ArrayList(u8), value: usize) !void {
         buffer[pos] = @intCast(0x80 | (remaining & 0x7f));
     }
     try out.appendSlice(alloc, buffer[pos..]);
-}
-
-fn expectPaths(outcome: Outcome, expected: []const []const u8, gitlinks: []const []const u8) !void {
-    const index = switch (outcome) {
-        .index => |value| value,
-        else => return error.TestExpectedIndex,
-    };
-    try std.testing.expectEqual(expected.len, index.entries.len);
-    for (expected, index.entries) |want, entry| {
-        try std.testing.expectEqualStrings(want, entry.path);
-        var is_link = false;
-        for (gitlinks) |link| is_link = is_link or std.mem.eql(u8, link, want);
-        try std.testing.expectEqual(is_link, entry.gitlink);
-    }
-}
-
-test "index reader handles versions 2 to 4, both hash formats, gitlinks and unmerged paths" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const entries = [_]TestEntry{
-        .{ .path = "a.txt" },
-        .{ .path = "conflict", .stage = 1 },
-        .{ .path = "conflict", .stage = 2 },
-        .{ .path = "conflict", .stage = 3 },
-        .{ .path = "dir/deep/file.zig", .mode = 0o100755 },
-        .{ .path = "dir/deep/link", .mode = 0o120000 },
-        .{ .path = "mod", .mode = 0o160000 },
-    };
-    const expected = [_][]const u8{ "a.txt", "conflict", "dir/deep/file.zig", "dir/deep/link", "mod" };
-    for ([_]u32{ 2, 3, 4 }) |version| {
-        for ([_]HashFormat{ .sha1, .sha256 }) |hash| {
-            const data = try buildForTest(arena, version, hash, &entries, "TREE\x00\x00\x00\x02ab");
-            try expectPaths(try parse(arena, data, hash), &expected, &.{"mod"});
-        }
-    }
-}
-
-test "read leaves the index bytes to the caller and frees them when the index is unusable" {
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const good = try buildForTest(arena, 2, .sha1, &.{.{ .path = "a.txt" }}, "");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "good", .data = good });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad", .data = "not an index" });
-    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
-
-    const outcome = try read(arena, alloc, try std.Io.Dir.path.join(arena, &.{ root, "good" }), .sha1);
-    const index = switch (outcome) {
-        .index => |value| value,
-        else => return error.TestExpectedIndex,
-    };
-    defer alloc.free(index.data);
-    try expectPaths(outcome, &.{"a.txt"}, &.{});
-    try std.testing.expectEqual(good.len, index.data.len);
-
-    try std.testing.expect(try read(arena, alloc, try std.Io.Dir.path.join(arena, &.{ root, "bad" }), .sha1) == .unavailable);
-}
-
-test "index reader rejects truncated, hostile and unsupported indexes" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const entries = [_]TestEntry{ .{ .path = "a.txt" }, .{ .path = "b/c.txt" } };
-    const good = try buildForTest(arena, 2, .sha1, &entries, "");
-    try expectPaths(try parse(arena, good, .sha1), &.{ "a.txt", "b/c.txt" }, &.{});
-
-    for (0..good.len - 1) |len| {
-        try std.testing.expect(try parse(arena, good[0..len], .sha1) != .index);
-    }
-    var bad_signature = try arena.dupe(u8, good);
-    bad_signature[0] = 'X';
-    try std.testing.expectEqualStrings("index_signature", (try parse(arena, bad_signature, .sha1)).unavailable);
-    var bad_version = try arena.dupe(u8, good);
-    std.mem.writeInt(u32, bad_version[4..8], 9, .big);
-    try std.testing.expectEqualStrings("index_version", (try parse(arena, bad_version, .sha1)).unavailable);
-    var huge_count = try arena.dupe(u8, good);
-    std.mem.writeInt(u32, huge_count[8..12], std.math.maxInt(u32), .big);
-    try std.testing.expectEqualStrings("index_truncated", (try parse(arena, huge_count, .sha1)).unavailable);
-
-    const split = try buildForTest(arena, 2, .sha1, &entries, "link\x00\x00\x00\x00");
-    try std.testing.expectEqualStrings("index_split", (try parse(arena, split, .sha1)).unavailable);
-    const sparse = try buildForTest(arena, 2, .sha1, &entries, "sdir\x00\x00\x00\x00");
-    try std.testing.expectEqualStrings("index_sparse", (try parse(arena, sparse, .sha1)).unavailable);
-    const oversized_extension = try buildForTest(arena, 2, .sha1, &entries, "TREE\x7f\xff\xff\xff");
-    try std.testing.expectEqualStrings("index_truncated", (try parse(arena, oversized_extension, .sha1)).unavailable);
-
-    const v4 = try buildForTest(arena, 4, .sha1, &entries, "");
-    var bad_prefix = try arena.dupe(u8, v4);
-    const suffix = std.mem.find(u8, bad_prefix, "b/c.txt").?;
-    bad_prefix[suffix - 1] = 0x7f;
-    try std.testing.expectEqualStrings("index_prefix", (try parse(arena, bad_prefix, .sha1)).unavailable);
 }

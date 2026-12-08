@@ -1,7 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const builtin_tools = @import("tools.zig");
-const modes = @import("modes.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
@@ -64,43 +63,6 @@ fn withTools(tool_set: tool_set_contract.ToolSet, tools: []const tool_dispatch.T
     };
 }
 
-fn functionNamed(projection: tool_projection.EffectiveToolProjection, name: []const u8) ?model_tool_schema.FunctionSchema {
-    for (projection.advertised_functions) |function| {
-        if (std.mem.eql(u8, function.name, name)) return function;
-    }
-    return null;
-}
-
 fn hasProperty(function: model_tool_schema.FunctionSchema, name: []const u8) bool {
     return function.input_schema.hasProperty(name);
-}
-
-test "the default variant is the plain projection, and each runner variant adds only its shell schema" {
-    const alloc = std.testing.allocator;
-    const tool_set = builtin_tools.advertisement_set;
-
-    var direct = try modes.registry.buildModelToolProjection(alloc, tool_set, "auto", .{});
-    defer direct.deinit(alloc);
-    var plain = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", .{}, .{});
-    defer plain.deinit(alloc);
-    try std.testing.expectEqual(direct.advertised_functions.len, plain.advertised_functions.len);
-    for (direct.advertised_functions, plain.advertised_functions) |want, got| {
-        const want_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, want);
-        defer alloc.free(want_json);
-        const got_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, got);
-        defer alloc.free(got_json);
-        try std.testing.expectEqualStrings(want_json, got_json);
-    }
-
-    var runner = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", .{}, .{ .runner = true });
-    defer runner.deinit(alloc);
-    const runner_shell = functionNamed(runner, "shell") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(hasProperty(runner_shell, "runner"));
-    try std.testing.expect(hasProperty(runner_shell, "tty"));
-
-    var process_only = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", .{}, .{ .process_only = true, .runner = true });
-    defer process_only.deinit(alloc);
-    const process_shell = functionNamed(process_only, "shell") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(hasProperty(process_shell, "runner"));
-    try std.testing.expect(!hasProperty(process_shell, "tty"));
 }

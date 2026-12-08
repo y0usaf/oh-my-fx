@@ -12,8 +12,6 @@ const oauth_session = @import("../auth/oauth_session.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const stored_login_testing = @import("../auth/stored_login_testing.zig");
-const raw_answer_testing = @import("../../gateway/raw_answer_testing.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -227,75 +225,4 @@ fn readClockFile(path: []const u8) ?i64 {
     defer file.close(file_io);
     const len = file.readPositionalAll(file_io, &buf, 0) catch return null;
     return std.fmt.parseInt(i64, std.mem.trim(u8, buf[0..len], " \t\r\n"), 10) catch null;
-}
-
-test "a refused /usage sign-in renews only to a newer stored token for the same sign-in" {
-    const alloc = std.testing.allocator;
-    var home: stored_login_testing.StoredLoginHome = undefined;
-    try home.install(alloc);
-    defer home.deinit();
-    try home.store("rotated-token", "team-id", stored_login_testing.far_future_ms);
-
-    const renewed = renewFromStore(null, alloc, .{ .scope = .member, .rejected = "launch-token", .team = "team-id", .account_id = null }).?;
-    defer alloc.free(renewed);
-    try std.testing.expectEqualStrings("rotated-token", renewed);
-    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .member, .rejected = "rotated-token", .team = "team-id", .account_id = null }) == null);
-    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .member, .rejected = "launch-token", .team = "team-other", .account_id = null }) == null);
-    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_key", .team = null, .account_id = null }) == null);
-}
-
-test "the usage label names a login's team only by a valid team name" {
-    var bad_buf: LabelBuffer = undefined;
-    const bad = fromParts(.fx_login, "token", "team_123", "\x1b]2;title\x07", null, &bad_buf).?;
-    try std.testing.expectEqualStrings("team_123 (fx login)", bad.label);
-    var good_buf: LabelBuffer = undefined;
-    const good = fromParts(.fx_login, "token", "team_123", "vercel-labs", null, &good_buf).?;
-    try std.testing.expectEqualStrings("vercel-labs (fx login)", good.label);
-    var neither_buf: LabelBuffer = undefined;
-    const neither = fromParts(.fx_login, "token", "team 123", "\xe2\x80\xaeslug", null, &neither_buf).?;
-    try std.testing.expectEqualStrings("no team (fx login)", neither.label);
-}
-
-test "a clock file given as a relative path is not read" {
-    const env = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ clock_file_env, "relative-clock" }});
-    defer env.deinit();
-    const before = io_mod.milliTimestamp();
-    try std.testing.expect(now(null) >= before);
-}
-
-fn sendUsageAnswer(answer: []const u8) !usage.Response {
-    const alloc = std.testing.allocator;
-    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
-    const base = try server.url(alloc, "");
-    defer alloc.free(base);
-    const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{.{ "FX_GATEWAY_BASE_URL", base }});
-    defer env.deinit();
-    var cancel = std.atomic.Value(bool).init(false);
-    const result = send(alloc, .{ .service = .gateway, .path = "/v1/report", .bearer = "usage-key", .team = null }, &cancel, null);
-    try server.finish();
-    return result;
-}
-
-test "a usage answer cut inside its Content-Length reads as a bad response" {
-    try std.testing.expectError(error.BadResponse, sendUsageAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"results\":[]}"));
-}
-
-test "a usage answer cut inside a chunk reads as a bad response" {
-    try std.testing.expectError(error.BadResponse, sendUsageAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nb\r\n{\"data\":[]}\r\n"));
-}
-
-test "a usage GET that gets no answer still reads as unavailable" {
-    try std.testing.expectError(error.Unavailable, sendUsageAnswer(""));
-}
-
-test "a usage answer larger than the size cap reads as a bad response" {
-    const alloc = std.testing.allocator;
-    const body_len = 2 * 1024 * 1024;
-    const head = try alloc.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body_len});
-    defer alloc.free(head);
-    const answer = try alloc.alloc(u8, head.len + body_len);
-    defer alloc.free(answer);
-    @memcpy(answer[0..head.len], head);
-    @memset(answer[head.len..], 'x');
-    try std.testing.expectError(error.BadResponse, sendUsageAnswer(answer));
 }

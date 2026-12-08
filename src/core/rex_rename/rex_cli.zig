@@ -1,7 +1,6 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
-const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_tree = @import("../execution/process_tree.zig");
 
@@ -163,83 +162,3 @@ const Fake = struct {
         self.tmp.cleanup();
     }
 };
-
-test "a rex call returns its output only when rex exits 0" {
-    var cancel: std.atomic.Value(bool) = .init(false);
-    var ok = try Fake.create("#!/bin/sh\nprintf '%s|' \"$@\"\n");
-    defer ok.deinit();
-    var out: [256]u8 = undefined;
-    const cli: Cli = .{ .rex_path = ok.rex_path, .cancel = &cancel };
-    try testing.expectEqualStrings("session|rename|--|block:1|a b|", cli.capture(&.{ "session", "rename", "--", "block:1", "a b" }, &out).?);
-
-    var failing = try Fake.create("#!/bin/sh\necho partial\nexit 1\n");
-    defer failing.deinit();
-    const bad: Cli = .{ .rex_path = failing.rex_path, .cancel = &cancel };
-    try testing.expect(bad.capture(&.{"ls"}, &out) == null);
-
-    const missing: Cli = .{ .rex_path = "/nonexistent/fx-test/rex", .cancel = &cancel };
-    try testing.expect(missing.capture(&.{"ls"}, &out) == null);
-}
-
-test "a rex call that prints more than the cap is refused" {
-    var cancel: std.atomic.Value(bool) = .init(false);
-    var fake = try Fake.create("#!/bin/sh\nprintf '0123456789'\n");
-    defer fake.deinit();
-    var out: [4]u8 = undefined;
-    const cli: Cli = .{ .rex_path = fake.rex_path, .cancel = &cancel };
-    try testing.expect(cli.capture(&.{"ls"}, &out) == null);
-}
-
-test "a rex call that hangs past its deadline is killed with its group" {
-    var cancel: std.atomic.Value(bool) = .init(false);
-    var fake = try Fake.create("#!/bin/sh\nsleep 30 &\nsleep 30\n");
-    defer fake.deinit();
-    var out: [64]u8 = undefined;
-    const cli: Cli = .{ .rex_path = fake.rex_path, .cancel = &cancel, .deadline_ms = 200 };
-    const started = io_mod.awakeMilliTimestamp();
-    try testing.expect(cli.capture(&.{"ls"}, &out) == null);
-    try testing.expect(io_mod.awakeMilliTimestamp() - started < 10_000);
-}
-
-test "a rex call that closes its output and exits 0 soon after succeeds" {
-    var cancel: std.atomic.Value(bool) = .init(false);
-    var fake = try Fake.create("#!/bin/sh\nprintf ok\nexec >&-\nsleep 0.05\nexit 0\n");
-    defer fake.deinit();
-    var out: [64]u8 = undefined;
-    const cli: Cli = .{ .rex_path = fake.rex_path, .cancel = &cancel };
-    try testing.expectEqualStrings("ok", cli.capture(&.{"ls"}, &out).?);
-}
-
-test "a rex call that closes its output and then hangs is killed at its deadline" {
-    var cancel: std.atomic.Value(bool) = .init(false);
-    var fake = try Fake.create("#!/bin/sh\nprintf ok\nexec >&-\nsleep 30\n");
-    defer fake.deinit();
-    var out: [64]u8 = undefined;
-    const cli: Cli = .{ .rex_path = fake.rex_path, .cancel = &cancel, .deadline_ms = 200 };
-    const started = io_mod.awakeMilliTimestamp();
-    try testing.expect(cli.capture(&.{"ls"}, &out) == null);
-    try testing.expect(io_mod.awakeMilliTimestamp() - started < 10_000);
-}
-
-test "a cancelled rex call does not start" {
-    var cancel: std.atomic.Value(bool) = .init(true);
-    var fake = try Fake.create("#!/bin/sh\necho ran\n");
-    defer fake.deinit();
-    var out: [64]u8 = undefined;
-    const cli: Cli = .{ .rex_path = fake.rex_path, .cancel = &cancel };
-    try testing.expect(cli.capture(&.{"ls"}, &out) == null);
-}
-
-test "a rex call holds at the process door once a close saved" {
-    var fake = try Fake.create("#!/bin/sh\nexit 0\n");
-    defer fake.deinit();
-    const Call = struct {
-        fn run(rex_path: []const u8) void {
-            var cancel: std.atomic.Value(bool) = .init(false);
-            var out: [64]u8 = undefined;
-            const cli: Cli = .{ .rex_path = rex_path, .cancel = &cancel };
-            _ = cli.capture(&.{"ls"}, &out);
-        }
-    };
-    try testing.expect(try testing_close_hold.heldAfterSave(Call.run, .{fake.rex_path}));
-}

@@ -474,8 +474,6 @@ pub fn writeTrace(writer: *trace.Writer, instance: []const u8, out: *const Outpu
 
 const testing = std.testing;
 
-const test_config: Config = .{ .preferred = &.{ "2026-07-28", "2027-01-01" }, .probe_timeout_ms = 50 };
-
 const World = struct {
     processes: u32 = 0,
     pending: Pending = .none,
@@ -489,8 +487,6 @@ const World = struct {
     initialized: u8 = 0,
     unlisted: bool = false,
 };
-
-const Move = Event;
 
 fn apply(d: *Detector, w: *World, event: Event) !bool {
     switch (event) {
@@ -601,29 +597,6 @@ fn apply(d: *Detector, w: *World, event: Event) !bool {
     return true;
 }
 
-fn candidateMoves(buffer: []Event) []Event {
-    var n: usize = 0;
-    const fixed = [_]Event{
-        .process_started,              .detect_requested,                          .modern_rejection,                             .legacy_answer,
-        .{ .probe_timer_fired = 1 },   .{ .probe_timer_fired = 2 },                .{ .probe_timer_fired = 3 },                   .{ .probe_timer_fired = 4 },
-        .{ .probe_timer_fired = 5 },   .{ .initialize_result = .{ .legacy = 0 } }, .{ .initialize_result = .{ .preferred = 0 } }, .{ .initialize_result = .other },
-        .{ .initialize_error = true }, .{ .initialize_error = false },             .initialize_timed_out,                         .operation_sent,
-        .discover_not_implemented,
-    };
-    for (fixed) |m| {
-        buffer[n] = m;
-        n += 1;
-    }
-    for (0..8) |mask| {
-        const listed: Listed = .{ .preferred = @intCast(mask & 3), .legacy = mask & 4 != 0 };
-        for ([_]Event{ .{ .discover_result = listed }, .{ .unsupported_version = listed }, .{ .operation_version_rejected = listed } }) |m| {
-            buffer[n] = m;
-            n += 1;
-        }
-    }
-    return buffer[0..n];
-}
-
 fn explore(d: Detector, w: World, depth: usize, moves: []const Event, steps: *usize) !void {
     if (depth == 0) return;
     for (moves) |move| {
@@ -633,207 +606,4 @@ fn explore(d: Detector, w: World, depth: usize, moves: []const Event, steps: *us
         steps.* += 1;
         try explore(dc, wc, depth - 1, moves, steps);
     }
-}
-
-test "every answer sequence up to depth 7 keeps the model's invariants" {
-    var buffer: [49]Event = undefined;
-    const moves = candidateMoves(&buffer);
-    var steps: usize = 0;
-    try explore(.init(test_config), .{}, 7, moves, &steps);
-    try testing.expect(steps > 100_000);
-}
-
-test "random long runs keep the model's invariants, and detection always ends (ReachesEra)" {
-    var buffer: [49]Event = undefined;
-    const moves = candidateMoves(&buffer);
-    var prng: std.Random.DefaultPrng = .init(0xe2a);
-    const random = prng.random();
-    for (0..2_000) |_| {
-        var d: Detector = .init(test_config);
-        var w: World = .{};
-        for (0..random.uintLessThan(usize, 60)) |_| _ = try apply(&d, &w, moves[random.uintLessThan(usize, moves.len)]);
-        for (0..16) |_| {
-            if (d.state != .probing and d.state != .initializing) break;
-            if (d.pending == .discover) _ = try apply(&d, &w, .{ .probe_timer_fired = d.probe }) else _ = try apply(&d, &w, .initialize_timed_out);
-        }
-        try testing.expect(d.state != .probing and d.state != .initializing);
-    }
-}
-
-test "a modern server is found with server/discover and its first shared version" {
-    var d: Detector = .init(test_config);
-    var out: Output = .{};
-    try d.step(.process_started, &out);
-    try d.step(.detect_requested, &out);
-    try testing.expectEqualSlices(Effect, &.{ .{ .send_discover = 0 }, .{ .arm_probe_timer = .{ .probe = 1, .after_ms = 50 } } }, out.effects());
-    try d.step(.{ .discover_result = .{ .preferred = 0b10 } }, &out);
-    try testing.expectEqualSlices(Effect, &.{.{ .ready = .{ .preferred = 1 } }}, out.effects());
-    try d.step(.operation_sent, &out);
-    try testing.expectEqual(Version{ .preferred = 1 }, out.meta.?);
-}
-
-test "-32022 retries with a listed version, and names only the legacy one to fall back" {
-    var d: Detector = .init(test_config);
-    var out: Output = .{};
-    try d.step(.process_started, &out);
-    try d.step(.detect_requested, &out);
-    try d.step(.{ .unsupported_version = .{ .preferred = 0b10 } }, &out);
-    try testing.expectEqual(Effect{ .send_discover = 1 }, out.effects()[0]);
-    try d.step(.{ .unsupported_version = .{ .legacy = true } }, &out);
-    try testing.expectEqualSlices(Effect, &.{.send_initialize}, out.effects());
-    try d.step(.{ .initialize_result = .{ .legacy = 0 } }, &out);
-    try testing.expectEqualSlices(Effect, &.{ .send_initialized, .{ .ready = .{ .legacy = 0 } } }, out.effects());
-}
-
-test "initialize may agree on an older 2025 version, which the detector keeps" {
-    var d: Detector = .init(.{});
-    var out: Output = .{};
-    try d.step(.process_started, &out);
-    try d.step(.detect_requested, &out);
-    try d.step(.legacy_answer, &out);
-    try testing.expectEqualSlices(Effect, &.{.send_initialize}, out.effects());
-    const answer = classifyInitialize(d.config, (try wire.decode("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2025-03-26\"}}")).response.body);
-    try d.step(answer, &out);
-    try testing.expectEqualSlices(Effect, &.{ .send_initialized, .{ .ready = .{ .legacy = 2 } } }, out.effects());
-    try testing.expectEqualStrings("2025-03-26", versionName(d.config, d.version).?);
-    try d.step(.operation_sent, &out);
-    try testing.expectEqual(Version.none, out.meta.?);
-}
-
-test "a legacy server is found by any other error, no answer, or an error without an id" {
-    for ([_]Event{ .legacy_answer, .{ .probe_timer_fired = 1 } }) |answer| {
-        var d: Detector = .init(test_config);
-        var out: Output = .{};
-        try d.step(.process_started, &out);
-        try d.step(.detect_requested, &out);
-        try d.step(answer, &out);
-        try testing.expectEqualSlices(Effect, &.{.send_initialize}, out.effects());
-        try d.step(.{ .discover_result = .{ .preferred = 1 } }, &out);
-        try testing.expect(out.transition.?.ignored);
-        try d.step(.{ .initialize_result = .{ .preferred = 0 } }, &out);
-        try testing.expectEqual(Effect{ .failed = .unsupported_version }, out.effects()[0]);
-    }
-}
-
-test "-32020 and -32021 fail without falling back; a modern server that goes quiet fails" {
-    var d: Detector = .init(test_config);
-    var out: Output = .{};
-    try d.step(.process_started, &out);
-    try d.step(.detect_requested, &out);
-    try d.step(.modern_rejection, &out);
-    try testing.expectEqualSlices(Effect, &.{.{ .failed = .rejected }}, out.effects());
-
-    var quiet: Detector = .init(test_config);
-    try quiet.step(.process_started, &out);
-    try quiet.step(.detect_requested, &out);
-    try quiet.step(.{ .unsupported_version = .{ .preferred = 1 } }, &out);
-    try quiet.step(.{ .probe_timer_fired = 1 }, &out);
-    try testing.expect(out.transition == null);
-    try quiet.step(.{ .probe_timer_fired = 2 }, &out);
-    try testing.expectEqualSlices(Effect, &.{.{ .failed = .went_quiet }}, out.effects());
-}
-
-test "initialize rejected by a modern server probes once more" {
-    var d: Detector = .init(test_config);
-    var out: Output = .{};
-    try d.step(.process_started, &out);
-    try d.step(.detect_requested, &out);
-    try d.step(.{ .probe_timer_fired = 1 }, &out);
-    try d.step(.{ .initialize_error = true }, &out);
-    try testing.expectEqual(Effect{ .send_discover = 0 }, out.effects()[0]);
-    try d.step(.{ .discover_result = .{ .preferred = 1 } }, &out);
-    try testing.expectEqual(State.modern, d.state);
-
-    var once: Detector = .init(test_config);
-    try once.step(.process_started, &out);
-    try once.step(.detect_requested, &out);
-    try once.step(.legacy_answer, &out);
-    try once.step(.{ .initialize_error = false }, &out);
-    try testing.expectEqualSlices(Effect, &.{.{ .failed = .initialize_failed }}, out.effects());
-}
-
-test "a new process detects again; nothing goes out before detection finishes" {
-    var d: Detector = .init(test_config);
-    var out: Output = .{};
-    try testing.expectError(error.NotReady, d.step(.operation_sent, &out));
-    try d.step(.process_started, &out);
-    try d.step(.detect_requested, &out);
-    try d.step(.{ .discover_result = .{ .preferred = 1 } }, &out);
-    try d.step(.process_started, &out);
-    try testing.expectEqual(State.unknown, d.state);
-    try testing.expectError(error.NotReady, d.step(.operation_sent, &out));
-}
-
-test "classifies answers by their content" {
-    const cases = [_]struct { []const u8, Event }{
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2027-01-01\",\"2025-11-25\"]}}", .{ .discover_result = .{ .preferred = 0b10, .legacy = true } } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", .legacy_answer },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"supportedVersions\":[\"2025-11-25\"]}}", .{ .discover_result = .{ .legacy = true } } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"input_required\",\"supportedVersions\":[\"2027-01-01\"]}}", .legacy_answer },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"bogus\",\"supportedVersions\":[\"2027-01-01\"]}}", .legacy_answer },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"x\",\"data\":{\"supported\":[\"2026-07-28\"]}}}", .{ .unsupported_version = .{ .preferred = 1 } } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"x\"}}", .{ .unsupported_version = .{} } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32021,\"message\":\"x\"}}", .modern_rejection },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}", .legacy_answer },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32001,\"message\":\"x\"}}", .legacy_answer },
-    };
-    for (cases) |case| try testing.expectEqual(case[1], classifyDiscover(test_config, (try wire.decode(case[0])).response.body));
-
-    const init_cases = [_]struct { []const u8, Event }{
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2025-11-25\"}}", .{ .initialize_result = .{ .legacy = 0 } } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2025-06-18\"}}", .{ .initialize_result = .{ .legacy = 1 } } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2025-03-26\"}}", .{ .initialize_result = .{ .legacy = 2 } } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2024-11-05\"}}", .{ .initialize_result = .other } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}", .{ .initialize_error = false } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32602,\"message\":\"use 2026-07-28\"}}", .{ .initialize_error = true } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32022,\"message\":\"x\"}}", .{ .initialize_error = true } },
-    };
-    for (init_cases) |case| try testing.expectEqual(case[1], classifyInitialize(test_config, (try wire.decode(case[0])).response.body));
-}
-
-test "a version the server writes with escapes is listed all the same" {
-    const cases = [_]struct { []const u8, Event }{
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2027\\u002d01\\u002d01\",\"2025\\u002d11\\u002d25\"]}}", .{ .discover_result = .{ .preferred = 0b10, .legacy = true } } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"x\",\"data\":{\"supported\":[\"2026\\u002d07\\u002d28\"]}}}", .{ .unsupported_version = .{ .preferred = 1 } } },
-    };
-    for (cases) |case| try testing.expectEqual(case[1], classifyDiscover(test_config, (try wire.decode(case[0])).response.body));
-
-    for ([_][]const u8{ "[\"2027\\u00zz01\\u002d01\"]", "[\"2026\\u002d07\\u002d28\",\"\\ud800\"]" }) |bad| {
-        try testing.expectError(error.InvalidJson, listedIn(test_config, bad));
-    }
-}
-
-test "over HTTP, 404 with -32601 to the probe is a modern server without discovery" {
-    const not_found = (try wire.decode("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")).response.body;
-    try testing.expectEqual(Event.discover_not_implemented, classifyDiscoverHttp(test_config, 404, not_found));
-    try testing.expectEqual(Event.legacy_answer, classifyDiscoverHttp(test_config, 200, not_found));
-    try testing.expectEqual(Event.legacy_answer, classifyDiscoverHttp(test_config, 400, null));
-    var d: Detector = .init(test_config);
-    var out: Output = .{};
-    try d.step(.process_started, &out);
-    try d.step(.detect_requested, &out);
-    try d.step(.discover_not_implemented, &out);
-    try testing.expectEqualSlices(Effect, &.{.{ .ready = .{ .preferred = 0 } }}, out.effects());
-    try d.step(.{ .operation_version_rejected = .{ .preferred = 0b10 } }, &out);
-    try testing.expectEqualSlices(Effect, &.{.{ .ready = .{ .preferred = 1 } }}, out.effects());
-}
-
-test "writes the detection messages" {
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    const client: Client = .{ .info = .{ .name = "fx", .version = "1.0.0" } };
-    try writeDiscover(&out.writer, test_config, client, 0, 1);
-    try out.writer.writeByte('\n');
-    try writeInitialize(&out.writer, test_config, client, 2);
-    try out.writer.writeByte('\n');
-    try writeInitialized(&out.writer);
-    try testing.expectEqualStrings(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"progressToken\":1," ++
-            "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}," ++
-            "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"fx\",\"version\":\"1.0.0\"}}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"_meta\":{\"progressToken\":2}," ++
-            "\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"fx\",\"version\":\"1.0.0\"}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}",
-        out.written(),
-    );
 }

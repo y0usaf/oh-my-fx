@@ -24,19 +24,3 @@ pub fn heldAfterSave(comptime function: anytype, args: anytype) !bool {
     thread.join();
     return held;
 }
-
-test "a call that passes no door is not counted as held" {
-    const Idle = struct {
-        fn run() void {}
-    };
-    try std.testing.expect(!try heldAfterSave(Idle.run, .{}));
-}
-
-test "a call that holds at the close's latch is counted as held" {
-    const Hold = struct {
-        fn run() void {
-            close_latch.holdWhileClosing("test");
-        }
-    };
-    try std.testing.expect(try heldAfterSave(Hold.run, .{}));
-}
