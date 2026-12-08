@@ -19,6 +19,8 @@ pub const Environment = command_environment.Environment;
 
 const rush_executable_token = "fx";
 
+pub const model_shell_name = "bash";
+
 pub const ShellKind = enum { bash, zsh };
 
 pub fn shellKind(path: []const u8) ?ShellKind {
