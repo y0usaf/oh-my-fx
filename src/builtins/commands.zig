@@ -688,7 +688,7 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--tool-placement <spec>",
-        .description = "Move a built-in tool: tool=toolbox or tool=direct; repeatable",
+        .description = "Move a built-in tool: tool=toolbox, tool=direct, or tool=shell; repeatable",
     },
     .{
         .usage = "--provider <name>",

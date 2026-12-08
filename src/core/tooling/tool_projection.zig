@@ -18,6 +18,7 @@ pub const Options = struct {
     monitor_available: bool = false,
     subagent_profiles: []const profiles.Entry = &.{},
     behind_toolbox: []const []const u8 = &toolbox.default_behind,
+    behind_shell: []const []const u8 = &.{},
 };
 
 const max_profile_description_bytes = 160;
@@ -547,6 +548,7 @@ fn appendBuiltinTool(
 ) !void {
     if (!builtinOffered(tool, kind, tool_set, options)) return;
     if (toolNameInSet(options.behind_toolbox, tool.name)) return;
+    if (toolNameInSet(options.behind_shell, tool.name)) return;
     try advertised_names.append(alloc, tool.name);
     if (!tool.provider_executed and tool.write_provider_advertisement_fn == null) {
         try advertised_functions.append(alloc, tool.model_schema);
@@ -782,6 +784,17 @@ test "a projection that sends toolbox leaves out the tools behind it" {
     defer projection.deinit(alloc);
     try expectContainsName(projection.advertised_names, "toolbox");
     try expectNotContainsName(projection.advertised_names, "install_skill");
+}
+
+test "a projection leaves out the tools behind the shell and keeps the shell" {
+    const alloc = std.testing.allocator;
+    const behind_shell = [_][]const u8{ "read_file", "glob_files" };
+    var projection = try buildModelToolProjectionForSet(alloc, test_tool_set, .{ .behind_shell = &behind_shell });
+    defer projection.deinit(alloc);
+    try expectContainsName(projection.advertised_names, "shell");
+    try expectNotContainsName(projection.advertised_names, "read_file");
+    try expectNotContainsName(projection.advertised_names, "glob_files");
+    try expectNotContainsName(projection.toolbox_builtins, "read_file");
 }
 
 test "with toolbox denied, the tools behind it stay out too" {

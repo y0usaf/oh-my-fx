@@ -157,7 +157,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
     if (shortcutKeyOf(key)) |chord_key| return shortcutChange(options, chord_key, problem);
     if (config_runtime.tool_placement.toolOfKey(key)) |tool| {
         if (options.action == .unset) return .{ .patch = .{ .remove = key }, .value = null };
-        const placement = config_runtime.tool_placement.Placement.parse(options.value.?) orelse return invalid(problem, "toolbox or direct");
+        const placement = config_runtime.tool_placement.Placement.parse(options.value.?) orelse return invalid(problem, "toolbox, direct, or shell");
         return .{
             .patch = .{ .tool_placement = .{ .tool = @tagName(tool), .placement = @tagName(placement) } },
             .value = .{ .string = @tagName(placement) },
@@ -401,7 +401,7 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"status_line"}, .hint = groupHint("status_line") },
         .{ .keys = &.{"sound"}, .hint = groupHint("sound") },
         .{ .keys = &.{"prompt_history"}, .hint = groupHint("prompt_history") },
-        .{ .keys = &.{"tool_placement"}, .hint = "set tool_placement.<tool> to toolbox or direct, for one of " ++ config_runtime.tool_placement.movable_list },
+        .{ .keys = &.{"tool_placement"}, .hint = "set tool_placement.<tool> to toolbox, direct, or shell, for one of " ++ config_runtime.tool_placement.movable_list },
         .{ .keys = &.{"shortcuts"}, .hint = "set shortcuts.<chord> to a command such as /fast or a model preset, or unset it" },
     };
     for (hints) |entry| {

@@ -294,6 +294,7 @@ fn runAskChild(
             .permission_rules = admission.rules,
             .subagent_available = true,
             .behind_toolbox = ctx.toolbox_behind.slice(),
+            .behind_shell = ctx.toolbox_behind.shellSlice(),
         },
         .{ .runner = ctx.sandbox_policy != null },
     ) catch return error.OutOfMemory;
@@ -2210,6 +2211,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .permission_rules = ctx.permission_rules,
         .subagent_available = ctx.subagent_host != null,
         .behind_toolbox = ctx.toolbox_behind.slice(),
+        .behind_shell = ctx.toolbox_behind.shellSlice(),
     }, session_child_capability != null, ctx.sandbox_policy != null);
     scope.tool_projection = &tool_projection;
 
